@@ -10,6 +10,7 @@
 #include <cassert>
 
 #include "HalGPIO.h"
+#include "X3Battery.h"
 
 HalPowerManager powerManager;  // Singleton instance
 
@@ -127,6 +128,9 @@ void HalPowerManager::startDeepSleep(HalGPIO& gpio, uint64_t retryDelayMicros) c
 }
 
 uint16_t HalPowerManager::getBatteryPercentage() const {
+  // X3 is sampled on main, never from rendering or SD/logging callbacks.
+  // Its raw SOC is validated before publication, bypassing the SDK's clamp.
+  if (BoardConfig::ACTIVE.board == BoardConfig::Board::XteinkX3) return X3Battery::percentage();
   static const BatteryMonitor battery;
   if (BoardConfig::ACTIVE.batteryGauge.gaugeAddr != 0) {
     const unsigned long now = millis();

@@ -82,3 +82,74 @@ python3 scripts/release_x3_zh_tw.py
 RAM/Flash and elapsed times. `cold.log` and `app.log` retain compiler evidence.
 The release artifact is under `dist/`; Ruby owns hardware acceptance and any
 subsequent push/merge/publication.
+
+## X3 battery diagnostic builds
+
+The application-owned X3 HAL samples SOC on the main task at most once per
+1,500 ms while awake. Rendering reads an atomic percentage cache. A raw SOC
+above 100 or failed/short I2C transfer retains the last accepted percentage;
+valid 0 through 100 is accepted immediately, including a 90 to 4 jump. Before
+any valid reading, the numeric UI API still returns 0; the trace identifies
+this as `accepted=-1`, not a proven empty battery. The last accepted SOC is
+kept in `RTC_DATA_ATTR` across deep sleep and reinitialized on other resets.
+No gauge reset, configuration, calibration, unseal or MAC commands are used.
+The pinned SDK is unchanged; X3 bypasses its percentage-clamping API.
+
+Read-only BQ27220 registers were checked against TI's BQ27220 TRM,
+SLUUBD4A (November 2022), sections 2.6–2.10, 2.21, 2.27–2.28:
+https://www.ti.com/document-viewer/lit/html/SLUUBD4
+
+| Field | Address | Meaning |
+| --- | --- | --- |
+| Voltage | 0x08 | unsigned mV |
+| BatteryStatus | 0x0A | raw status word |
+| Current | 0x0C | signed instantaneous mA, positive into battery |
+| RemainingCapacity | 0x10 | unsigned mAh |
+| FullChargeCapacity | 0x12 | unsigned compensated mAh |
+| StateOfCharge | 0x2C | unsigned percent, valid 0–100 |
+| OperationStatus | 0x3A | raw operational flags |
+| DesignCapacity | 0x3C | unsigned mAh |
+
+`/.crosspoint/battery.log` and `/.crosspoint/battery.1.log` on SD are bounded
+to 32 KiB each during normal operation. Retrieve **both** files, including
+the hidden `.crosspoint` directory. They contain firmware identity, a random
+boot correlation ID, reset/wake causes, deep-sleep cycle, 64-bit uptime,
+fresh RTC timestamp validity, raw/accepted/previous SOC and each field's
+read error. `ma=0 ma_err!=0` means unknown current, not a measured zero.
+`usb_known=0 usb=-1` is intentional: X3's existing USB indication is only a
+positive-current proxy, which cannot prove cable presence at full charge.
+`charge_inferred` records that proxy from the diagnostic current sample.
+
+Events are bit flags: boot=1, periodic=2, jump of at least 20 percentage
+points=4, SOC error transition=8, SOC recovery=16, existing USB proxy
+change=32, sleep preparation=64. Error codes: 0=valid, 1–5=Wire transmit
+error, 6=short/failed read (including a read timeout), 7=SOC above 100,
+8=bus unavailable/not sampled. Raw SOC is retained for error 7; transfer
+failures serialize raw as -1. Other register values are raw readbacks;
+transport success does not establish a physically correct gauge estimate.
+
+Detailed snapshots occur on events and every 30 seconds awake. Pending USB
+events coalesce until the next SOC poll. Routine SD attempts are separated by
+5 seconds, or 30 seconds after failure. One fixed pending snapshot gives
+priority to Jump, then SOC error, then recovery/USB, then boot/sleep, then
+periodic. Equal priority retains the first snapshot. `lost` and `lost_events`
+count omitted snapshots and their combined event bits; a sleep cannot replace
+a pending jump. Sleep preparation may flush a pending record and one fresh
+sleep sample, unless a failed SD write is still in its retry cooldown.
+
+Sampling takes a nonblocking existing render lock to exclude the renderer's
+RTC/USB Wire access, including reading the Wire receive buffer after its
+internal transaction lock releases. A busy renderer defers polling; a busy
+sleep render may prevent the final sample. SD operations occur on main after
+releasing the render lock and use the existing serialized HalStorage/HalFile.
+There are no new wake timers, background tasks or reads while asleep.
+An existing headless timer wake may record boot/sleep while already awake.
+An unavailable SD keeps one bounded pending snapshot and never blocks boot
+for a retry loop. Failed rotation preserves the active file. Each record
+starts with a newline to separate a previous torn append; readers should
+ignore incomplete lines. Sudden power loss can still lose the final record
+or damage FAT metadata, so files are evidence, not a transactional journal.
+
+The guarded release remains parent-only (see `x3-ota.md`). Firmware installation
+and real battery behavior require physical acceptance; a successful build
+does not establish the cause of the reported 90% to 4% reading.

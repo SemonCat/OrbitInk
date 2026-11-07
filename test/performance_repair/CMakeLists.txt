@@ -66,7 +66,8 @@ target_link_libraries(DownloadCancellationTest PRIVATE crosspoint_test_common GT
 gtest_discover_tests(DownloadCancellationTest)
 
 add_executable(PowerLifecycleTest PowerLifecycleTest.cpp
-  ${REPO_ROOT}/lib/hal/HalPowerManager.cpp ${REPO_ROOT}/lib/hal/HalTiltSensor.cpp)
+  ${REPO_ROOT}/lib/hal/HalPowerManager.cpp ${REPO_ROOT}/lib/hal/HalTiltSensor.cpp
+  ${REPO_ROOT}/lib/hal/X3Battery.cpp)
 target_include_directories(PowerLifecycleTest PRIVATE power_stubs
   ${REPO_ROOT}/test/epub_ports/host_stubs ${REPO_ROOT}/lib/hal)
 target_compile_definitions(PowerLifecycleTest PRIVATE CROSSPOINT_EMULATED=1 BOARD_HAS_PSRAM=0)

@@ -44,6 +44,7 @@
 #include "images/LoadingIcon.h"
 #include "util/BookOrbitAutoSync.h"
 #include "util/BookOrbitMigration.h"
+#include "util/BatteryDiagnostics.h"
 #include "util/ButtonNavigator.h"
 #include "util/ProgressSyncNetwork.h"
 #include "util/ProgressSyncDeferred.h"
@@ -295,6 +296,7 @@ void enterDeepSleep(bool fromTimeout = false) {
 
   const uint64_t nextSyncDelayMicros = ProgressSyncRetry::sleepDelayMicros();
   ProgressSyncReceipt::commit(nextSyncDelayMicros);
+  BatteryDiagnostics::beforeSleep();
   powerManager.startDeepSleep(gpio, nextSyncDelayMicros);
 }
 
@@ -303,6 +305,7 @@ static void returnToSleep(const ProgressSyncReceipt::Trigger trigger) {
   ProgressSyncReceipt::begin(trigger);
   const uint64_t nextSyncDelayMicros = ProgressSyncRetry::sleepDelayMicros();
   ProgressSyncReceipt::commit(nextSyncDelayMicros);
+  BatteryDiagnostics::beforeSleep();
   powerManager.startDeepSleep(gpio, nextSyncDelayMicros);
 }
 
@@ -357,6 +360,7 @@ static void synchronizeProgressHeadlessly() {
   ProgressSyncReceipt::begin(ProgressSyncReceipt::Trigger::Timer);
   uint64_t nextSyncDelayMicros = 0;
   const bool storageReady = Storage.begin();
+  BatteryDiagnostics::begin();
   // Evaluated in order and all-or-nothing: a partial load would read as "no WiFi" or "no
   // credentials" and silently stop the schedule.
   const bool storesReady = storageReady && APP_STATE.loadFromFile() && loadedOrAbsent(SETTINGS) &&
@@ -382,6 +386,7 @@ static void synchronizeProgressHeadlessly() {
   WiFi.disconnect(true);
   WiFi.mode(WIFI_OFF);
   if (storageReady) ProgressSyncReceipt::commit(nextSyncDelayMicros);
+  BatteryDiagnostics::beforeSleep();
   powerManager.startDeepSleep(gpio, nextSyncDelayMicros);
 }
 
@@ -431,7 +436,9 @@ void setup() {
 
   // SD Card Initialization
   // We need 6 open files concurrently when parsing a new chapter
-  if (!Storage.begin()) {
+  const bool storageReady = Storage.begin();
+  BatteryDiagnostics::begin();
+  if (!storageReady) {
     LOG_ERR("MAIN", "SD card initialization failed");
     setupDisplayAndFonts(isSilentReboot);
     activityManager.goToFullScreenMessage("SD card error", EpdFontFamily::BOLD);
@@ -688,6 +695,7 @@ void loop() {
 
   gpio.setSharedConfirmPowerShortPressEmitsPower(SETTINGS.shortPwrBtn == CrossPointSettings::SHORT_PWRBTN::SLEEP);
   gpio.update();
+  BatteryDiagnostics::poll(gpio.wasUsbStateChanged());
   halTiltSensor.update(SETTINGS.tiltPageTurn, SETTINGS.orientation, activityManager.isReaderActivity());
 
   renderer.setFadingFix(SETTINGS.fadingFix);
