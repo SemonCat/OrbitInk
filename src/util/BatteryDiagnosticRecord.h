@@ -71,7 +71,7 @@ struct Pending {
   static int priority(uint16_t events) {
     if (events & X3Battery::Jump) return 4;
     if (events & X3Battery::SocError) return 3;
-    if (events & (X3Battery::SocRecovered | X3Battery::UsbChange)) return 2;
+    if (events & (X3Battery::SocRecovered | X3Battery::UsbChange | X3Battery::Capacity)) return 2;
     if (events & (X3Battery::Boot | X3Battery::Sleep)) return 1;
     return 0;
   }

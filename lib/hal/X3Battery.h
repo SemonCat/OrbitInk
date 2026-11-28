@@ -21,7 +21,7 @@ inline Field checkedSoc(Field field) {
 }
 
 enum Event : uint16_t {
-  Boot = 1, Periodic = 2, Jump = 4, SocError = 8, SocRecovered = 16, UsbChange = 32, Sleep = 64
+  Boot = 1, Periodic = 2, Jump = 4, SocError = 8, SocRecovered = 16, UsbChange = 32, Sleep = 64, Capacity = 128
 };
 
 struct State {
@@ -55,4 +55,42 @@ Field readSoc();
 void readDetails(Sample& sample);
 void publish(const State& state);
 uint16_t percentage();  // Atomic cache only: safe in render contexts, no I/O.
+
+// The X3's only gauge writes. Loads the 650 mAh cell into BQ27220 RAM Data
+// Memory (Learned FCC and Design Capacity only) when Design Capacity reads TI's
+// 3000 mAh default, or when FullChargeCapacity() reads more than a quarter above
+// 650; other values are left alone. Same caller rules as above. step() does one
+// short step per call (about 8 s in all, once per boot) and returns Pending
+// until finished. Loaded means 650 mAh read back, out of CONFIG UPDATE, sealed.
+class CapacityLoader {
+ public:
+  enum Outcome : uint8_t { Pending, Unchanged, Loaded, Failed };
+  Outcome step(uint32_t now);
+  // Before deep sleep: leaves CONFIG UPDATE, then seals, bounded to about 7 s.
+  // No I/O unless active(), so it never starts a load.
+  Outcome close();
+  // Boot, including timer wakes: only exits and seals a gauge an interrupted
+  // load left in CONFIG UPDATE or FULL ACCESS (Design Capacity 3000 or 650); no
+  // I/O beyond two reads otherwise, UNSEALED included. Never sends keys or data.
+  // Pending when
+  // there was nothing to recover,
+  // Unchanged when closed but 650 mAh not yet loaded (step() then retries).
+  Outcome recover();
+  bool active() const { return at_ > Check && at_ < Done; }
+
+ private:
+  enum Stage : uint8_t { Check = 0, Keys = 1, LearnedFcc = 6, Design = 7, Exit = 8, Seal = 9, Done = 10 };
+  void next(uint8_t stage, uint32_t now, uint32_t gap);
+  Outcome closeStep(uint32_t now);
+  Outcome settle();
+  Outcome drain();
+  Outcome finish(Outcome outcome);
+  uint8_t at_ = Check;  // Keys..Keys+4 send unseal, full access and ENTER_CFG_UPDATE
+  bool wrote_ = false;
+  bool unconfirmed_ = false;  // ENTER_CFG_UPDATE sent, CFGUPDATE not yet seen set
+  uint8_t tries_ = 0;
+  uint32_t due_ = 0;
+  uint32_t since_ = 0;
+  Outcome outcome_ = Pending;
+};
 }  // namespace X3Battery

@@ -38,6 +38,7 @@ target_compile_options(crosspoint_test_common INTERFACE
 enable_testing()
 include(GoogleTest)
 add_subdirectory(battery_diagnostics)
+add_subdirectory(x3_gauge_capacity)
 
 add_subdirectory(streaming_json_parser)
 add_subdirectory(release_json_parser)

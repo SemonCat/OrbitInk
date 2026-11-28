@@ -92,8 +92,44 @@ valid 0 through 100 is accepted immediately, including a 90 to 4 jump. Before
 any valid reading, the numeric UI API still returns 0; the trace identifies
 this as `accepted=-1`, not a proven empty battery. The last accepted SOC is
 kept in `RTC_DATA_ATTR` across deep sleep and reinitialized on other resets.
-No gauge reset, configuration, calibration, unseal or MAC commands are used.
-The pinned SDK is unchanged; X3 bypasses its percentage-clamping API.
+Apart from the capacity load below, no gauge reset, configuration,
+calibration, unseal or MAC commands are used. The pinned SDK is unchanged;
+X3 bypasses its percentage-clamping API.
+
+### X3 gauge capacity load
+
+The X3's cell is 650 mAh, but its BQ27220 can report TI's 3000 mAh defaults
+for Design Capacity and FullChargeCapacity, which makes SOC drop fast late in
+discharge (for example 81 to 3 percent with EDV flags). The HAL adapts the loader from
+Free-Ink/freeink-sdk #132 (c664d9d), as used by CrossPoint #3730. It writes
+650 mAh into RAM Data Memory only (Learned FCC 0x929D and Design Capacity
+0x929F), using the upstream key timing, big-endian words, checksum delta and
+block reselection. Then it exits CONFIG UPDATE with reinit and seals. It does
+not change chemistry, voltage/EDV thresholds, the charger or OTP, and it does
+not program anything permanently.
+
+The load runs when Design Capacity reads 3000, or when it reads 650 and
+FullChargeCapacity reads above 812. Any other Design Capacity, or 650 with a
+learned FCC between 1 and 812, is left alone, sealed or not. The load runs
+once per boot from the awake main loop, one short step per call under a
+nonblocking render lock, and takes about 8 seconds. Keys start at the step the
+security state needs: full sequence when SEALED, full-access keys when
+UNSEALED (the shipped state). Exit and seal are status-driven and retried
+within a bound. The loader never seals while CFGUPDATE is set, and after
+ENTER_CFG_UPDATE it only trusts a clear CFGUPDATE reading once the flag has
+been seen set, or after 2 seconds (TRM 2.2.21).
+
+Sleep during a load closes it before the sleep sample, bounded to about 7
+seconds. At boot, timer wakes included, a gauge left in CONFIG UPDATE or FULL
+ACCESS with Design Capacity 3000 or 650 is only exited and sealed, never
+reprogrammed. UNSEALED alone is never touched at boot. Any further load waits
+for the awake main loop. A failed load retries on the next boot.
+
+Outcomes are logged as `BAT X3 gauge capacity loaded|unchanged|failed` or
+`... recovery loaded|closed|failed`. Any outcome except unchanged requests a
+`battery.log` record with event 128. That record's `design_mah`, `fcc_mah` and `op` are the
+readback: after a successful load, `design_mah=650` and `op` has bit 10 clear
+and bits 2:1 set (sealed).
 
 Read-only BQ27220 registers were checked against TI's BQ27220 TRM,
 SLUUBD4A (November 2022), sections 2.6–2.10, 2.21, 2.27–2.28:
@@ -122,7 +158,7 @@ positive-current proxy, which cannot prove cable presence at full charge.
 
 Events are bit flags: boot=1, periodic=2, jump of at least 20 percentage
 points=4, SOC error transition=8, SOC recovery=16, existing USB proxy
-change=32, sleep preparation=64. Error codes: 0=valid, 1–5=Wire transmit
+change=32, sleep preparation=64, capacity load outcome=128. Error codes: 0=valid, 1–5=Wire transmit
 error, 6=short/failed read (including a read timeout), 7=SOC above 100,
 8=bus unavailable/not sampled. Raw SOC is retained for error 7; transfer
 failures serialize raw as -1. Other register values are raw readbacks;
@@ -131,7 +167,7 @@ transport success does not establish a physically correct gauge estimate.
 Detailed snapshots occur on events and every 30 seconds awake. Pending USB
 events coalesce until the next SOC poll. Routine SD attempts are separated by
 5 seconds, or 30 seconds after failure. One fixed pending snapshot gives
-priority to Jump, then SOC error, then recovery/USB, then boot/sleep, then
+priority to Jump, then SOC error, then recovery/USB/capacity, then boot/sleep, then
 periodic. Equal priority retains the first snapshot. `lost` and `lost_events`
 count omitted snapshots and their combined event bits; a sleep cannot replace
 a pending jump. Sleep preparation may flush a pending record and one fresh

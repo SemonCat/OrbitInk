@@ -6,6 +6,7 @@
 #include <HalGPIO.h>
 #include <HalPowerManager.h>
 #include <HalStorage.h>
+#include <Logging.h>
 #include <esp_app_desc.h>
 #include <esp_sleep.h>
 #include <esp_system.h>
@@ -20,11 +21,13 @@ namespace {
 RTC_DATA_ATTR bool retainedKnown = false;
 RTC_DATA_ATTR uint16_t retainedPercentage = 0;
 X3Battery::State state;
+X3Battery::CapacityLoader capacity;
 Pending pending;
 bool enabled = false;
 bool polled = false;
 bool attemptedWrite = false;
 bool writeFailed = false;
+bool capacityReported = false;
 uint32_t lastPoll = 0, lastRecord = 0, lastWrite = 0;
 uint32_t bootId = 0;
 uint16_t requestedEvents = 0;
@@ -98,6 +101,24 @@ void sample(uint16_t requested, bool beforeRenderer = false) {
   lastRecord = now;
   pending.offer(record);
 }
+
+void report(X3Battery::CapacityLoader::Outcome outcome) {
+  using Loader = X3Battery::CapacityLoader;
+  if (outcome == Loader::Pending || capacityReported) return;
+  capacityReported = true;
+  LOG_INF("BAT", "X3 gauge capacity %s",
+          outcome == Loader::Loaded ? "loaded" : outcome == Loader::Failed ? "failed" : "unchanged");
+  // The next record carries the design/FCC/OperationStatus readback.
+  if (outcome != Loader::Unchanged) requestedEvents |= X3Battery::Capacity;
+}
+
+// Awake main loop only: begin() and the sleep paths never start a load.
+void configure() {
+  if (capacityReported) return;
+  RenderLock lock(false);
+  if (!lock.locked()) return;
+  report(capacity.step(millis()));
+}
 }  // namespace
 
 void begin() {
@@ -107,18 +128,45 @@ void begin() {
   state.known = retainedKnown && retainedPercentage <= 100;
   state.accepted = state.known ? retainedPercentage : 0;
   X3Battery::publish(state);
+  // Before any render task, timer wakes included: closes a gauge an interrupted
+  // load left open (no keys or data); the awake main loop does any new load.
+  auto recovered = X3Battery::CapacityLoader::Pending;
+  {
+    RenderLock lock(false);  // As sample(): uncontended this early.
+    recovered = capacity.recover();
+  }
+  if (recovered != X3Battery::CapacityLoader::Pending) {
+    LOG_INF("BAT", "X3 gauge capacity recovery %s",
+            recovered == X3Battery::CapacityLoader::Loaded   ? "loaded"
+            : recovered == X3Battery::CapacityLoader::Failed ? "failed"
+                                                             : "closed");
+    requestedEvents |= X3Battery::Capacity;
+  }
   sample(X3Battery::Boot, true);
   flush();
 }
 
 void poll(bool usbProxyChanged) {
   if (!enabled) return;
-  sample(usbProxyChanged ? X3Battery::UsbChange : 0);
+  configure();
+  // Diagnostics adds no gauge reads while a load is active. Other readers (USB
+  // detection, themes) may still read between steps, as upstream allows; the
+  // render lock only keeps them out of a step.
+  if (capacity.active()) {
+    if (usbProxyChanged) requestedEvents |= X3Battery::UsbChange;
+  } else {
+    sample(usbProxyChanged ? X3Battery::UsbChange : 0);
+  }
   flush();
 }
 
 void beforeSleep() {
   if (!enabled) return;
+  if (capacity.active()) {
+    // A load cut short by sleep must not leave the gauge in CONFIG UPDATE.
+    RenderLock lock(true);
+    report(capacity.close());
+  }
   flush(true);
   sample(X3Battery::Sleep);
   flush(true);
