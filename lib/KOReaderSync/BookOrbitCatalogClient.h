@@ -136,7 +136,10 @@ class BookOrbitCatalogClient {
     // SETTABLE_READ_STATUSES below -- only a value the user explicitly picked from that fixed list
     // is ever sent back. Empty when the server omitted or nulled the field.
     std::string readStatus;
-    int rating = -1;  // 0-5 = current star rating; -1 = unrated (server sent null/omitted)
+    // Personal rating in exact half-star steps: 1-10 = 0.5-5 stars, 0 = a legacy explicit 0,
+    // -1 = unrated (null/omitted) or a value that is not a legal half step. An odd half step in
+    // `ratingExact` (beside the whole-star `rating`) wins; a fractional `rating` is also read.
+    int ratingHalves = -1;
     float progressPercent = -1.0f;  // server's progressPercentage 0-100, or -1 when absent
     std::string seriesName;         // display-only; empty when the book is in no series
     std::string seriesIndex;        // display text, see BookSummary::seriesIndex
@@ -153,6 +156,11 @@ class BookOrbitCatalogClient {
       "unread", "want_to_read", "reading", "on_hold", "read", "abandoned",
   };
   static constexpr size_t SETTABLE_READ_STATUS_COUNT = 6;
+
+  // Highest half-star step: 10 = 5 stars.
+  static constexpr int MAX_RATING_HALVES = 10;
+  // "4.5/5" / "4/5" for 0..MAX_RATING_HALVES; empty for anything else (callers show "no rating").
+  static std::string ratingText(int ratingHalves);
 
   /** Filter/sort/paging parameters for fetchBooks(). Empty strings mean "no filter". */
   struct BookQuery {
@@ -271,12 +279,15 @@ class BookOrbitCatalogClient {
                         const AbortCallback& shouldAbort = nullptr);
 
     /**
-     * PUT .../plugin/catalog/books/{bookId}/rating. `rating` of -1 clears the rating (sent as JSON
-     * `null`, matching KoreaderCatalogSetRatingDto's `rating ?? null`); 0-5 sets it. Any other value
-     * is rejected client-side as BAD_REQUEST without a request. `outRating` receives the server's
-     * echoed value on success (-1 if cleared).
+     * PUT .../plugin/catalog/books/{bookId}/rating in half-star steps. -1 clears the rating (JSON
+     * `null`, matching KoreaderCatalogSetRatingDto's `rating ?? null`); 0-10 sends `halves / 2`,
+     * whole steps as JSON integers ("4") and half steps as "4.5". Any other value is rejected
+     * client-side as BAD_REQUEST without a request. `outRatingHalves` receives the server's echo on
+     * success (-1 only for an explicit `"rating":null`); a missing member or an echo that is not a
+     * legal step is JSON_ERROR, so a caller never adopts a value the server did not confirm.
      */
-    Error setRating(const std::string& bookId, int rating, int& outRating, const AbortCallback& shouldAbort = nullptr);
+    Error setRating(const std::string& bookId, int ratingHalves, int& outRatingHalves,
+                    const AbortCallback& shouldAbort = nullptr);
 
     /**
      * GET .../plugin/catalog/files/{fileId}/download, streamed directly to `destPath` on SD with

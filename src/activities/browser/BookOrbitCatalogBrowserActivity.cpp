@@ -355,7 +355,8 @@ void BookOrbitCatalogBrowserActivity::loop() {
   }
 
   if (state == BrowserState::OPTIONS || state == BrowserState::READ_STATUS || state == BrowserState::RATING) {
-    const int count = state == BrowserState::OPTIONS ? 11 : state == BrowserState::READ_STATUS ? 6 : 6;
+    const int count = state == BrowserState::OPTIONS ? 11 : state == BrowserState::READ_STATUS ? 6 :
+                      BOClient::MAX_RATING_HALVES + 1;
     if (mappedInput.wasReleased(MappedInputManager::Button::Back)) {
       state = state == BrowserState::OPTIONS ? BrowserState::BROWSING : BrowserState::DETAIL;
       requestUpdate();
@@ -424,7 +425,7 @@ void BookOrbitCatalogBrowserActivity::loop() {
             requestUpdate();
             return;
           case DetailRowKind::RATING:
-            choiceIndex = std::max(0, detail.rating);
+            choiceIndex = std::max(0, detail.ratingHalves);
             state = BrowserState::RATING;
             requestUpdate();
             return;
@@ -500,8 +501,9 @@ namespace {
 std::string facetRowTitle(const BOClient::FacetEntry& facet) {
   return facet.title;
 }
-std::string ratingDisplayText(int rating) {
-  return rating < 0 ? tr(STR_BO_NO_RATING) : std::to_string(rating) + "/5";
+std::string ratingDisplayText(int ratingHalves) {
+  const auto text = BOClient::ratingText(ratingHalves);
+  return text.empty() ? tr(STR_BO_NO_RATING) : text;
 }
 
 }  // namespace
@@ -574,7 +576,8 @@ void BookOrbitCatalogBrowserActivity::render(RenderLock&&) {
   if (state == BrowserState::DETAIL) { renderDetail(pageWidth, pageHeight); return; }
 
   if (choices) {
-    const int count = state == BrowserState::TOOLS ? 8 : state == BrowserState::OPTIONS ? 11 : 6;
+    const int count = state == BrowserState::TOOLS ? 8 : state == BrowserState::OPTIONS ? 11 :
+                      state == BrowserState::RATING ? BOClient::MAX_RATING_HALVES + 1 : 6;
     const auto label = [this](int i) -> std::string {
       if (state == BrowserState::TOOLS) {
         switch (i) {
@@ -594,7 +597,8 @@ void BookOrbitCatalogBrowserActivity::render(RenderLock&&) {
         return tr(STR_BO_SEARCH_LIST);
       }
       if (state == BrowserState::READ_STATUS) return statusLabel(BOClient::SETTABLE_READ_STATUSES[i]);
-      return i == 0 ? tr(STR_BO_NO_RATING) : std::to_string(i) + "/5";
+      // Row i is i half stars: No rating, 0.5/5, 1/5 ... 5/5.
+      return i == 0 ? tr(STR_BO_NO_RATING) : BOClient::ratingText(i);
     };
     const auto value = [this](int i) -> std::string {
       bool current = false;
@@ -605,7 +609,7 @@ void BookOrbitCatalogBrowserActivity::render(RenderLock&&) {
       else if (state == BrowserState::READ_STATUS) {
         current = BookOrbitCatalogBrowserPolicy::readState(detail.readStatus) ==
                   BookOrbitCatalogBrowserPolicy::readState(BOClient::SETTABLE_READ_STATUSES[i]);
-      } else current = i == std::max(0, detail.rating);
+      } else current = i == std::max(0, detail.ratingHalves);
       return current ? tr(STR_BO_CURRENT) : "";
     };
     GUI.drawList(renderer, Rect{0, listTop(), pageWidth, pageHeight - listTop() - metrics.buttonHintsHeight - 10},
@@ -745,7 +749,7 @@ void BookOrbitCatalogBrowserActivity::renderDetail(const int pageWidth, const in
       case DetailRowKind::READ_STATUS:
         return std::string(tr(STR_BOOKORBIT_READ_STATUS)) + ": " + statusLabel(detail.readStatus);
       case DetailRowKind::RATING:
-        return std::string(tr(STR_BOOKORBIT_RATING)) + ": " + ratingDisplayText(detail.rating);
+        return std::string(tr(STR_BOOKORBIT_RATING)) + ": " + ratingDisplayText(detail.ratingHalves);
     }
     return {};
   };
@@ -1450,7 +1454,7 @@ void BookOrbitCatalogBrowserActivity::setRating(int index) {
   requestUpdate(true);
   int rating = -1;
   const auto error = catalogSession().setRating(detail.id, index == 0 ? -1 : index, rating);
-  if (error == BOClient::OK) { detail.rating = rating; detailChanged = true; }
+  if (error == BOClient::OK) { detail.ratingHalves = rating; detailChanged = true; }
   else detailError = localizedError(error);
   state = BrowserState::DETAIL;
   requestUpdate();

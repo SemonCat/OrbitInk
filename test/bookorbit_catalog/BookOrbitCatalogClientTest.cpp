@@ -674,7 +674,7 @@ TEST_F(BookOrbitCatalogClientTest, FetchBookDetailSurvivesAServerSizedDescriptio
   EXPECT_EQ(detail.title, "長夜將盡的星光圖書館");
   ASSERT_EQ(detail.files.size(), 1u);
   EXPECT_EQ(detail.files[0].id, "70");
-  EXPECT_EQ(detail.rating, 4);
+  EXPECT_EQ(detail.ratingHalves, 8);
   EXPECT_EQ(detail.seriesName, "星光圖書館三部曲");
   EXPECT_EQ(detail.seriesIndex, "2.5");
   EXPECT_NEAR(detail.progressPercent, 45.2f, 0.01f);
@@ -755,7 +755,7 @@ TEST_F(BookOrbitCatalogClientTest, FetchBookDetailParsesReadStatusAndRating) {
   Client::BookDetail detail;
   ASSERT_EQ(session->fetchBookDetail("b1", "dev1", detail), Client::OK);
   EXPECT_EQ(detail.readStatus, "reading");
-  EXPECT_EQ(detail.rating, 4);
+  EXPECT_EQ(detail.ratingHalves, 8);
 }
 
 TEST_F(BookOrbitCatalogClientTest, FetchBookDetailNullRatingIsMinusOneNotZero) {
@@ -765,14 +765,51 @@ TEST_F(BookOrbitCatalogClientTest, FetchBookDetailNullRatingIsMinusOneNotZero) {
   auto session = makeJsonSession({{200, R"({"id":"b1","title":"Dune","rating":null})"}});
   Client::BookDetail detail;
   ASSERT_EQ(session->fetchBookDetail("b1", "dev1", detail), Client::OK);
-  EXPECT_EQ(detail.rating, -1);
+  EXPECT_EQ(detail.ratingHalves, -1);
 }
 
 TEST_F(BookOrbitCatalogClientTest, FetchBookDetailZeroRatingIsPreservedNotTreatedAsUnrated) {
   auto session = makeJsonSession({{200, R"({"id":"b1","title":"Dune","rating":0})"}});
   Client::BookDetail detail;
   ASSERT_EQ(session->fetchBookDetail("b1", "dev1", detail), Client::OK);
-  EXPECT_EQ(detail.rating, 0);
+  EXPECT_EQ(detail.ratingHalves, 0);
+}
+
+TEST_F(BookOrbitCatalogClientTest, FetchBookDetailReadsExactHalfStarsBesideTheWholeStarRating) {
+  // BookOrbit 3.11 with ratingExact: rating stays whole (rounded up) for older clients.
+  const std::pair<const char*, int> cases[] = {
+      {R"("rating":5,"ratingExact":4.5)", 9},   {R"("rating":1,"ratingExact":0.5)", 1},
+      {R"("rating":4,"ratingExact":null)", 8},  {R"("rating":4.5)", 9},
+      {R"("rating":0.5)", 1},                   {R"("rating":5)", 10},
+      {R"("rating":5,"ratingExact":"4.5")", 10}, {R"("rating":5,"ratingExact":4.3)", 10},
+      {R"("rating":4,"ratingExact":5)", 8},     {R"("rating":4.5,"ratingExact":0)", 9},
+      {R"("rating":null,"ratingExact":null)", -1},
+  };
+  for (const auto& [fields, halves] : cases) {
+    auto session = makeJsonSession({{200, std::string(R"({"id":"b1","title":"Dune",)") + fields + "}"}});
+    Client::BookDetail detail;
+    ASSERT_EQ(session->fetchBookDetail("b1", "dev1", detail), Client::OK) << fields;
+    EXPECT_EQ(detail.ratingHalves, halves) << fields;
+  }
+}
+
+TEST_F(BookOrbitCatalogClientTest, FetchBookDetailMalformedRatingIsUnratedNotAGuess) {
+  for (const char* rating : {"4.3", "7", "-1", "\"4\"", "true", "5.0001"}) {
+    auto session = makeJsonSession({{200, std::string(R"({"id":"b1","title":"Dune","rating":)") + rating + "}"}});
+    Client::BookDetail detail;
+    ASSERT_EQ(session->fetchBookDetail("b1", "dev1", detail), Client::OK) << rating;
+    EXPECT_EQ(detail.ratingHalves, -1) << rating;
+  }
+}
+
+TEST_F(BookOrbitCatalogClientTest, RatingTextShowsExactHalfSteps) {
+  EXPECT_EQ(Client::ratingText(9), "4.5/5");
+  EXPECT_EQ(Client::ratingText(1), "0.5/5");
+  EXPECT_EQ(Client::ratingText(8), "4/5");
+  EXPECT_EQ(Client::ratingText(10), "5/5");
+  EXPECT_EQ(Client::ratingText(0), "0/5");
+  EXPECT_EQ(Client::ratingText(-1), "");
+  EXPECT_EQ(Client::ratingText(11), "");
 }
 
 TEST_F(BookOrbitCatalogClientTest, FetchBookDetailMissingReadStatusAndRatingDefaultToUnset) {
@@ -780,7 +817,7 @@ TEST_F(BookOrbitCatalogClientTest, FetchBookDetailMissingReadStatusAndRatingDefa
   Client::BookDetail detail;
   ASSERT_EQ(session->fetchBookDetail("b1", "dev1", detail), Client::OK);
   EXPECT_TRUE(detail.readStatus.empty());
-  EXPECT_EQ(detail.rating, -1);
+  EXPECT_EQ(detail.ratingHalves, -1);
 }
 
 // ---- setReadStatus ------------------------------------------------------------------------------
@@ -855,8 +892,8 @@ TEST_F(BookOrbitCatalogClientTest, SetRatingSendsPutWithIntegerBodyAndParsesEcho
   FakeKOSyncTransport* fake = nullptr;
   auto session = makeJsonSession({{200, R"({"rating":4})"}}, &fake);
   int outRating = -1;
-  ASSERT_EQ(session->setRating("b1", 4, outRating), Client::OK);
-  EXPECT_EQ(outRating, 4);
+  ASSERT_EQ(session->setRating("b1", 8, outRating), Client::OK);
+  EXPECT_EQ(outRating, 8);
   ASSERT_EQ(fake->requests.size(), 1u);
   EXPECT_EQ(fake->requests[0].method, "PUT");
   EXPECT_NE(fake->requests[0].url.find("books/b1/rating"), std::string::npos) << fake->requests[0].url;
@@ -883,11 +920,38 @@ TEST_F(BookOrbitCatalogClientTest, SetRatingAcceptsZero) {
   EXPECT_NE(fake->requests[0].payload.find(R"("rating":0)"), std::string::npos) << fake->requests[0].payload;
 }
 
+TEST_F(BookOrbitCatalogClientTest, SetRatingSendsEveryHalfStepExactlyAndAdoptsOnlyTheEcho) {
+  for (int halves = 1; halves <= Client::MAX_RATING_HALVES; ++halves) {
+    const std::string wire = std::to_string(halves / 2) + (halves % 2 ? ".5" : "");
+    FakeKOSyncTransport* fake = nullptr;
+    auto session = makeJsonSession({{200, R"({"rating":)" + wire + "}"}}, &fake);
+    int outRating = -1;
+    ASSERT_EQ(session->setRating("b1", halves, outRating), Client::OK) << halves;
+    EXPECT_EQ(outRating, halves);
+    ASSERT_EQ(fake->requests.size(), 1u);
+    EXPECT_EQ(fake->requests[0].payload, R"({"rating":)" + wire + "}") << halves;
+  }
+}
+
+TEST_F(BookOrbitCatalogClientTest, SetRatingFailureOrIllegalEchoNeverReportsTheRequestedValue) {
+  const std::pair<int, const char*> responses[] = {
+      {200, R"({"rating":4.3})"}, {200, R"({"rating":"4.5"})"}, {200, R"({"rating":9})"},
+      {500, R"({"rating":4.5})"}, {400, ""},                    {200, "not json"},
+      {200, "{}"},                {200, R"({"readStatus":"read"})"},
+  };
+  for (const auto& [code, body] : responses) {
+    auto session = makeJsonSession({{code, body}});
+    int outRating = 9;
+    EXPECT_NE(session->setRating("b1", 9, outRating), Client::OK) << code << body;
+    EXPECT_EQ(outRating, -1) << code << body;
+  }
+}
+
 TEST_F(BookOrbitCatalogClientTest, SetRatingRejectsOutOfRangeWithoutSendingARequest) {
   FakeKOSyncTransport* fake = nullptr;
   auto session = makeJsonSession({}, &fake);
   int outRating = -1;
-  EXPECT_EQ(session->setRating("b1", 6, outRating), Client::BAD_REQUEST);
+  EXPECT_EQ(session->setRating("b1", 11, outRating), Client::BAD_REQUEST);
   EXPECT_EQ(session->setRating("b1", -2, outRating), Client::BAD_REQUEST);
   EXPECT_TRUE(fake->requests.empty());
 }

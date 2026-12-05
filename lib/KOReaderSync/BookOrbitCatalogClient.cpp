@@ -193,6 +193,18 @@ std::string boundedString(const char* value, size_t maxChars) {
 }
 constexpr size_t MAX_ID_CHARS = 128;
 
+// A JSON number that is an exact half-star step 0..MAX_RATING_HALVES. Strings, booleans, 4.3, 7 and
+// negative numbers are not; null is handled by the callers, which keep it apart from 0.
+bool ratingHalvesFrom(JsonVariantConst value, int& halves) {
+  if (!value.is<float>() && !value.is<int>()) return false;
+  const double doubled = value.as<double>() * 2.0;
+  if (!(doubled >= 0.0 && doubled <= BookOrbitCatalogClient::MAX_RATING_HALVES)) return false;
+  const int rounded = static_cast<int>(doubled + 0.5);
+  if (doubled - rounded > 1e-6 || rounded - doubled > 1e-6) return false;
+  halves = rounded;
+  return true;
+}
+
 bool isLowerHex32(const char* s) {
   size_t n = 0;
   for (; s[n] != '\0'; ++n) {
@@ -667,10 +679,12 @@ BookOrbitCatalogClient::Error BookOrbitCatalogClient::Session::fetchBookDetail(c
         out.readStatus = boundedString(readStatus, MAX_STATUS_CHARS);
       }
       // Never `doc["rating"] | -1` here: ArduinoJson's `|` operator only yields the fallback on a
-      // TYPE mismatch, and a JSON number (including a JSON null, which is its own type) both parse
-      // as themselves -- `| -1` would happily return 0 for an explicit `"rating":0` and never
-      // actually distinguish "unrated" from "unrated". isNull() is the correct, explicit check.
-      out.rating = doc["rating"].isNull() ? -1 : doc["rating"].as<int>();
+      // TYPE mismatch, so an explicit `"rating":0` must stay 0 and only null/absent is unrated.
+      // ratingExact documents odd half steps only (0.5 ... 4.5); anything else there must not
+      // override a valid rating.
+      int halves = -1;
+      if (ratingHalvesFrom(doc["ratingExact"], halves) && halves % 2 == 1) out.ratingHalves = halves;
+      else if (ratingHalvesFrom(doc["rating"], halves)) out.ratingHalves = halves;
     }
   }
 
@@ -741,14 +755,20 @@ BookOrbitCatalogClient::Error BookOrbitCatalogClient::Session::setReadStatus(con
   return result;
 }
 
-BookOrbitCatalogClient::Error BookOrbitCatalogClient::Session::setRating(const std::string& bookId, const int rating,
-                                                                         int& outRating,
+std::string BookOrbitCatalogClient::ratingText(const int ratingHalves) {
+  if (ratingHalves < 0 || ratingHalves > MAX_RATING_HALVES) return "";
+  return std::to_string(ratingHalves / 2) + (ratingHalves % 2 ? ".5" : "") + "/5";
+}
+
+BookOrbitCatalogClient::Error BookOrbitCatalogClient::Session::setRating(const std::string& bookId,
+                                                                         const int ratingHalves,
+                                                                         int& outRatingHalves,
                                                                          const AbortCallback& shouldAbort) {
-  outRating = -1;
+  outRatingHalves = -1;
   lastHttpCode_ = 0;
   if (!BOOKORBIT_STORE.hasCredentials()) return NO_CREDENTIALS;
   if (bookId.empty() || bookId.size() > MAX_ID_CHARS) return BAD_REQUEST;
-  if (rating < -1 || rating > 5) return BAD_REQUEST;
+  if (ratingHalves < -1 || ratingHalves > MAX_RATING_HALVES) return BAD_REQUEST;
 
   const std::string url =
       BOOKORBIT_STORE.getBaseUrl() + "/plugin/catalog/books/" + encodeQueryValue(bookId) + "/rating";
@@ -756,10 +776,12 @@ BookOrbitCatalogClient::Error BookOrbitCatalogClient::Session::setRating(const s
   if (heapTooLowForRequest()) return LOW_MEMORY;
 
   JsonDocument doc;
-  if (rating < 0) {
+  if (ratingHalves < 0) {
     doc["rating"] = nullptr;
+  } else if (ratingHalves % 2 == 0) {
+    doc["rating"] = ratingHalves / 2;
   } else {
-    doc["rating"] = rating;
+    doc["rating"] = ratingHalves / 2.0;
   }
   std::string body;
   serializeJson(doc, body);
@@ -791,7 +813,12 @@ BookOrbitCatalogClient::Error BookOrbitCatalogClient::Session::setRating(const s
       LOG_DBG("BOCatalog", "Rating response: unparseable or unexpected shape (%s)", error.c_str());
       result = JSON_ERROR;
     } else {
-      outRating = responseDoc["rating"].isNull() ? -1 : responseDoc["rating"].as<int>();
+      // A present null confirms a clear; a missing member confirms nothing.
+      int halves = -1;
+      const JsonVariantConst echoed = responseDoc["rating"];
+      if (!responseDoc.as<JsonObjectConst>()["rating"].isUnbound() && echoed.isNull()) outRatingHalves = -1;
+      else if (ratingHalvesFrom(echoed, halves)) outRatingHalves = halves;
+      else result = JSON_ERROR;
     }
   }
 

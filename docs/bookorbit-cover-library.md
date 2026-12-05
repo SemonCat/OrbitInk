@@ -119,6 +119,18 @@ Catalog cache version 3 adds the `hasCover` bit and still reads versions 1 and 2
 old caches simply have no newly advertised covers. Existing cached BMPs can render
 regardless of that hint. No account/cache/data migration is destructive.
 
+## Half-star rating
+
+Detail and the rating picker use exact half steps (stored as integer halves, never floats):
+No rating, 0.5/5, 1/5 ... 4.5/5, 5/5, eleven rows that page on the small X3 list with the
+current value marked. Detail reads an odd half step from BookOrbit's `ratingExact` first
+(its `rating` stays the whole-star integer for older clients), else a legal `rating`,
+including a fractional one. Null/absent is unrated and an explicit 0 stays a distinct legacy
+0; malformed values read as unrated. The PUT sends whole steps as integers and half steps
+as `x.5`; only a legal echo, or an explicit `"rating":null`, is adopted, so a failed write or
+a missing/illegal echo never changes the displayed rating. A BookOrbit server without
+`ratingExact` shows a stored 4.5 as 5/5. Reading position code is unchanged.
+
 ## Acceptance
 
 Run `uv run --with pillow python scripts/sim_bookorbit_library_smoke.py --no-build`
