@@ -13,7 +13,8 @@ class BookOrbitCoverCache {
   std::string pathFor(const std::string& bookId) const;
   bool available(const std::string& bookId) const;
   bool fetch(BookOrbitCatalogClient::Session& session, const std::string& bookId,
-             const BookOrbitCatalogClient::AbortCallback& abort, const std::vector<std::string>& visibleIds);
+             const BookOrbitCatalogClient::AbortCallback& abort, const std::vector<std::string>& visibleIds,
+             bool compactX3 = false);
 
  private:
   std::string directory;

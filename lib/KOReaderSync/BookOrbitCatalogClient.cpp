@@ -378,13 +378,15 @@ BookOrbitCatalogClient::Error BookOrbitCatalogClient::Session::fetchRootSections
 }
 
 BookOrbitCatalogClient::Error BookOrbitCatalogClient::Session::fetchThumbnail(
-    const std::string& bookId, const std::string& scratchPath, const AbortCallback& shouldAbort) {
+    const std::string& bookId, const std::string& scratchPath, const AbortCallback& shouldAbort,
+    const bool compactX3) {
   lastHttpCode_ = 0;
   if (!BOOKORBIT_STORE.hasCredentials()) return NO_CREDENTIALS;
   if (bookId.empty() || bookId.size() > 20 ||
       bookId.find_first_not_of("0123456789") != std::string::npos || scratchPath.empty()) return BAD_REQUEST;
   if (heapTooLowForRequest()) return LOW_MEMORY;
-  if (!transport_->begin(BOOKORBIT_STORE.getBaseUrl() + "/plugin/catalog/books/" + bookId + "/thumbnail"))
+  if (!transport_->begin(BOOKORBIT_STORE.getBaseUrl() + "/plugin/catalog/books/" + bookId + "/thumbnail" +
+                        (compactX3 ? "?variant=x3" : "")))
     return BAD_REQUEST;
   applyBookOrbitAuthHeaders(*transport_);
   transport_->setTimeout(3000);
@@ -396,7 +398,7 @@ BookOrbitCatalogClient::Error BookOrbitCatalogClient::Session::fetchThumbnail(
   size_t received = 0;
   bool failed = false;
   const int code = transport_->sendRequest("GET", nullptr, 0, [&](const uint8_t* bytes, size_t size) {
-    if (failed || size > 96 * 1024 - received) { failed = true; return false; }
+    if (failed || size > MAX_THUMBNAIL_BYTES - received) { failed = true; return false; }
     received += size;
     if (output.write(bytes, size) != size) { failed = true; return false; }
     return true;

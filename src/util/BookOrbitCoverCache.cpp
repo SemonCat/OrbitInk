@@ -130,14 +130,14 @@ bool BookOrbitCoverCache::makeRoom(const std::vector<std::string>& visibleIds) {
 
 bool BookOrbitCoverCache::fetch(BookOrbitCatalogClient::Session& session, const std::string& bookId,
                                const BookOrbitCatalogClient::AbortCallback& abort,
-                               const std::vector<std::string>& visibleIds) {
+                               const std::vector<std::string>& visibleIds, const bool compactX3) {
   const auto path = pathFor(bookId);
   if (path.empty() || !Storage.ensureDirectoryExists(directory.c_str()) ||
       !AtomicFileReplace::recover(MODULE, path)) return false;
   if (available(bookId)) return true;
   if (!makeRoom(visibleIds)) return false;
   const std::string raw = directory + "/download.tmp";
-  const auto error = session.fetchThumbnail(bookId, raw, abort);
+  const auto error = session.fetchThumbnail(bookId, raw, abort, compactX3);
   if (error != BookOrbitCatalogClient::OK) return false;
   HalFile input, output;
   bool png = false;

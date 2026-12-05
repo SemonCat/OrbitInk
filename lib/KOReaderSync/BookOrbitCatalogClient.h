@@ -226,9 +226,13 @@ class BookOrbitCatalogClient {
     /** GET .../plugin/catalog/books, filtered/paged/sorted per `query`. */
     Error fetchBooks(const BookQuery& query, BookPage& out, const AbortCallback& shouldAbort = nullptr);
     // Fixed authenticated endpoint derived from a numeric book id; never follows thumbnailUrl.
-    // Optional media: 96 KiB maximum streamed to an app-owned scratch path, 3 second timeout.
+    // Optional media: MAX_THUMBNAIL_BYTES maximum streamed to an app-owned scratch path, 3 second
+    // timeout. `compactX3` appends the fixed `?variant=x3` opt-in, asking a server that supports it
+    // for a <= 224 x 332 baseline JPEG under the cap. A server without it ignores the query and
+    // sends the original, which this cap still declines when it is too large.
     Error fetchThumbnail(const std::string& bookId, const std::string& scratchPath,
-                         const AbortCallback& shouldAbort = nullptr);
+                         const AbortCallback& shouldAbort = nullptr, bool compactX3 = false);
+    static constexpr size_t MAX_THUMBNAIL_BYTES = 96 * 1024;
 
     /**
      * GET .../plugin/catalog/sections/{sectionId} -- facet listing for one of the server's

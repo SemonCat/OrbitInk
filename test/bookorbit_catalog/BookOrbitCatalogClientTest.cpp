@@ -112,6 +112,20 @@ TEST_F(BookOrbitCatalogClientTest, ThumbnailStreamsBoundedBinaryToScratchAndRest
   EXPECT_FALSE(fake->headers.empty());
 }
 
+TEST_F(BookOrbitCatalogClientTest, ThumbnailCompactX3AddsOnlyTheFixedOptInAndKeepsTheCap) {
+  FakeKOSyncTransport* fake = nullptr;
+  const std::string fits(Client::Session::MAX_THUMBNAIL_BYTES, 'j');
+  auto session = makeJsonSession({{200, fits}, {200, fits + "x"}}, &fake);
+  ASSERT_EQ(session->fetchThumbnail("224", "/cover/download.tmp", nullptr, true), Client::OK);
+  EXPECT_EQ(fake->urls.front(), "https://books.example.test/api/v1/koreader/plugin/catalog/books/224/thumbnail?variant=x3");
+  EXPECT_EQ(testStorage().files["/cover/download.tmp"].size(), Client::Session::MAX_THUMBNAIL_BYTES);
+  // An older server ignores the query and may send an original past the cap: declined, no scratch.
+  EXPECT_EQ(session->fetchThumbnail("225", "/cover/download.tmp", nullptr, true), Client::FILE_ERROR);
+  EXPECT_EQ(fake->urls.back(), "https://books.example.test/api/v1/koreader/plugin/catalog/books/225/thumbnail?variant=x3");
+  EXPECT_EQ(testStorage().files.count("/cover/download.tmp"), 0u);
+  EXPECT_EQ(Client::Session::MAX_THUMBNAIL_BYTES, 96u * 1024u);
+}
+
 TEST_F(BookOrbitCatalogClientTest, ThumbnailRejectsUrlInjectionWithoutRequest) {
   FakeKOSyncTransport* fake = nullptr;
   auto session = makeJsonSession({}, &fake);

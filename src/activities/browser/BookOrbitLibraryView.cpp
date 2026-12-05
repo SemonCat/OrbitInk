@@ -125,7 +125,7 @@ void BookOrbitCatalogBrowserActivity::fetchVisibleCover() {
     const bool fetched = coverCache->fetch(catalogSession(), books[i].id, [this] {
       gpio.update();
       return mappedInput.wasAnyPressed();
-    }, visibleIds);
+    }, visibleIds, gpio.deviceIsX3());
     if (fetched) requestUpdate();
     // Only one optional request per loop; input always gets another turn.
     return;

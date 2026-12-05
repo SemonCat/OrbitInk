@@ -76,6 +76,15 @@ also verified `metadata/lib/cover.ts` and `common/book-cover-storage.ts` at the 
 server commit: generated `thumbnail.jpg` fits inside 400 x 600, JPEG quality 90,
 without enlargement. The existing decoder supports that baseline JPEG shape.
 The device's 96 KiB transfer ceiling may still decline a noisy large JPEG.
+
+X3 compact covers: on X3 (`gpio.deviceIsX3()`, passed by the browser to the cover cache)
+the request adds the fixed opt-in `?variant=x3`. A BookOrbit server with the compact
+variant re-encodes the stored thumbnail into a baseline 8-bit JPEG of at most 224 x 332
+(aspect kept, never enlarged) under 96 KiB, with its own profile ETag; the stored
+original is unchanged. A server without it ignores the query and sends the original, so
+covers that fit keep working and larger ones are still declined by the same 96 KiB
+ceiling. X4 requests and URLs are unchanged. The BMP cache key is unchanged because the
+converted 112 x 166 BMP is the same target for either source.
 The client
 constructs this endpoint from a numeric ID (at most 20 digits), never from the supplied
 `thumbnailUrl`. It uses the existing configured BookOrbit base, credentials, TLS heap
