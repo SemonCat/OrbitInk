@@ -1987,16 +1987,23 @@ void EpubReaderActivity::renderContents(std::unique_ptr<Page> page, const int or
   const auto tPrewarm = millis();
 #if defined(ORBITINK_PERF_TRACE) && ORBITINK_PERF_TRACE
   {
-    // SD glyph I/O of this page's prewarm, summed over every SD font it touched.
-    uint32_t seeks = 0, bytes = 0, glyphs = 0;
+    // This page's glyph prewarm, summed over all SD fonts. The PrewarmScope constructor resets
+    // every SD font's stats, so fonts this page did not touch contribute 0. render.prewarm is
+    // (SD seeks, arena bitmap bytes); arena bytes include the bitmaps carried over from the
+    // previous page, reported again in render.prewarm_reuse (glyphs, bytes). Bytes read from
+    // SD = arena bytes - reused bytes.
+    uint32_t seeks = 0, bytes = 0, glyphs = 0, reusedGlyphs = 0, reusedBytes = 0;
     for (const auto& [id, font] : renderer.getSdCardFonts()) {
       const auto& st = font->getStats();
       seeks += st.seekCount;
       bytes += st.bitmapBytes;
       glyphs += st.uniqueGlyphs;
+      reusedGlyphs += st.reusedGlyphs;
+      reusedBytes += st.reusedBitmapBytes;
     }
     PERF_MARK("render.prewarm", seeks, bytes);
     PERF_MARK("render.prewarm_glyphs", glyphs);
+    PERF_MARK("render.prewarm_reuse", reusedGlyphs, reusedBytes);
   }
 #endif
 

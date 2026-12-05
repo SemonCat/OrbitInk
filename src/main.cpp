@@ -822,8 +822,8 @@ void loop() {
   activityManager.loop();
   const unsigned long activityDuration = millis() - activityStartTime;
 #if defined(ORBITINK_PERF_TRACE) && ORBITINK_PERF_TRACE
-  // Print buffered timing marks only once no render is in flight (see PerfTrace.h).
-  if (!RenderLock::peek()) PERF_FLUSH();
+  // Print a few buffered timing marks while no render is in flight (see PerfTrace.h).
+  if (!RenderLock::peek()) PERF_FLUSH([] { return RenderLock::peek(); });
 #endif
 
   const unsigned long loopDuration = millis() - loopStartTime;

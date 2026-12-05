@@ -31,6 +31,8 @@ std::atomic<uint32_t> dropped{0};
 // Last mark time, so flush() can wait until a burst of marks (one page turn) has gone quiet.
 std::atomic<uint32_t> lastMarkUs{0};
 constexpr uint32_t QUIET_US = 300 * 1000;
+// Lines printed per flush() call, so one main-loop pass spends at most a few ms on serial output.
+constexpr uint32_t LINES_PER_FLUSH = 12;
 }  // namespace
 
 void mark(const char* name, const uint32_t a, const uint32_t b, const char* detail) {
@@ -57,14 +59,19 @@ void mark(const char* name, const uint32_t a, const uint32_t b, const char* deta
   lastMarkUs.store(us, std::memory_order_relaxed);
 }
 
-void flush() {
+void flush(bool (*busy)()) {
   uint32_t read = readIndex.load(std::memory_order_relaxed);
   if (read == writeIndex.load(std::memory_order_acquire)) return;
-  if (static_cast<uint32_t>(micros()) - lastMarkUs.load(std::memory_order_relaxed) < QUIET_US) return;
+  const uint32_t quietSince = lastMarkUs.load(std::memory_order_relaxed);
+  if (static_cast<uint32_t>(micros()) - quietSince < QUIET_US) return;
   // Pair the micros() clock with millis() so traces align with the [ms] log prefix.
   logPrintf("INF", "PERF", "clock ms=%lu us=%lu\n", static_cast<unsigned long>(millis()),
             static_cast<unsigned long>(micros()));
-  while (read != writeIndex.load(std::memory_order_acquire)) {
+  for (uint32_t printed = 0; printed < LINES_PER_FLUSH && read != writeIndex.load(std::memory_order_acquire);
+       ++printed) {
+    // Stop as soon as new work starts: a new mark means a measured interval is open, and busy()
+    // reports a render in flight. The rest prints on a later call.
+    if (lastMarkUs.load(std::memory_order_relaxed) != quietSince || (busy && busy())) return;
     Entry& e = entries[read % CAPACITY];
     if (!e.ready.load(std::memory_order_acquire)) break;  // claimed but not yet published
     logPrintf("INF", "PERF", "%s us=%lu a=%lu b=%lu d=%s\n", e.name, static_cast<unsigned long>(e.us),
@@ -72,6 +79,7 @@ void flush() {
     e.ready.store(false, std::memory_order_relaxed);
     readIndex.store(++read, std::memory_order_release);
   }
+  if (read != writeIndex.load(std::memory_order_acquire)) return;  // report drops after the backlog
   const uint32_t lost = dropped.exchange(0, std::memory_order_relaxed);
   if (lost > 0) logPrintf("INF", "PERF", "dropped n=%lu\n", static_cast<unsigned long>(lost));
 }
