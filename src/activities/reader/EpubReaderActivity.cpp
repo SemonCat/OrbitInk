@@ -1977,6 +1977,13 @@ void EpubReaderActivity::renderContents(std::unique_ptr<Page> page, const int or
   // viewable-area helpers, same as the real (non-scan) call to this function
   // later in this method.
   auto* fcm = renderer.getFontCacheManager();
+#if defined(ORBITINK_PERF_TRACE) && ORBITINK_PERF_TRACE
+  // Heap the SD font cache decisions are about to see: the scope's clearCache() retention floor,
+  // then the union, resident and reuse gates in endScanAndPrewarm(). A trace build has less heap
+  // than production (see PerfTrace.h), so read reuse results against these numbers.
+  PERF_MARK("render.prewarm_heap", static_cast<uint32_t>(ESP.getFreeHeap()),
+            static_cast<uint32_t>(ESP.getMaxAllocHeap()));
+#endif
   auto scope = fcm->createPrewarmScope();
   if (!page->render(renderer, fontId, orientedMarginLeft, orientedMarginTop, &cancellation)) {
     scope.cancel();

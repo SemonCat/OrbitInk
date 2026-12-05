@@ -20,6 +20,15 @@
 // button closed: the reader-idle poll period (up to 50 ms) and the 5 ms debounce come before it.
 // Panel BUSY waits are marked in HalPowerManager. Wall-clock press-to-panel timing needs an
 // external probe; this trace does not provide an end-to-end device number by itself.
+//
+// Footprint: the queue is 128 entries of 44 bytes, about 5.6 KiB of .bss plus a few counters, so a
+// trace build starts with that much less heap than the production build it characterizes. SD font
+// caching is heap-gated (retention floor, union, resident and reuse gates, arena retries), so a
+// trace build can take a different prewarm path near those limits. The reader marks
+// render.prewarm_heap (a = free heap, b = largest free block) just before each page's prewarm, so
+// every trace shows the heap those gates saw. Reading the largest free block walks the heap, and
+// that cost falls between render.page and render.prewarm in trace builds only. The queue is sized
+// to hold a whole boot plus the first render without drops.
 #include <cstdint>
 
 #if defined(ORBITINK_PERF_TRACE) && ORBITINK_PERF_TRACE
