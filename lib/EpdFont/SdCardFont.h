@@ -132,6 +132,10 @@ class SdCardFont {
     uint32_t overflowSdReadTimeMs = 0;
     uint32_t overflowSeekCount = 0;
     uint32_t overflowBitmapBytes = 0;
+    // Glyphs (and their bitmap bytes, included in bitmapBytes) a prewarm kept from the previous
+    // page's arena instead of reading them from SD again.
+    uint32_t reusedGlyphs = 0;
+    uint32_t reusedBitmapBytes = 0;
   };
   void logStats(const char* label = "SDCF");
   void resetStats();

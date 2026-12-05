@@ -45,14 +45,61 @@
 // Fail only the tiny fixture's bitmap sizes; all other real allocations run normally.
 static size_t rejectBitmapAtLeast = 0;
 static size_t largestNothrowArray = 0;
+// Fail every nothrow array allocation of exactly this size (0 = off).
+static size_t rejectNothrowExactly = 0;
+
+// Live nothrow array blocks, tracked only while trackNothrow is set, so a test can see what is
+// still allocated when a given allocation is requested. liveBytesAtWatch records the tracked live
+// bytes at the first request of watchNothrowSize.
+static bool trackNothrow = false;
+static size_t watchNothrowSize = 0;
+static size_t liveBytesAtWatch = SIZE_MAX;
+static size_t trackedLiveBytes = 0;
+struct TrackedBlock {
+  void* ptr;
+  size_t size;
+};
+static TrackedBlock trackedBlocks[256];
+
+static void untrackNothrow(void* ptr) {
+  for (auto& block : trackedBlocks) {
+    if (ptr != nullptr && block.ptr == ptr) {
+      trackedLiveBytes -= block.size;
+      block = {nullptr, 0};
+      return;
+    }
+  }
+}
+
 void* operator new[](std::size_t size, const std::nothrow_t&) noexcept {
   if (rejectBitmapAtLeast && size >= rejectBitmapAtLeast && size <= 4096 && size % 300 == 0) return nullptr;
+  if (rejectNothrowExactly && size == rejectNothrowExactly) return nullptr;
+  if (trackNothrow && size == watchNothrowSize && liveBytesAtWatch == SIZE_MAX) liveBytesAtWatch = trackedLiveBytes;
   largestNothrowArray = std::max(largestNothrowArray, size);
+  void* ptr = nullptr;
   try {
-    return ::operator new[](size);
+    ptr = ::operator new[](size);
   } catch (...) {
     return nullptr;
   }
+  if (trackNothrow) {
+    for (auto& block : trackedBlocks) {
+      if (block.ptr == nullptr) {
+        block = {ptr, size};
+        trackedLiveBytes += size;
+        break;
+      }
+    }
+  }
+  return ptr;
+}
+void operator delete[](void* ptr) noexcept {
+  untrackNothrow(ptr);
+  ::operator delete(ptr);
+}
+void operator delete[](void* ptr, std::size_t) noexcept {
+  untrackNothrow(ptr);
+  ::operator delete(ptr);
 }
 
 namespace {
@@ -889,4 +936,501 @@ TEST(SdCardFontCorruptGlyph, ValidFontKeepsItsReadCountsAndBitmaps) {
   // One contiguous metadata run + one contiguous bitmap run for the five sorted glyphs.
   EXPECT_EQ(HalStorage::readCount(), 10u);
   for (const uint32_t cp : {'A', 'B', 'C', 'D'}) EXPECT_EQ(miniGlyph(font, cp)->dataLength, 300);
+}
+
+// load() reads the interval table in bounded chunks. These fonts are sparse (every other
+// codepoint), so each glyph is its own interval: 300 takes the compact BMP table, 1500 the packed
+// BMP coverage index, and supplementary-plane codepoints the full 12-byte table. Each glyph carries
+// a distinct advance so a lookup that lands on the wrong global glyph index is caught.
+namespace {
+std::vector<uint8_t> buildSparseCpfont(const uint32_t base, const uint32_t count, std::vector<uint32_t>& cps) {
+  cps.clear();
+  for (uint32_t i = 0; i < count; ++i) cps.push_back(base + 2 * i);
+  auto bytes = buildCpfont(cps);
+  std::vector<uint32_t> all = cps;
+  all.push_back(REPLACEMENT_GLYPH);
+  std::sort(all.begin(), all.end());
+  for (uint32_t i = 0; i < all.size(); ++i) {
+    EpdGlyph g = readGlyphRecord(bytes, i);
+    g.advanceX = static_cast<uint16_t>(16 * (1 + i % 13));
+    writeGlyphRecord(bytes, i, g);
+  }
+  return bytes;
+}
+
+uint16_t expectedSparseAdvance(const std::vector<uint32_t>& cps, const uint32_t cp) {
+  std::vector<uint32_t> all = cps;
+  all.push_back(REPLACEMENT_GLYPH);
+  std::sort(all.begin(), all.end());
+  const auto index = static_cast<uint32_t>(std::lower_bound(all.begin(), all.end(), cp) - all.begin());
+  return static_cast<uint16_t>(16 * (1 + index % 13));
+}
+}  // namespace
+
+TEST(SdCardFontLoad, IntervalTablesLoadInChunksWithIdenticalLookups) {
+  struct Case {
+    uint32_t base;
+    uint32_t count;
+  };
+  for (const Case c : {Case{0x4E00, 300}, Case{0x4E00, 1500}, Case{0x20000, 300}}) {
+    SCOPED_TRACE(testing::Message() << "base=0x" << std::hex << c.base << std::dec << " count=" << c.count);
+    std::vector<uint32_t> cps;
+    HalStorage::resetTestFiles();
+    HalStorage::registerTestFile(TEST_PATH, buildSparseCpfont(c.base, c.count, cps));
+    ESP.freeHeap = ESP.maxAllocHeap = 0xFFFFFFFFu;
+    SdCardFont font;
+    HalStorage::resetReadCount();
+    ASSERT_TRUE(font.load(TEST_PATH));
+    // Header + TOC, then two passes over count+1 intervals (the replacement glyph adds one).
+    const size_t intervals = c.count + 1;
+    const size_t chunkedPass = (intervals + 63) / 64;
+    EXPECT_LE(HalStorage::readCount(), 2 + 2 * chunkedPass) << "one read per interval record is back";
+    for (const uint32_t cp : cps) {
+      ASSERT_EQ(font.measureAdvance(cp, 0), expectedSparseAdvance(cps, cp)) << "cp=0x" << std::hex << cp;
+    }
+    // Gaps between the sparse codepoints stay uncovered: measured as the replacement glyph.
+    EXPECT_EQ(font.measureAdvance(cps.front() + 1, 0), expectedSparseAdvance(cps, REPLACEMENT_GLYPH));
+    EXPECT_EQ(font.prewarm("\xEF\xBF\xBD", 1, false), 0);
+  }
+}
+
+TEST(SdCardFontLoad, TruncatedIntervalTableStillFailsToLoad) {
+  std::vector<uint32_t> cps;
+  const auto bytes = buildSparseCpfont(0x4E00, 300, cps);
+  // Cut inside interval record 130 (third chunk), inside the very first record, and exactly at the
+  // first and second 64-record chunk boundaries (the next chunk read returns no bytes at all).
+  for (const size_t keep : {size_t{64 + 12 * 130 + 5}, size_t{64 + 7}, size_t{64 + 12 * 64}, size_t{64 + 12 * 128}}) {
+    SCOPED_TRACE(keep);
+    HalStorage::resetTestFiles();
+    HalStorage::registerTestFile(TEST_PATH, std::vector<uint8_t>(bytes.begin(), bytes.begin() + keep));
+    SdCardFont font;
+    EXPECT_FALSE(font.load(TEST_PATH));
+    EXPECT_FALSE(font.hasStyle(0));
+  }
+}
+
+// Page-to-page glyph reuse at reading-time heap (device-like: the union and resident paths are
+// off). Every glyph gets distinct bitmap bytes so a glyph served from the wrong arena slot fails.
+namespace {
+constexpr uint16_t REUSE_GLYPH_BYTES = 300;  // 28pt-class CJK glyph size; 40 glyphs > 8 KiB resident cap
+
+std::vector<uint8_t> buildDistinctBitmapCpfont(const std::vector<uint32_t>& cps, std::vector<uint32_t>& sortedAll) {
+  auto bytes = buildCpfont(cps, REUSE_GLYPH_BYTES);
+  sortedAll = cps;
+  sortedAll.push_back(REPLACEMENT_GLYPH);
+  std::sort(sortedAll.begin(), sortedAll.end());
+  const size_t bitmapStart = bytes.size() - sortedAll.size() * REUSE_GLYPH_BYTES;
+  for (size_t i = 0; i < sortedAll.size(); ++i) {
+    for (size_t b = 0; b < REUSE_GLYPH_BYTES; ++b) {
+      bytes[bitmapStart + i * REUSE_GLYPH_BYTES + b] = static_cast<uint8_t>(i * 31 + b * 7 + 1);
+    }
+  }
+  return bytes;
+}
+
+std::string utf8Of(const std::vector<uint32_t>& cps) {
+  std::string out;
+  for (const uint32_t cp : cps) utf8AppendCodepoint(cp, out);
+  return out;
+}
+
+// Every page glyph is served with its own record fields and exactly its own bitmap bytes.
+void expectBitmapsMatchFile(SdCardFont& font, const std::vector<uint8_t>& file, const std::vector<uint32_t>& sortedAll,
+                            const std::vector<uint32_t>& page) {
+  size_t bitmapBytes = 0;
+  for (uint32_t i = 0; i < sortedAll.size(); ++i) bitmapBytes += readGlyphRecord(file, i).dataLength;
+  const size_t bitmapStart = file.size() - bitmapBytes;
+  const EpdFontData* data = font.getEpdFont(0)->data;
+  for (const uint32_t cp : page) {
+    const EpdGlyph* glyph = miniGlyph(font, cp);
+    ASSERT_NE(glyph, nullptr) << std::hex << cp;
+    const auto index = static_cast<uint32_t>(std::lower_bound(sortedAll.begin(), sortedAll.end(), cp) - sortedAll.begin());
+    const EpdGlyph want = readGlyphRecord(file, index);
+    ASSERT_EQ(glyph->dataLength, want.dataLength) << std::hex << cp;
+    ASSERT_EQ(glyph->width, want.width) << std::hex << cp;
+    ASSERT_EQ(glyph->height, want.height) << std::hex << cp;
+    ASSERT_EQ(glyph->advanceX, want.advanceX) << std::hex << cp;
+    if (want.dataLength == 0) continue;
+    ASSERT_EQ(0, std::memcmp(data->bitmap + glyph->dataOffset, file.data() + bitmapStart + want.dataOffset,
+                             want.dataLength))
+        << "bitmap mismatch for cp 0x" << std::hex << cp;
+  }
+}
+
+std::vector<uint32_t> cjkRange(const uint32_t first, const uint32_t count) {
+  std::vector<uint32_t> out;
+  for (uint32_t i = 0; i < count; ++i) out.push_back(0x4E00 + first + i);
+  return out;
+}
+}  // namespace
+
+TEST(SdCardFontPageReuse, NextPageReadsOnlyNewGlyphsAndServesExactBitmaps) {
+  std::vector<uint32_t> sortedAll;
+  const auto file = buildDistinctBitmapCpfont(cjkRange(0, 120), sortedAll);
+  // Page A: glyphs 0..59; page B: 30..89; then back to A. The shared glyphs are one contiguous run
+  // at the end of A's arena, so the pack moves a single run down (mixed layouts are tested below).
+  const auto pageA = cjkRange(0, 60), pageB = cjkRange(30, 60);
+  HalStorage::resetTestFiles();
+  HalStorage::registerTestFile(TEST_PATH, file);
+  ESP.freeHeap = 47000;  // retained between pages (>= 40 KiB floor), too small for the union arena
+  ESP.maxAllocHeap = 27600;
+  SdCardFont font;
+  ASSERT_TRUE(font.load(TEST_PATH));
+  ASSERT_EQ(font.prewarm(utf8Of(pageA).c_str(), 1, false), 0);
+  expectBitmapsMatchFile(font, file, sortedAll, pageA);
+
+  font.clearCache();  // what every page's PrewarmScope does first
+  font.resetStats();
+  HalStorage::resetReadCount();
+  ASSERT_EQ(font.prewarm(utf8Of(pageB).c_str(), 1, false), 0);
+  const size_t reuseReads = HalStorage::readCount();
+  expectBitmapsMatchFile(font, file, sortedAll, pageB);
+  // 30 shared glyphs plus the replacement glyph come from the arena.
+  EXPECT_EQ(font.getStats().reusedGlyphs, 31u);
+  EXPECT_EQ(font.getStats().reusedBitmapBytes, 31u * REUSE_GLYPH_BYTES);
+
+  // Same page B on a cold font: what every page turn paid before.
+  SdCardFont cold;
+  ASSERT_TRUE(cold.load(TEST_PATH));
+  HalStorage::resetReadCount();
+  ASSERT_EQ(cold.prewarm(utf8Of(pageB).c_str(), 1, false), 0);
+  const size_t coldReads = HalStorage::readCount();
+  EXPECT_EQ(cold.getStats().reusedGlyphs, 0u);
+  // One record read and one bitmap read saved per reused glyph.
+  EXPECT_EQ(coldReads - reuseReads, 2u * 31u);
+
+  // Going back reuses the other half and still serves A's exact bytes.
+  font.clearCache();
+  font.resetStats();
+  ASSERT_EQ(font.prewarm(utf8Of(pageA).c_str(), 1, false), 0);
+  expectBitmapsMatchFile(font, file, sortedAll, pageA);
+  EXPECT_EQ(font.getStats().reusedGlyphs, 31u);
+
+}
+
+TEST(SdCardFontPageReuse, LargerNextPageFallsBackToFullLoadWithExactBitmaps) {
+  std::vector<uint32_t> sortedAll;
+  const auto file = buildDistinctBitmapCpfont(cjkRange(0, 160), sortedAll);
+  HalStorage::resetTestFiles();
+  HalStorage::registerTestFile(TEST_PATH, file);
+  ESP.freeHeap = 47000;
+  ESP.maxAllocHeap = 27600;
+  SdCardFont font;
+  ASSERT_TRUE(font.load(TEST_PATH));
+  const auto small = cjkRange(0, 30), large = cjkRange(10, 80);  // large outgrows small's arena
+  ASSERT_EQ(font.prewarm(utf8Of(small).c_str(), 1, false), 0);
+  font.clearCache();
+  font.resetStats();
+  HalStorage::resetReadCount();
+  ASSERT_EQ(font.prewarm(utf8Of(large).c_str(), 1, false), 0);
+  const size_t reads = HalStorage::readCount(), seeks = HalStorage::seekCount();
+  expectBitmapsMatchFile(font, file, sortedAll, large);
+  EXPECT_EQ(font.getStats().reusedGlyphs, 0u);
+  EXPECT_EQ(font.getStats().seekCount, seeks);
+  // Exactly the cold-load read count: one record and one bitmap read per glyph (+ replacement).
+  EXPECT_EQ(reads, 2u * 81u);
+
+  SdCardFont cold;
+  ASSERT_TRUE(cold.load(TEST_PATH));
+  HalStorage::resetReadCount();
+  ASSERT_EQ(cold.prewarm(utf8Of(large).c_str(), 1, false), 0);
+  // The re-read of the 21 reused records (10..29 and the replacement glyph) coalesces like the
+  // metadata loop: it splits the cold load's single 10..89 record run in two, one extra seek
+  // instead of one per reused record.
+  EXPECT_EQ(seeks, HalStorage::seekCount() + 1);
+}
+
+TEST(SdCardFontPageReuse, TightHeapReleasesArenaAndReadsEverything) {
+  std::vector<uint32_t> sortedAll;
+  const auto file = buildDistinctBitmapCpfont(cjkRange(0, 120), sortedAll);
+  HalStorage::resetTestFiles();
+  HalStorage::registerTestFile(TEST_PATH, file);
+  ESP.freeHeap = 30000;  // below the 40 KiB retention floor: clearCache() frees the arena
+  ESP.maxAllocHeap = 27600;
+  SdCardFont font;
+  ASSERT_TRUE(font.load(TEST_PATH));
+  ASSERT_EQ(font.prewarm(utf8Of(cjkRange(0, 60)).c_str(), 1, false), 0);
+  font.clearCache();
+  font.resetStats();
+  ASSERT_EQ(font.prewarm(utf8Of(cjkRange(30, 60)).c_str(), 1, false), 0);
+  EXPECT_EQ(font.getStats().reusedGlyphs, 0u);
+  expectBitmapsMatchFile(font, file, sortedAll, cjkRange(30, 60));
+}
+
+namespace {
+// Records the live nothrow array bytes at the first request of `size` during its lifetime.
+struct NothrowWatch {
+  explicit NothrowWatch(const size_t size) {
+    for (auto& block : trackedBlocks) block = {nullptr, 0};
+    trackedLiveBytes = 0;
+    watchNothrowSize = size;
+    liveBytesAtWatch = SIZE_MAX;
+    trackNothrow = true;
+  }
+  ~NothrowWatch() {
+    trackNothrow = false;
+    watchNothrowSize = 0;
+  }
+  NothrowWatch(const NothrowWatch&) = delete;
+  NothrowWatch& operator=(const NothrowWatch&) = delete;
+};
+
+bool cancelOnceReadsExceed(const void* context) {
+  return HalStorage::readCount() > *static_cast<const size_t*>(context);
+}
+
+// 120 CJK glyphs plus the replacement glyph, sized by index from a cycle that includes zero-length
+// glyphs and lengths both shorter and longer than their neighbours, each with distinct bytes.
+constexpr uint16_t MIXED_SIZES[9] = {0, 1, 7, 300, 0, 0, 255, 2, 129};
+
+std::vector<uint8_t> buildMixedSizeCpfont(std::vector<uint32_t>& sortedAll) {
+  sortedAll = cjkRange(0, 120);
+  sortedAll.push_back(REPLACEMENT_GLYPH);
+  std::vector<uint16_t> sizes;
+  for (uint32_t i = 0; i < sortedAll.size(); ++i) sizes.push_back(MIXED_SIZES[i % 9]);
+  auto bytes = buildCpfont(cjkRange(0, 120), 2, &sizes);
+  size_t total = 0;
+  for (const uint16_t size : sizes) total += size;
+  const size_t bitmapStart = bytes.size() - total;
+  for (uint32_t i = 0; i < sortedAll.size(); ++i) {
+    const EpdGlyph g = readGlyphRecord(bytes, i);
+    for (uint32_t b = 0; b < g.dataLength; ++b) {
+      bytes[bitmapStart + g.dataOffset + b] = static_cast<uint8_t>(i * 31 + b * 7 + 1);
+    }
+  }
+  return bytes;
+}
+
+// Page A keeps glyph indices i%3 != 1 and page B keeps i%3 != 2 (i < 90), so in file order shared
+// glyphs (i%3 == 0) alternate with unshared ones on both pages. In A's arena every shared glyph
+// sits behind an unshared one, so packing moves each across a gap, mostly by less than its own
+// length (overlapping memmove), and zero-length glyphs are shared and unshared on both pages.
+std::vector<uint32_t> mixedPage(const uint32_t skipResidue) {
+  std::vector<uint32_t> page;
+  for (uint32_t i = 0; i < 90; ++i) {
+    if (i % 3 != skipResidue) page.push_back(0x4E00 + i);
+  }
+  return page;
+}
+
+struct MixedPageFixture {
+  std::vector<uint32_t> sortedAll;
+  std::vector<uint8_t> file = buildMixedSizeCpfont(sortedAll);
+  std::vector<uint32_t> pageA = mixedPage(1), pageB = mixedPage(2);
+  // Page B's glyphs that page A's arena already holds: i%3 == 0, plus the replacement glyph.
+  uint32_t sharedGlyphs = 0, sharedBytes = 0;
+  // Reads B needs with reuse: one record per new glyph, one bitmap read per non-empty new glyph.
+  size_t reuseReads = 0;
+
+  MixedPageFixture() {
+    for (uint32_t i = 0; i < 90; ++i) {
+      const uint16_t size = MIXED_SIZES[i % 9];
+      if (i % 3 == 0) {
+        ++sharedGlyphs;
+        sharedBytes += size;
+      } else if (i % 3 == 1) {
+        reuseReads += size > 0 ? 2 : 1;
+      }
+    }
+    ++sharedGlyphs;
+    sharedBytes += MIXED_SIZES[120 % 9];
+    HalStorage::resetTestFiles();
+    HalStorage::registerTestFile(TEST_PATH, file);
+    // Reading-time heap: retained, no resident copy. These glyphs are smaller than real 28pt CJK
+    // ones, so maxAlloc sits below the union's estimate (~27.5 KB here) but above reuse's 13.3 KB.
+    ESP.freeHeap = 47000;
+    ESP.maxAllocHeap = 20000;
+  }
+
+  size_t bitmapBytesOf(const std::vector<uint32_t>& page) const {
+    size_t total = MIXED_SIZES[120 % 9];
+    for (const uint32_t cp : page) total += MIXED_SIZES[(cp - 0x4E00) % 9];
+    return total;
+  }
+};
+}  // namespace
+
+TEST(SdCardFontPageReuse, AlternatingMixedSizeGlyphsPackInPlaceWithExactBitmaps) {
+  MixedPageFixture fx;
+  ASSERT_LE(fx.bitmapBytesOf(fx.pageB), fx.bitmapBytesOf(fx.pageA)) << "B must fit A's arena to exercise the pack";
+  SdCardFont font;
+  ASSERT_TRUE(font.load(TEST_PATH));
+  ASSERT_EQ(font.prewarm(utf8Of(fx.pageA).c_str(), 1, false), 0);
+  expectBitmapsMatchFile(font, fx.file, fx.sortedAll, fx.pageA);
+
+  font.clearCache();
+  font.resetStats();
+  HalStorage::resetReadCount();
+  ASSERT_EQ(font.prewarm(utf8Of(fx.pageB).c_str(), 1, false), 0);
+  EXPECT_EQ(HalStorage::readCount(), fx.reuseReads);
+  EXPECT_EQ(font.getStats().reusedGlyphs, fx.sharedGlyphs);
+  EXPECT_EQ(font.getStats().reusedBitmapBytes, fx.sharedBytes);
+  expectBitmapsMatchFile(font, fx.file, fx.sortedAll, fx.pageB);
+
+  // Back to A (larger than B, but within the arena A allocated): packs again, still exact.
+  font.clearCache();
+  font.resetStats();
+  ASSERT_EQ(font.prewarm(utf8Of(fx.pageA).c_str(), 1, false), 0);
+  EXPECT_EQ(font.getStats().reusedGlyphs, fx.sharedGlyphs);
+  expectBitmapsMatchFile(font, fx.file, fx.sortedAll, fx.pageA);
+}
+
+TEST(SdCardFontPageReuse, CancellationAfterThePackLeavesNextPrewarmsExact) {
+  MixedPageFixture fx;
+  SdCardFont font;
+  ASSERT_TRUE(font.load(TEST_PATH));
+  ASSERT_EQ(font.prewarm(utf8Of(fx.pageA).c_str(), 1, false), 0);
+  font.clearCache();
+  HalStorage::resetReadCount();
+  // B's metadata pass reads its 30 new records; cancel once a bitmap has been read, which is after
+  // the in-place pack has rewritten the arena.
+  const size_t metadataReads = 30;
+  ASSERT_EQ(font.prewarm(utf8Of(fx.pageB).c_str(), 1, false, &cancelOnceReadsExceed, &metadataReads),
+            SdCardFont::PREWARM_CANCELLED);
+  EXPECT_GT(HalStorage::readCount(), metadataReads);
+  EXPECT_LT(HalStorage::readCount(), fx.reuseReads) << "cancelled inside the bitmap loop";
+
+  font.clearCache();
+  ASSERT_EQ(font.prewarm(utf8Of(fx.pageB).c_str(), 1, false), 0);
+  expectBitmapsMatchFile(font, fx.file, fx.sortedAll, fx.pageB);
+  font.clearCache();
+  ASSERT_EQ(font.prewarm(utf8Of(fx.pageA).c_str(), 1, false), 0);
+  expectBitmapsMatchFile(font, fx.file, fx.sortedAll, fx.pageA);
+}
+
+TEST(SdCardFontPageReuse, SdReadErrorAfterThePackLeavesNextPrewarmsExact) {
+  MixedPageFixture fx;
+  SdCardFont font;
+  ASSERT_TRUE(font.load(TEST_PATH));
+  ASSERT_EQ(font.prewarm(utf8Of(fx.pageA).c_str(), 1, false), 0);
+  font.clearCache();
+  HalStorage::resetReadCount();
+  HalStorage::failRead(32);  // 30 metadata reads, then the second bitmap read fails
+  EXPECT_GT(font.prewarm(utf8Of(fx.pageB).c_str(), 1, false), 0) << "the failed page reports its glyphs missing";
+  EXPECT_EQ(HalStorage::readCount(), 32u);
+
+  // The failure dropped the partly rebuilt arena: A reloads cold and exact, then B reuses from it.
+  font.clearCache();
+  font.resetStats();
+  HalStorage::resetReadCount();
+  ASSERT_EQ(font.prewarm(utf8Of(fx.pageA).c_str(), 1, false), 0);
+  EXPECT_EQ(font.getStats().reusedGlyphs, 0u);
+  EXPECT_GT(HalStorage::readCount(), fx.pageA.size()) << "cold load: every record and bitmap";
+  expectBitmapsMatchFile(font, fx.file, fx.sortedAll, fx.pageA);
+  font.clearCache();
+  font.resetStats();
+  ASSERT_EQ(font.prewarm(utf8Of(fx.pageB).c_str(), 1, false), 0);
+  EXPECT_EQ(font.getStats().reusedGlyphs, fx.sharedGlyphs);
+  expectBitmapsMatchFile(font, fx.file, fx.sortedAll, fx.pageB);
+}
+
+TEST(SdCardFontPageReuse, OutgrowingPageFreesReuseScratchBeforeTheLargerArena) {
+  std::vector<uint32_t> sortedAll;
+  const auto file = buildDistinctBitmapCpfont(cjkRange(0, 160), sortedAll);
+  HalStorage::resetTestFiles();
+  HalStorage::registerTestFile(TEST_PATH, file);
+  ESP.freeHeap = 47000;
+  const auto small = cjkRange(0, 30), large = cjkRange(10, 80);
+  const size_t largeArena = 81u * REUSE_GLYPH_BYTES;
+
+  // Live heap when the larger arena is requested, with reuse selected (maxAlloc 27600) and with it
+  // ruled out by the contiguous-heap gate (13000 < 81 * 17 + 12 KiB). Same pages, same order.
+  size_t live[2] = {SIZE_MAX, SIZE_MAX};
+  for (const size_t maxAlloc : {size_t{27600}, size_t{13000}}) {
+    ESP.maxAllocHeap = maxAlloc;
+    SdCardFont font;
+    ASSERT_TRUE(font.load(TEST_PATH));
+    ASSERT_EQ(font.prewarm(utf8Of(small).c_str(), 1, false), 0);
+    font.clearCache();
+    font.resetStats();
+    {
+      NothrowWatch watch(largeArena);
+      ASSERT_EQ(font.prewarm(utf8Of(large).c_str(), 1, false), 0);
+      live[maxAlloc == 13000] = liveBytesAtWatch;
+    }
+    EXPECT_EQ(font.getStats().reusedGlyphs, 0u);
+    expectBitmapsMatchFile(font, file, sortedAll, large);
+  }
+  ASSERT_NE(live[0], SIZE_MAX);
+  ASSERT_NE(live[1], SIZE_MAX);
+  EXPECT_EQ(live[0], live[1]) << "reuse scratch was still allocated when the larger arena was requested";
+}
+
+TEST(SdCardFontPageReuse, CancellationDuringOutgrowRereadStopsWithinSixteenRecords) {
+  std::vector<uint32_t> sortedAll;
+  const auto file = buildDistinctBitmapCpfont(cjkRange(0, 160), sortedAll);
+  HalStorage::resetTestFiles();
+  HalStorage::registerTestFile(TEST_PATH, file);
+  ESP.freeHeap = 47000;
+  ESP.maxAllocHeap = 27600;
+  SdCardFont font;
+  ASSERT_TRUE(font.load(TEST_PATH));
+  const auto small = cjkRange(0, 30), large = cjkRange(10, 80);
+  ASSERT_EQ(font.prewarm(utf8Of(small).c_str(), 1, false), 0);
+  font.clearCache();
+  HalStorage::resetReadCount();
+  // The metadata pass reads the 60 new records (30..89); the re-read of the 21 reused ones follows.
+  const size_t metadataReads = 60;
+  ASSERT_EQ(font.prewarm(utf8Of(large).c_str(), 1, false, &cancelOnceReadsExceed, &metadataReads),
+            SdCardFont::PREWARM_CANCELLED);
+  EXPECT_LE(HalStorage::readCount(), metadataReads + 16) << "re-read loop must poll every 16 records";
+
+  font.clearCache();
+  ASSERT_EQ(font.prewarm(utf8Of(large).c_str(), 1, false), 0);
+  expectBitmapsMatchFile(font, file, sortedAll, large);
+}
+
+TEST(SdCardFontPageReuse, GenerousHeapUnionSkipsReuseAndServesExactBitmaps) {
+  std::vector<uint32_t> sortedAll;
+  const auto file = buildDistinctBitmapCpfont(cjkRange(0, 160), sortedAll);
+  HalStorage::resetTestFiles();
+  HalStorage::registerTestFile(TEST_PATH, file);
+  ESP.freeHeap = ESP.maxAllocHeap = 0xFFFFFFFFu;
+  SdCardFont font;
+  ASSERT_TRUE(font.load(TEST_PATH));
+  const auto pageA = cjkRange(0, 30), pageB = cjkRange(20, 30);
+  ASSERT_EQ(font.prewarm(utf8Of(pageA).c_str(), 1, false), 0);
+  font.clearCache();
+  font.resetStats();
+  HalStorage::resetReadCount();
+  ASSERT_EQ(font.prewarm(utf8Of(pageB).c_str(), 1, false), 0);
+  // The union (0..49 plus the replacement glyph) loads as before reuse existed: every record and
+  // bitmap once.
+  EXPECT_EQ(font.getStats().reusedGlyphs, 0u);
+  EXPECT_EQ(HalStorage::readCount(), 2u * 51u);
+  // One seek each to the record run 0..49, the replacement record, bitmap run 0..49 and its bitmap.
+  EXPECT_EQ(HalStorage::seekCount(), 4u);
+  expectBitmapsMatchFile(font, file, sortedAll, cjkRange(0, 50));
+
+  font.clearCache();
+  HalStorage::resetReadCount();
+  ASSERT_EQ(font.prewarm(utf8Of(pageA).c_str(), 1, false), 0);
+  EXPECT_EQ(HalStorage::readCount(), 0u) << "page A is still held by the union";
+  expectBitmapsMatchFile(font, file, sortedAll, pageA);
+}
+
+TEST(SdCardFontLoad, IntervalChunkAllocationFailureFallsBackToRecordReads) {
+  struct Case {
+    uint32_t base;
+    uint32_t count;
+    bool fullTable;  // the second pass then reads the table into RAM in one call
+  };
+  for (const Case c : {Case{0x4E00, 300, false}, Case{0x4E00, 1500, false}, Case{0x20000, 300, true}}) {
+    SCOPED_TRACE(testing::Message() << "base=0x" << std::hex << c.base << std::dec << " count=" << c.count);
+    std::vector<uint32_t> cps;
+    HalStorage::resetTestFiles();
+    HalStorage::registerTestFile(TEST_PATH, buildSparseCpfont(c.base, c.count, cps));
+    ESP.freeHeap = ESP.maxAllocHeap = 0xFFFFFFFFu;
+    SdCardFont font;
+    HalStorage::resetReadCount();
+    rejectNothrowExactly = 64 * sizeof(EpdUnicodeInterval);  // the chunk buffer
+    const bool loaded = font.load(TEST_PATH);
+    rejectNothrowExactly = 0;
+    ASSERT_TRUE(loaded);
+    const size_t intervals = c.count + 1;
+    EXPECT_EQ(HalStorage::readCount(), 2 + intervals + (c.fullTable ? 1 : intervals));
+    for (const uint32_t cp : cps) {
+      ASSERT_EQ(font.measureAdvance(cp, 0), expectedSparseAdvance(cps, cp)) << "cp=0x" << std::hex << cp;
+    }
+  }
 }

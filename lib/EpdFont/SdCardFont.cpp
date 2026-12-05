@@ -84,6 +84,51 @@ constexpr size_t MINI_UNION_HEADROOM_BYTES = 12 * 1024;
 // vulnerable to heap fragmentation than thousands of 6-byte intervals.
 constexpr size_t BMP_INTERVAL_TABLE_MAX_BYTES = 4 * 1024;
 
+// Streams one style's on-disk interval table in bounded chunks. load() walks the table twice
+// (validation, then the in-RAM index); reading one 12-byte record per call cost ~3.7K storage-locked
+// HalFile::read calls per pass for the X3's 3,760-interval CJK fonts. The records, their order and
+// the failure point of a truncated table are unchanged. Without the chunk buffer (allocation
+// failure) it reads one record per call exactly as before.
+class IntervalStream {
+ public:
+  static constexpr uint32_t CHUNK_RECORDS = 64;  // 768 bytes
+
+  IntervalStream(HalFile& file, const uint32_t count)
+      : file_(file),
+        remaining_(count),
+        capacity_(std::max<uint32_t>(1, std::min(count, CHUNK_RECORDS))),
+        buf_(new (std::nothrow) EpdUnicodeInterval[capacity_]) {}
+
+  // Returns false once the file holds no further complete record of the `count` requested.
+  bool next(EpdUnicodeInterval& out) {
+    if (pos_ == have_) {
+      if (remaining_ == 0) return false;
+      if (!buf_) {
+        if (file_.read(reinterpret_cast<uint8_t*>(&out), sizeof(out)) != static_cast<int>(sizeof(out))) return false;
+        --remaining_;
+        return true;
+      }
+      const uint32_t want = std::min(remaining_, capacity_);
+      const int got = file_.read(reinterpret_cast<uint8_t*>(buf_.get()), want * sizeof(EpdUnicodeInterval));
+      have_ = got > 0 ? static_cast<uint32_t>(got) / sizeof(EpdUnicodeInterval) : 0;
+      pos_ = 0;
+      // A short read serves its complete records, then reports the first missing one.
+      remaining_ = have_ == want ? remaining_ - have_ : 0;
+      if (have_ == 0) return false;
+    }
+    out = buf_[pos_++];
+    return true;
+  }
+
+ private:
+  HalFile& file_;
+  uint32_t remaining_;
+  uint32_t capacity_;
+  std::unique_ptr<EpdUnicodeInterval[]> buf_;
+  uint32_t pos_ = 0;
+  uint32_t have_ = 0;
+};
+
 bool cancellationRequested(SdCardFont::CancellationCallback callback, const void* context) {
   if (!callback) return false;
   yield();
@@ -658,42 +703,46 @@ bool SdCardFont::load(const char* path) {
     uint32_t expectedOffset = 0;
     uint32_t prevLast = 0;
     EpdUnicodeInterval iv{};
-    for (uint32_t j = 0; j < s.header.intervalCount; ++j) {
-      if (file.read(reinterpret_cast<uint8_t*>(&iv), sizeof(iv)) != sizeof(iv)) {
-        LOG_ERR("SDCF", "Failed to read interval %u for style %u", j, i);
-        freeAll();
-        return false;
-      }
-      if (iv.first > iv.last) {
-        LOG_ERR("SDCF", "Style %u: invalid interval %u (first 0x%lX > last 0x%lX)", i, j,
-                static_cast<unsigned long>(iv.first), static_cast<unsigned long>(iv.last));
-        file.close();
-        freeAll();
-        return false;
-      }
-      const uint32_t span = iv.last - iv.first + 1;
-      const bool overlapsPrev = (j > 0 && iv.first <= prevLast);
-      const bool spanTooBig = (span > s.header.glyphCount);
-      const bool offsetMismatch = (iv.offset != expectedOffset);
-      const bool offsetOverruns = (iv.offset > s.header.glyphCount - span);
-      if (overlapsPrev || spanTooBig || offsetMismatch || offsetOverruns) {
-        LOG_ERR("SDCF", "Style %u: invalid interval layout at %u (overlap=%d span=%u offMis=%d offOver=%d)", i, j,
-                overlapsPrev, span, offsetMismatch, offsetOverruns);
-        file.close();
-        freeAll();
-        return false;
-      }
-      if (iv.first > UINT16_MAX || iv.last > UINT16_MAX || iv.offset > UINT16_MAX) {
-        canUseBmp16 = false;
-      } else {
-        const uint16_t firstPage = static_cast<uint16_t>(iv.first >> 8);
-        const uint16_t lastPage = static_cast<uint16_t>(iv.last >> 8);
-        for (uint16_t page = firstPage; page <= lastPage; ++page) {
-          s.bmpCoveredPages[page / 32] |= 1u << (page % 32);
+    {
+      // Own block: the chunk buffer is freed before the long-lived index below is allocated.
+      IntervalStream validationPass(file, s.header.intervalCount);
+      for (uint32_t j = 0; j < s.header.intervalCount; ++j) {
+        if (!validationPass.next(iv)) {
+          LOG_ERR("SDCF", "Failed to read interval %u for style %u", j, i);
+          freeAll();
+          return false;
         }
+        if (iv.first > iv.last) {
+          LOG_ERR("SDCF", "Style %u: invalid interval %u (first 0x%lX > last 0x%lX)", i, j,
+                  static_cast<unsigned long>(iv.first), static_cast<unsigned long>(iv.last));
+          file.close();
+          freeAll();
+          return false;
+        }
+        const uint32_t span = iv.last - iv.first + 1;
+        const bool overlapsPrev = (j > 0 && iv.first <= prevLast);
+        const bool spanTooBig = (span > s.header.glyphCount);
+        const bool offsetMismatch = (iv.offset != expectedOffset);
+        const bool offsetOverruns = (iv.offset > s.header.glyphCount - span);
+        if (overlapsPrev || spanTooBig || offsetMismatch || offsetOverruns) {
+          LOG_ERR("SDCF", "Style %u: invalid interval layout at %u (overlap=%d span=%u offMis=%d offOver=%d)", i, j,
+                  overlapsPrev, span, offsetMismatch, offsetOverruns);
+          file.close();
+          freeAll();
+          return false;
+        }
+        if (iv.first > UINT16_MAX || iv.last > UINT16_MAX || iv.offset > UINT16_MAX) {
+          canUseBmp16 = false;
+        } else {
+          const uint16_t firstPage = static_cast<uint16_t>(iv.first >> 8);
+          const uint16_t lastPage = static_cast<uint16_t>(iv.last >> 8);
+          for (uint16_t page = firstPage; page <= lastPage; ++page) {
+            s.bmpCoveredPages[page / 32] |= 1u << (page % 32);
+          }
+        }
+        expectedOffset += span;
+        prevLast = iv.last;
       }
-      expectedOffset += span;
-      prevLast = iv.last;
     }
 
     if (!file.seekSet(s.intervalsFileOffset)) {
@@ -725,8 +774,9 @@ bool SdCardFont::load(const char* path) {
         }
       }
 
+      IntervalStream coveragePass(file, s.header.intervalCount);
       for (uint32_t j = 0; j < s.header.intervalCount; ++j) {
-        if (file.read(reinterpret_cast<uint8_t*>(&iv), sizeof(iv)) != sizeof(iv)) {
+        if (!coveragePass.next(iv)) {
           LOG_ERR("SDCF", "Failed to read bitmap interval %u for style %u", j, i);
           freeAll();
           return false;
@@ -761,8 +811,9 @@ bool SdCardFont::load(const char* path) {
         freeAll();
         return false;
       }
+      IntervalStream compactPass(file, s.header.intervalCount);
       for (uint32_t j = 0; j < s.header.intervalCount; ++j) {
-        if (file.read(reinterpret_cast<uint8_t*>(&iv), sizeof(iv)) != sizeof(iv)) {
+        if (!compactPass.next(iv)) {
           LOG_ERR("SDCF", "Failed to read compact interval %u for style %u", j, i);
           freeAll();
           return false;
@@ -1153,6 +1204,43 @@ int SdCardFont::prewarmStyle(uint8_t styleIdx, const uint32_t* codepoints, uint3
     return lo < residentCount && resident[lo].codepoint == cp ? &resident[lo].glyph : nullptr;
   };
 
+  // Page-to-page reuse without a second copy of the arena. Consecutive pages share many glyphs
+  // (CJK text most of all), but at reading-time heap the union and resident paths above are off,
+  // so every page turn re-read every glyph from SD. Note which requested glyphs the previous page
+  // already holds: only their 16-byte records are copied here; their bitmaps are packed to the
+  // front of the existing arena in place below, and only the remaining glyphs are read from SD.
+  // If the page needs more than the arena's current capacity, the reused records are re-read and
+  // the page loads exactly as it would without reuse, so this never needs a larger arena. Skipped
+  // with the union: it covers the whole previous page plus new glyphs, so it would always outgrow.
+  std::unique_ptr<EpdGlyph[]> reusedGlyph;
+  std::unique_ptr<uint8_t[]> isReused;
+  uint32_t reusedCount = 0;
+  if (!resident && !unionSelected && !metadataOnly && !s.miniMetadataOnly && s.miniGlyphCount > 0 &&
+      s.miniBitmapUsed > 0 && s.miniBitmap != nullptr &&
+      ESP.getMaxAllocHeap() > static_cast<size_t>(validCount) * (sizeof(EpdGlyph) + 1) + MINI_UNION_HEADROOM_BYTES) {
+    reusedGlyph.reset(new (std::nothrow) EpdGlyph[validCount]);
+    isReused.reset(new (std::nothrow) uint8_t[validCount]());
+    if (reusedGlyph && isReused) {
+      // Both sides are sorted by codepoint: one merge walk.
+      uint32_t iv = 0;
+      for (uint32_t i = 0; i < validCount; ++i) {
+        const uint32_t cp = mappings[i].codepoint;
+        while (iv < s.miniIntervalCount && s.miniIntervals[iv].last < cp) ++iv;
+        if (iv == s.miniIntervalCount) break;
+        const auto& interval = s.miniIntervals[iv];
+        if (cp < interval.first) continue;
+        reusedGlyph[i] = s.miniGlyphs[interval.offset + cp - interval.first];
+        isReused[i] = 1;
+        ++reusedCount;
+      }
+    }
+    if (reusedCount == 0) {
+      reusedGlyph.reset();
+      isReused.reset();
+    }
+  }
+  const auto reused = [&](const uint32_t mapIdx) { return isReused && isReused[mapIdx] != 0; };
+
   // Build mini intervals from sorted codepoints. Reset counts and fall back to the
   // stub until the rebuild completes, but KEEP the existing buffers (keep-if-fits
   // reuse) — the free-and-realloc-per-page pattern here was a primary fragmenter.
@@ -1232,6 +1320,12 @@ int SdCardFont::prewarmStyle(uint8_t styleIdx, const uint32_t* codepoints, uint3
     }
     uint32_t mapIdx = readOrder[i];
     int32_t gIdx = mappings[mapIdx].globalIndex;
+    if (reused(mapIdx)) {
+      // dataOffset still points into the previous page's arena until the pack below. No file I/O
+      // happened, so lastReadIndex still describes the file position.
+      s.miniGlyphs[mapIdx] = reusedGlyph[mapIdx];
+      continue;
+    }
     if (const auto* cached = residentFor(mappings[mapIdx].codepoint)) {
       s.miniGlyphs[mapIdx] = *cached;
       lastReadIndex = INT32_MIN;
@@ -1264,6 +1358,7 @@ int SdCardFont::prewarmStyle(uint8_t styleIdx, const uint32_t* codepoints, uint3
   }
 
   uint32_t totalBitmapSize = 0;
+  uint32_t reusedBytes = 0;
 
   if (!metadataOnly) {
     // Compute total bitmap size
@@ -1296,6 +1391,74 @@ int SdCardFont::prewarmStyle(uint8_t styleIdx, const uint32_t* codepoints, uint3
       }
     }
 
+    // Glyphs whose bitmaps the loop below reads into the arena: the first bitmapReadCount
+    // entries of readOrder.
+    uint32_t bitmapReadCount = validCount;
+    if (reusedCount > 0 && s.miniBitmapCapacity >= totalBitmapSize) {
+      // Pack the reused bitmaps to the front in ascending old-offset order. Each one moves down or
+      // stays, so memmove never overwrites a bitmap that is still waiting to move.
+      uint32_t n = 0;
+      for (uint32_t i = 0; i < validCount; ++i) {
+        if (isReused[i]) readOrder[n++] = i;
+      }
+      std::sort(readOrder, readOrder + n,
+                [&](uint32_t a, uint32_t b) { return s.miniGlyphs[a].dataOffset < s.miniGlyphs[b].dataOffset; });
+      for (uint32_t k = 0; k < n; ++k) {
+        EpdGlyph& glyph = s.miniGlyphs[readOrder[k]];
+        if (glyph.dataLength > 0 && glyph.dataOffset != reusedBytes) {
+          memmove(s.miniBitmap + reusedBytes, s.miniBitmap + glyph.dataOffset, glyph.dataLength);
+        }
+        glyph.dataOffset = reusedBytes;
+        reusedBytes += glyph.dataLength;
+      }
+      bitmapReadCount = 0;
+      for (uint32_t i = 0; i < validCount; ++i) {
+        if (!isReused[i]) readOrder[bitmapReadCount++] = i;
+      }
+    } else if (reusedCount > 0) {
+      // The page outgrows the arena, which is about to be reallocated: load the reused glyphs'
+      // records from SD so the bitmap pass below reads them like every other glyph. readOrder is
+      // still in file order here, so sequential records share one seek as in the metadata loop.
+      int32_t lastReread = INT32_MIN;
+      for (uint32_t i = 0; i < validCount; ++i) {
+        if ((i & 0x0Fu) == 0 && cancellationRequested(isCancelled, cancellationContext)) {
+          delete[] readOrder;
+          delete[] mappings;
+          freeStyleMiniData(s);
+          return PREWARM_CANCELLED;
+        }
+        const uint32_t mapIdx = readOrder[i];
+        if (!isReused[mapIdx]) continue;
+        const int32_t gIdx = mappings[mapIdx].globalIndex;
+        if (gIdx != lastReread + 1) {
+          if (!file.seekSet(s.glyphsFileOffset + static_cast<uint32_t>(gIdx) * sizeof(EpdGlyph))) {
+            LOG_ERR("SDCF", "Prewarm: failed to seek to reused glyph %d (style %u)", gIdx, styleIdx);
+            delete[] readOrder;
+            delete[] mappings;
+            freeStyleMiniData(s);
+            return fallbackToRequested(static_cast<int>(cpCount));
+          }
+          seekCount++;
+        }
+        if (file.read(reinterpret_cast<uint8_t*>(&s.miniGlyphs[mapIdx]), sizeof(EpdGlyph)) != sizeof(EpdGlyph)) {
+          LOG_ERR("SDCF", "Prewarm: short re-read of reused glyph %d (style %u)", gIdx, styleIdx);
+          delete[] readOrder;
+          delete[] mappings;
+          freeStyleMiniData(s);
+          return fallbackToRequested(static_cast<int>(cpCount));
+        }
+        if (!glyphEntryValid(s, s.miniGlyphs[mapIdx], mappings[mapIdx].codepoint)) {
+          s.miniGlyphs[mapIdx] = EpdGlyph{};
+        }
+        lastReread = gIdx;
+      }
+      reusedCount = 0;
+    }
+    // Free the reuse scratch before the arena may be reallocated and before the kern buffers
+    // are placed, so it never competes with them for the largest free block.
+    reusedGlyph.reset();
+    isReused.reset();
+
     // Round up so the estimated retry never understates average glyph size.
     s.measuredBytesPerGlyph = (totalBitmapSize + validCount - 1) / validCount;
     if (!ensureArrayCapacity(s.miniBitmap, s.miniBitmapCapacity, totalBitmapSize)) {
@@ -1308,12 +1471,12 @@ int SdCardFont::prewarmStyle(uint8_t styleIdx, const uint32_t* codepoints, uint3
     s.miniBitmapUsed = totalBitmapSize;  // underuse-hysteresis signal for resetStyleMiniData
 
     // Read bitmap data sorted by file offset
-    std::sort(readOrder, readOrder + validCount,
+    std::sort(readOrder, readOrder + bitmapReadCount,
               [&](uint32_t a, uint32_t b) { return s.miniGlyphs[a].dataOffset < s.miniGlyphs[b].dataOffset; });
 
-    uint32_t miniBitmapOffset = 0;
+    uint32_t miniBitmapOffset = reusedBytes;  // reused bitmaps are already packed in front
     uint32_t lastBitmapEnd = UINT32_MAX;
-    for (uint32_t i = 0; i < validCount; i++) {
+    for (uint32_t i = 0; i < bitmapReadCount; i++) {
       if ((i & 0x0Fu) == 0 && cancellationRequested(isCancelled, cancellationContext)) {
         delete[] readOrder;
         delete[] mappings;
@@ -1407,6 +1570,8 @@ int SdCardFont::prewarmStyle(uint8_t styleIdx, const uint32_t* codepoints, uint3
   stats_.seekCount += seekCount;
   stats_.uniqueGlyphs += validCount;
   stats_.bitmapBytes += totalBitmapSize;
+  stats_.reusedGlyphs += reusedCount;
+  stats_.reusedBitmapBytes += reusedBytes;
 
   return missed;
 }

@@ -26,16 +26,17 @@ class HalFile {
     if (!data_) return false;
     if (offset > data_->size()) return false;
     pos_ = offset;
+    seekCount_++;
     return true;
   }
 
   int read(void* buf, size_t count) {
     if (!data_) return -1;
+    if (++readCount_ == failReadNumber_) return -1;  // test-only injected SD read error
     const size_t avail = data_->size() > pos_ ? data_->size() - pos_ : 0;
     const size_t n = count < avail ? count : avail;
     if (n > 0) memcpy(buf, data_->data() + pos_, n);
     pos_ += n;
-    readCount_++;
     return static_cast<int>(n);
   }
 
@@ -53,13 +54,22 @@ class HalFile {
     pos_ = 0;
   }
 
-  static void resetReadCount() { readCount_ = 0; }
+  static void resetReadCount() {
+    readCount_ = 0;
+    seekCount_ = 0;
+    failReadNumber_ = 0;
+  }
   static size_t readCount() { return readCount_; }
+  static size_t seekCount() { return seekCount_; }
+  // Test-only: read number `n` (1-based, counted from the last resetReadCount()) fails once.
+  static void failRead(const size_t n) { failReadNumber_ = n; }
 
  private:
   std::shared_ptr<std::vector<uint8_t>> data_;
   size_t pos_ = 0;
   inline static size_t readCount_ = 0;
+  inline static size_t seekCount_ = 0;
+  inline static size_t failReadNumber_ = 0;
 };
 
 class HalStorage {
@@ -88,7 +98,9 @@ class HalStorage {
   }
 
   static size_t readCount() { return HalFile::readCount(); }
+  static size_t seekCount() { return HalFile::seekCount(); }
   static void resetReadCount() { HalFile::resetReadCount(); }
+  static void failRead(const size_t n) { HalFile::failRead(n); }
 
  private:
   std::unordered_map<std::string, std::shared_ptr<std::vector<uint8_t>>> files_;
