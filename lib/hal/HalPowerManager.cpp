@@ -2,6 +2,9 @@
 
 #include <BoardConfig.h>
 #include <Logging.h>
+#if defined(ORBITINK_PERF_TRACE) && ORBITINK_PERF_TRACE
+#include <PerfTrace.h>
+#endif
 #include <PowerManager.h>
 #include <WiFi.h>
 #include <esp_sleep.h>
@@ -66,6 +69,11 @@ void HalPowerManager::updateFrequency(bool idle) {
 }
 
 void HalPowerManager::beginDisplayBusyWait() {
+#if defined(ORBITINK_PERF_TRACE) && ORBITINK_PERF_TRACE
+  // The SDK calls this only once a BUSY wait passes ~20 ms, so the trace's busy interval starts that
+  // late; display.begin/display.end bracket the whole refresh including SPI transfer.
+  PERF_MARK("busy.begin");
+#endif
   auto& pm = powerManager;
   if (!pm.modeMutex) return;
   xSemaphoreTake(pm.modeMutex, portMAX_DELAY);
@@ -75,6 +83,9 @@ void HalPowerManager::beginDisplayBusyWait() {
 }
 
 void HalPowerManager::endDisplayBusyWait() {
+#if defined(ORBITINK_PERF_TRACE) && ORBITINK_PERF_TRACE
+  PERF_MARK("busy.end");
+#endif
   auto& pm = powerManager;
   if (!pm.modeMutex) return;
   xSemaphoreTake(pm.modeMutex, portMAX_DELAY);

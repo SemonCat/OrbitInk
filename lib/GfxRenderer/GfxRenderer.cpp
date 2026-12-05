@@ -5,6 +5,7 @@
 #include <FontDecompressor.h>
 #include <HalGPIO.h>
 #include <Logging.h>
+#include <PerfTrace.h>
 #include <SdCardFont.h>
 #include <Utf8.h>
 
@@ -1682,7 +1683,9 @@ void GfxRenderer::invertScreen() const {
 void GfxRenderer::displayBuffer(const HalDisplay::RefreshMode refreshMode) const {
   auto elapsed = millis() - start_ms;
   LOG_DBG("GFX", "Time = %lu ms from clearScreen to displayBuffer", elapsed);
+  PERF_MARK("display.begin", static_cast<uint32_t>(refreshMode));
   display.displayBuffer(refreshMode, fadingFix);
+  PERF_MARK("display.end", static_cast<uint32_t>(refreshMode));
 }
 
 void GfxRenderer::displayBufferAsync(const HalDisplay::RefreshMode refreshMode) const {
@@ -2257,7 +2260,9 @@ size_t GfxRenderer::getBufferSize() const { return frameBufferSize; }
 // void GfxRenderer::grayscaleRevert() const { display.grayscaleRevert(); }
 
 void GfxRenderer::displayGrayscaleBase(HalDisplay::RefreshMode fallback) const {
+  PERF_MARK("display.begin", static_cast<uint32_t>(fallback), 1);
   display.displayGrayscaleBase(fallback, fadingFix);
+  PERF_MARK("display.end", static_cast<uint32_t>(fallback), 1);
 }
 
 void GfxRenderer::preconditionGrayscale() const { display.preconditionGrayscale(); }
@@ -2284,7 +2289,11 @@ void GfxRenderer::copyGrayscaleLsbBuffers() const { display.copyGrayscaleLsbBuff
 
 void GfxRenderer::copyGrayscaleMsbBuffers() const { display.copyGrayscaleMsbBuffers(frameBuffer); }
 
-void GfxRenderer::displayGrayBuffer() const { display.displayGrayBuffer(fadingFix); }
+void GfxRenderer::displayGrayBuffer() const {
+  PERF_MARK("display.begin", 0, 2);
+  display.displayGrayBuffer(fadingFix);
+  PERF_MARK("display.end", 0, 2);
+}
 
 void GfxRenderer::writeGrayscalePlaneStrip(bool lsbPlane, const uint8_t* scratch, int yStart, int numRows) const {
   // Guard the uint16_t casts below: a negative would wrap to a huge length.

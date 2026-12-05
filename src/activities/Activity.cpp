@@ -1,9 +1,12 @@
 #include "Activity.h"
 
+#include <PerfTrace.h>
+
 #include "ActivityManager.h"
 
 void Activity::onEnter() {
   LOG_DBG("ACT", "Entering activity: %s", name.c_str());
+  PERF_MARK("activity.enter", 0, 0, name.c_str());
   // Self-correcting for both entering and leaving reader context: every activity transition
   // updates this to the *new* current activity's own isReaderActivity(), so there's no separate
   // "leaving the reader" step to remember -- see MappedInputManager::setReaderContext().

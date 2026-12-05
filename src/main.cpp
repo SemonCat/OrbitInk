@@ -13,6 +13,7 @@
 #include <HalTiltSensor.h>
 #include <I18n.h>
 #include <Logging.h>
+#include <PerfTrace.h>
 #include <SPI.h>
 #include <WiFi.h>
 #include <builtinFonts/all.h>
@@ -314,6 +315,7 @@ void setupDisplayAndFonts(bool seamless = false) {
   renderer.begin();
   activityManager.begin();
   LOG_DBG("MAIN", "Display initialized");
+  PERF_MARK("boot.display_init");
 
   // Initialize font decompressor for compressed reader fonts
   if (!fontDecompressor.init()) {
@@ -340,6 +342,7 @@ void setupDisplayAndFonts(bool seamless = false) {
   renderer.insertFont(MASTHEAD_FONT_ID, mastheadFontFamily);
 
   // Discover and load SD card fonts
+  PERF_MARK("boot.builtin_fonts");
   sdFontSystem.begin(renderer);
 
   LOG_DBG("MAIN", "Fonts setup");
@@ -403,6 +406,7 @@ void setup() {
   }
 
   t1 = millis();
+  PERF_MARK("boot.entry");
 
 #ifdef ENABLE_SERIAL_LOG
   // Earliest possible Serial setup. The 250 ms stall before begin() lets the
@@ -416,6 +420,7 @@ void setup() {
   logSerial.setTxTimeoutMs(1);  // This is a load-bearing 1. Do not modify.
 #endif
 #endif
+  PERF_MARK("boot.serial");
 
   HalSystem::begin();
 
@@ -431,6 +436,7 @@ void setup() {
   powerManager.begin();
   halTiltSensor.begin();
   halClock.begin();
+  PERF_MARK("boot.hw");
 
   LOG_INF("MAIN", "Hardware detect: %s", gpio.deviceIsX3() ? "X3" : "X4");
 
@@ -438,6 +444,7 @@ void setup() {
   // We need 6 open files concurrently when parsing a new chapter
   const bool storageReady = Storage.begin();
   BatteryDiagnostics::begin();
+  PERF_MARK("boot.storage", storageReady);
   if (!storageReady) {
     LOG_ERR("MAIN", "SD card initialization failed");
     setupDisplayAndFonts(isSilentReboot);
@@ -466,6 +473,7 @@ void setup() {
   OPDS_STORE.loadFromFile();
   UITheme::getInstance().reload();
   ButtonNavigator::setMappedInputManager(mappedInputManager);
+  PERF_MARK("boot.stores");
 
   const auto wakeupReason = gpio.getWakeupReason();
   switch (wakeupReason) {
@@ -491,6 +499,7 @@ void setup() {
   // whether the device actually came back from that deep sleep (see ProgressSyncReceipt.h).
   ProgressSyncReceipt::begin(ProgressSyncReceipt::Trigger::Boot);
   ProgressSyncReceipt::commit(0);
+  PERF_MARK("boot.wake", static_cast<uint32_t>(wakeupReason));
 
   // Recovery firmware mode: hold left side button (BTN_UP) together with the power button at
   // boot to skip directly to the SD-card firmware update screen. Useful on devices where USB
@@ -518,6 +527,7 @@ void setup() {
       safeHomeMode = true;
       LOG_INF("MAIN", "Safe Home mode (BACK + POWER held at boot)");
     }
+    PERF_MARK("boot.chord");
   }
 
   // First serial output only here to avoid timing inconsistencies for power button press duration verification
@@ -550,7 +560,9 @@ void setup() {
   // cache and saved page against the CURRENT render spec -- see EpubReaderActivity::onEnter().
   bool quickResumeSkipRenderRequested = false;
 
+  PERF_MARK("boot.resume", static_cast<uint32_t>(resume), resumeReaderOnBoot);
   setupDisplayAndFonts(resume != BootResume::Splash);
+  PERF_MARK("boot.display_fonts");
 
   // The provider sessions (and their TLS transports) are gone before this can construct Sections
   // or use fonts. stage() already removed a stale Quick Resume frame; applying here also ensures
@@ -641,6 +653,8 @@ void setup() {
                                quickResumeSkipRenderRequested);
   }
 
+  PERF_MARK("boot.route");
+
   if (resume == BootResume::Silent) {
     // Block until the first paint physically completes. refreshDisplay()
     // waits on the panel BUSY pin so when this returns the user can see the
@@ -661,6 +675,7 @@ void setup() {
   // Ensure we're not still holding the power button before leaving setup
   waitForPowerRelease();
   allowSleepAt = millis() + 2000;
+  PERF_MARK("boot.setup_exit");
 
   // Confirms this boot as good to a rollback-aware bootloader's otadata state machine (harmless
   // no-op if this partition is already marked valid, or if the currently-flashed bootloader
@@ -695,6 +710,9 @@ void loop() {
 
   gpio.setSharedConfirmPowerShortPressEmitsPower(SETTINGS.shortPwrBtn == CrossPointSettings::SHORT_PWRBTN::SLEEP);
   gpio.update();
+#if defined(ORBITINK_PERF_TRACE) && ORBITINK_PERF_TRACE
+  if (gpio.wasAnyPressed()) PERF_MARK("input.press");
+#endif
   BatteryDiagnostics::poll(gpio.wasUsbStateChanged());
   halTiltSensor.update(SETTINGS.tiltPageTurn, SETTINGS.orientation, activityManager.isReaderActivity());
 
@@ -803,6 +821,10 @@ void loop() {
   const unsigned long activityStartTime = millis();
   activityManager.loop();
   const unsigned long activityDuration = millis() - activityStartTime;
+#if defined(ORBITINK_PERF_TRACE) && ORBITINK_PERF_TRACE
+  // Print buffered timing marks only once no render is in flight (see PerfTrace.h).
+  if (!RenderLock::peek()) PERF_FLUSH();
+#endif
 
   const unsigned long loopDuration = millis() - loopStartTime;
   if (loopDuration > maxLoopDuration) {

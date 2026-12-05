@@ -10,6 +10,8 @@
 #include <I18n.h>
 #include <Logging.h>
 #include <Memory.h>
+#include <PerfTrace.h>
+#include <SdCardFont.h>
 #include <esp_system.h>
 
 #include <algorithm>
@@ -1354,6 +1356,8 @@ void EpubReaderActivity::pageTurn(bool isForwardTurn) {
     }
   }
   const int newPage = section ? section->currentPage : nextPageNumber;
+  PERF_MARK("reader.turn", static_cast<uint32_t>(currentSpineIndex), static_cast<uint32_t>(newPage),
+            isForwardTurn ? "fwd" : "back");
   if (currentSpineIndex != oldSpine || newPage != oldPage) readingNavigationPending = true;
   lastPageTurnTime = millis();
   requestUpdate();
@@ -1364,6 +1368,7 @@ void EpubReaderActivity::render(RenderLock&& lock) {
   if (!epub) {
     return;
   }
+  PERF_MARK("render.begin", static_cast<uint32_t>(currentSpineIndex), section ? 1u : 0u);
 
   // A section build failure (e.g. an invalid/corrupt EPUB that fails XML parsing) leaves the
   // "Indexing" popup on screen with no way forward. Surface an explicit error instead of hanging.
@@ -1722,7 +1727,9 @@ void EpubReaderActivity::render(RenderLock&& lock) {
   {
     // Unified page read: the in-progress build's in-RAM table if it has reached the page,
     // otherwise the on-disk file (finalized section, or a partial from a previous session).
+    PERF_MARK("render.section", static_cast<uint32_t>(section->pageCount), section->isBuilding() ? 1u : 0u);
     auto p = section->loadPage(section->currentPage);
+    PERF_MARK("render.page", static_cast<uint32_t>(currentSpineIndex), static_cast<uint32_t>(section->currentPage));
     if (lock.isStale()) return;
     if (!p) {
       LOG_ERR("ERS", "Failed to load page from SD - clearing section cache");
@@ -1756,6 +1763,7 @@ void EpubReaderActivity::render(RenderLock&& lock) {
     renderContents(std::move(p), orientedMarginTop, orientedMarginRight, orientedMarginBottom, orientedMarginLeft,
                    lock);
     LOG_DBG("ERS", "Rendered page in %dms", millis() - start);
+    PERF_MARK("render.end", static_cast<uint32_t>(currentSpineIndex), static_cast<uint32_t>(section->currentPage));
     if (lock.isStale()) return;
     lastRenderCompleteMs = millis();
   }
@@ -1977,6 +1985,20 @@ void EpubReaderActivity::renderContents(std::unique_ptr<Page> page, const int or
   renderStatusBar();
   if (!scope.endScanAndPrewarm(renderWasSuperseded, &lock) || lock.isStale()) return;
   const auto tPrewarm = millis();
+#if defined(ORBITINK_PERF_TRACE) && ORBITINK_PERF_TRACE
+  {
+    // SD glyph I/O of this page's prewarm, summed over every SD font it touched.
+    uint32_t seeks = 0, bytes = 0, glyphs = 0;
+    for (const auto& [id, font] : renderer.getSdCardFonts()) {
+      const auto& st = font->getStats();
+      seeks += st.seekCount;
+      bytes += st.bitmapBytes;
+      glyphs += st.uniqueGlyphs;
+    }
+    PERF_MARK("render.prewarm", seeks, bytes);
+    PERF_MARK("render.prewarm_glyphs", glyphs);
+  }
+#endif
 
   const bool pageHasImages = page->hasImages();
   const bool pageHasImagesNeedingDecode = pageHasImages && page->hasImagesNeedingDecode();
@@ -2033,6 +2055,7 @@ void EpubReaderActivity::renderContents(std::unique_ptr<Page> page, const int or
   renderStatusBar();
   if (lock.isStale()) return;
   const auto tBwRender = millis();
+  PERF_MARK("render.bw");
 
   if (pageHasImages) {
     // Double FAST_REFRESH with selective image blanking (pablohc's technique):
