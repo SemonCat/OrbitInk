@@ -20,6 +20,7 @@ add_executable(BookOrbitCatalogClientTest
   BookOrbitCatalogClientTest.cpp
   ${REPO_ROOT}/lib/KOReaderSync/BookOrbitCatalogClient.cpp
   ${REPO_ROOT}/lib/Utf8/Utf8.cpp
+  ${REPO_ROOT}/src/util/BookOrbitCoverImage.cpp
 )
 target_include_directories(BookOrbitCatalogClientTest PRIVATE
   ${REPO_ROOT}/test/kosync_protocol/host_stubs
@@ -29,6 +30,7 @@ target_include_directories(BookOrbitCatalogClientTest PRIVATE
   ${REPO_ROOT}/lib/KOReaderSync
   ${REPO_ROOT}/lib/hal
   ${REPO_ROOT}/lib/Utf8
+  ${REPO_ROOT}/src/util
 )
 target_compile_options(BookOrbitCatalogClientTest PRIVATE
   -include ${REPO_ROOT}/test/kosync_protocol/host_stubs/ArduinoStub.h

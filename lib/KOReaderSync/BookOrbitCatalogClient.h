@@ -233,14 +233,20 @@ class BookOrbitCatalogClient {
 
     /** GET .../plugin/catalog/books, filtered/paged/sorted per `query`. */
     Error fetchBooks(const BookQuery& query, BookPage& out, const AbortCallback& shouldAbort = nullptr);
-    // Fixed authenticated endpoint derived from a numeric book id; never follows thumbnailUrl.
-    // Optional media: MAX_THUMBNAIL_BYTES maximum streamed to an app-owned scratch path, 3 second
-    // timeout. `compactX3` appends the fixed `?variant=x3` opt-in, asking a server that supports it
-    // for a <= 224 x 332 baseline JPEG under the cap. A server without it ignores the query and
-    // sends the original, which this cap still declines when it is too large.
+    // Fixed authenticated stock endpoint derived from a numeric book id; never follows
+    // thumbnailUrl and adds no query. Optional media: at most `maxBytes` (1..X3_MAX_THUMBNAIL_BYTES,
+    // see maxThumbnailBytes()) streamed straight to an app-owned SD scratch path, never buffered
+    // whole in RAM, 3 second timeout. Any failure, cancel or overflow removes the scratch file, and
+    // the connection is always ended before returning once begin() has run.
     Error fetchThumbnail(const std::string& bookId, const std::string& scratchPath,
-                         const AbortCallback& shouldAbort = nullptr, bool compactX3 = false);
+                         const AbortCallback& shouldAbort = nullptr, size_t maxBytes = MAX_THUMBNAIL_BYTES);
     static constexpr size_t MAX_THUMBNAIL_BYTES = 96 * 1024;
+    // X3 only: stock BookOrbit thumbnails (400 x 600, often progressive) routinely exceed 96 KiB.
+    // This bounds only the SD scratch input; the decoded BMP and decoder memory are unchanged.
+    static constexpr size_t X3_MAX_THUMBNAIL_BYTES = 256 * 1024;
+    static constexpr size_t maxThumbnailBytes(bool x3Device) {
+      return x3Device ? X3_MAX_THUMBNAIL_BYTES : MAX_THUMBNAIL_BYTES;
+    }
 
     /**
      * GET .../plugin/catalog/sections/{sectionId} -- facet listing for one of the server's

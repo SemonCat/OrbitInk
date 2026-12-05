@@ -18,7 +18,9 @@ Back, and that no request goes anywhere but the fixture's BookOrbit routes.
 """
 
 import argparse
+import io
 import json
+import random
 import shutil
 import subprocess
 import sys
@@ -475,11 +477,12 @@ def after_suite(args, fx, state, flog, failures):
     need(any(q.get('q')=='1' and q.get('sort')=='author' and q.get('readStatus')=='reading' for q,s in gets(routes)),'scoped search lost filters')
     need(bool(gets(routes)) and 'q' not in gets(routes)[-1][0] and gets(routes)[-1][0].get('readStatus')=='reading','search parent lost scope')
 
-    # Download detail is the confirmation; a second Confirm downloads. Rating is one write.
+    # Download detail is the confirmation; a second Confirm downloads. Rating is one write:
+    # ten half-step rows down from No rating is 5/5.
     f = enter().press('ENTER').wait(600).shot('download-confirm.bmp','detail confirms download and size')
     f.press('ENTER').wait(1000).shot('downloaded.bmp','Open local focused after download')
     steps(f,'DOWN',3).press('ENTER')
-    steps(f,'DOWN',5).press('ENTER').wait(600).press('BACK').wait(600).shot('local-book.bmp','per-book local availability')
+    steps(f,'DOWN',10).press('ENTER').wait(600).press('BACK').wait(600).shot('local-book.bmp','per-book local availability')
     _, routes = run('download',f)
     need(any(r[1].endswith('/download') and r[3]==200 for r in routes),'download did not complete')
     need(len([r for r in routes if r[0]=='PUT' and r[1].endswith('/rating')])==1,'rating did not issue exactly one write')
@@ -497,16 +500,30 @@ def after_suite(args, fx, state, flog, failures):
         check(name,'covers.bmp','covers')
         need(len(details(routes))==1 and details(routes)[0][3]==200,name+': failed cover blocked detail')
 
-    # Bad media stays optional, including valid but unsupported formats and dimension bombs.
-    for name in ('invalid-cover', 'oversize-cover', 'body-limit', 'webp-cover', 'progressive-cover'):
+    # This simulator is X3: a stock-shaped BookOrbit thumbnail (400 x 600 progressive, over the
+    # 96 KiB non-X3 cap) is cached; bad media stays optional, including unsupported formats,
+    # dimension bombs, the 256 KiB X3 input cap and a progressive body cut short after its scan.
+    def stock_shaped_cover():
+        rng, im = random.Random(5), Image.new('RGB', (400, 600))
+        for y in range(0, 600, 6):
+            for x in range(0, 400, 6):
+                im.paste((rng.randrange(256), rng.randrange(256), rng.randrange(256)), (x, y, x+6, y+6))
+        out = io.BytesIO()
+        im.save(out, format='JPEG', quality=82, progressive=True)
+        return out.getvalue()
+
+    stock = stock_shaped_cover()
+    need(96*1024 < len(stock) <= 256*1024 and stock.endswith(b'\xff\xd9'), 'stock-shaped cover fixture out of range')
+    for name in ('progressive-cover', 'invalid-cover', 'oversize-cover', 'body-limit', 'webp-cover', 'progressive-truncated'):
         variant = fx.parent/name
         shutil.copytree(visual,variant,dirs_exist_ok=True)
         payload = variant/'media.bin'
         if name == 'invalid-cover': payload.write_bytes(b'<html>server error</html>'*4)
         elif name == 'oversize-cover': payload.write_bytes(fixture_epub.png_cover(513,769))
-        elif name == 'body-limit': payload.write_bytes(b'x'*(96*1024+1))
+        elif name == 'body-limit': payload.write_bytes(b'x'*(256*1024+1))
         elif name == 'webp-cover': Image.new('RGB',(120,180),'gray').save(payload,format='WEBP')
-        else: Image.new('RGB',(120,180),'gray').save(payload,format='JPEG',progressive=True)
+        elif name == 'progressive-truncated': payload.write_bytes(stock[:len(stock)*2//3])
+        else: payload.write_bytes(stock)
         b = json.loads((variant/'catalog.json').read_text())
         for row in b['books']: row['cover']='media.bin'
         (variant/'catalog.json').write_text(json.dumps(b,ensure_ascii=False))
@@ -515,7 +532,9 @@ def after_suite(args, fx, state, flog, failures):
         need(len(details(routes))==1 and details(routes)[0][3]==200,name+': blocked book access')
         if active:
             cache=Path(args.keep)/name/'fs_/.crosspoint/bookorbit'
-            need(not list(cache.glob('lib_*/covers/*.bmp')),name+': invalid media promoted')
+            promoted = list(cache.glob('lib_*/covers/*.bmp'))
+            if name == 'progressive-cover': need(len(promoted) == 6, name+': stock-shaped cover was not cached')
+            else: need(not promoted, name+': invalid media promoted')
             need(not list(cache.glob('lib_*/covers/*.tmp')),name+': partial media left behind')
 
     f=tab(enter(),1)

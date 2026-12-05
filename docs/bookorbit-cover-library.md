@@ -73,18 +73,15 @@ pinned BookOrbit source reference. Summary `hasCover` advertises optional media.
 `GET /api/v1/koreader/plugin/catalog/books/:bookId/thumbnail` checks access and streams
 the stored thumbnail; it supports ETag but no width/height/format query. The client
 also verified `metadata/lib/cover.ts` and `common/book-cover-storage.ts` at the same
-server commit: generated `thumbnail.jpg` fits inside 400 x 600, JPEG quality 90,
-without enlargement. The existing decoder supports that baseline JPEG shape.
-The device's 96 KiB transfer ceiling may still decline a noisy large JPEG.
+server commit: generated `thumbnail.jpg` fits inside 400 x 600, without enlargement.
+Stock BookOrbit 3.11.0 thumbnails are progressive 8-bit JPEGs (for example 400 x 600,
+128,525 bytes), which commonly exceed 96 KiB.
 
-X3 compact covers: on X3 (`gpio.deviceIsX3()`, passed by the browser to the cover cache)
-the request adds the fixed opt-in `?variant=x3`. A BookOrbit server with the compact
-variant re-encodes the stored thumbnail into a baseline 8-bit JPEG of at most 224 x 332
-(aspect kept, never enlarged) under 96 KiB, with its own profile ETag; the stored
-original is unchanged. A server without it ignores the query and sends the original, so
-covers that fit keep working and larger ones are still declined by the same 96 KiB
-ceiling. X4 requests and URLs are unchanged. The BMP cache key is unchanged because the
-converted 112 x 166 BMP is the same target for either source.
+Every device requests the same stock endpoint with no query and no server change. The
+device policy (`gpio.deviceIsX3()`, passed by the browser to the cover cache) only bounds
+the local input: X3 streams at most 256 KiB to the SD scratch file and admits progressive
+JPEG; other devices keep the 96 KiB ceiling and baseline-only JPEG. The BMP cache key and
+112 x 166 target are unchanged.
 The client
 constructs this endpoint from a numeric ID (at most 20 digits), never from the supplied
 `thumbnailUrl`. It uses the existing configured BookOrbit base, credentials, TLS heap
@@ -95,10 +92,17 @@ Only the current screen's six (or two) covers are attempted, one request per idl
 turn, after 350ms without browse navigation. A failure is attempted once per loaded
 server page; Retry/refresh can reload that page. Input is polled through the transport
 abort callback. Each request has a 3-second transport timeout and streams at most
-96 KiB to a single scratch file. The TLS connection is released before decoding.
+96 KiB (256 KiB on X3) to a single scratch file, never buffering the body in RAM. Any
+failure, overflow, empty/truncated body or cancel removes the scratch file, and the
+connection is ended even if opening the scratch file fails. The TLS connection is
+released before decoding. No full-size cover is kept and library media is never touched.
 
 Supported stored images: baseline 8-bit JPEG and noninterlaced 8-bit PNG, source at most
-512 x 768. Unsupported/progressive/oversized/corrupt images fall back to title/author.
+512 x 768; on X3 also progressive 8-bit JPEG within the same dimensions, which must end
+in EOI so a cut-off file is not accepted. JPEGDEC decodes progressive at 1/8 scale from
+the DC scan, so its buffers shrink. The header check is bounded (at most 512 single-byte
+reads and 128 markers; APP segments are skipped by seek), so malformed marker fill cannot
+stall browsing. Unsupported/oversized/corrupt images fall back to title/author.
 The firmware's existing converters resize to at most 112 x 166 with preserved aspect
 ratio, producing a one-bit BMP of at most 3,000 bytes. No source image or whole page
 bitmap is allocated. JPEG MCU scratch is bounded by 16 source rows (at most 8 KiB);
@@ -128,8 +132,10 @@ current value marked. Detail reads an odd half step from BookOrbit's `ratingExac
 including a fractional one. Null/absent is unrated and an explicit 0 stays a distinct legacy
 0; malformed values read as unrated. The PUT sends whole steps as integers and half steps
 as `x.5`; only a legal echo, or an explicit `"rating":null`, is adopted, so a failed write or
-a missing/illegal echo never changes the displayed rating. A BookOrbit server without
-`ratingExact` shows a stored 4.5 as 5/5. Reading position code is unchanged.
+a missing/illegal echo never changes the displayed rating. Stock BookOrbit 3.11.0 returns
+only an integer `rating` on this GET and no `ratingExact`, so after a reload from stock a
+half step is not shown; fractional values are parsed only when a server sends them.
+Reading position code is unchanged.
 
 ## Acceptance
 

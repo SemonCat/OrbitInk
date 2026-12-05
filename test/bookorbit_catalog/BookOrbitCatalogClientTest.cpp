@@ -10,11 +10,15 @@
 #include <ArduinoJson.h>
 #include <gtest/gtest.h>
 
+#include <cstdlib>
+#include <fstream>
+#include <iterator>
 #include <memory>
 #include <string>
 #include <vector>
 
 #include "BookOrbitCatalogClient.h"
+#include "BookOrbitCoverImage.h"
 #include "BookOrbitJsonKeyDropper.h"
 #include "BookOrbitCredentialStore.h"
 #include "HalStorage.h"
@@ -48,8 +52,10 @@ class FakeKOSyncTransport final : public KOSyncTransport {
   }
   void addHeader(const std::string& name, const std::string& value) override { headers.emplace_back(name, value); }
 
+  // Like the production transport: a false return from onData or a true shouldAbort stops the
+  // body, and a stopped body reports a negative (transport-failure) code, never the HTTP status.
   int sendRequest(const char* method, const uint8_t* payload, size_t payloadLen, const DataCallback& onData,
-                  const AbortCallback&) override {
+                  const AbortCallback& shouldAbort) override {
     requests.push_back(
         {lastUrl_, method, payload ? std::string(reinterpret_cast<const char*>(payload), payloadLen) : ""});
     if (nextResponse_ >= responses_.size()) return -1;
@@ -59,17 +65,20 @@ class FakeKOSyncTransport final : public KOSyncTransport {
       // chunkSize > 0 delivers the body the way a socket does: in arbitrary pieces.
       const size_t step = chunkSize > 0 ? chunkSize : resp.body.size();
       for (size_t at = 0; at < resp.body.size(); at += step) {
-        onData(reinterpret_cast<const uint8_t*>(resp.body.data()) + at, std::min(step, resp.body.size() - at));
+        if (shouldAbort && shouldAbort()) return -1;
+        if (!onData(reinterpret_cast<const uint8_t*>(resp.body.data()) + at, std::min(step, resp.body.size() - at)))
+          return -1;
       }
     }
     return resp.httpCode;
   }
 
   const std::string& getString() const override { return lastBody_; }
-  void end() override {}
+  void end() override { ++endCalls; }
   void setTimeout(unsigned long ms) override { timeouts.push_back(ms); }
 
   size_t chunkSize = 0;
+  int endCalls = 0;
   std::vector<std::string> urls;
   std::vector<RecordedRequest> requests;
   std::vector<std::pair<std::string, std::string>> headers;
@@ -112,18 +121,219 @@ TEST_F(BookOrbitCatalogClientTest, ThumbnailStreamsBoundedBinaryToScratchAndRest
   EXPECT_FALSE(fake->headers.empty());
 }
 
-TEST_F(BookOrbitCatalogClientTest, ThumbnailCompactX3AddsOnlyTheFixedOptInAndKeepsTheCap) {
+constexpr const char* STOCK_THUMBNAIL_URL = "https://books.example.test/api/v1/koreader/plugin/catalog/books/224/thumbnail";
+
+TEST_F(BookOrbitCatalogClientTest, ThumbnailUsesTheStockUrlForEveryDevicePolicy) {
+  for (const bool x3 : {false, true}) {
+    testStorage().reset();
+    FakeKOSyncTransport* fake = nullptr;
+    auto session = makeJsonSession({{200, "image"}}, &fake);
+    ASSERT_EQ(session->fetchThumbnail("224", "/scratch", nullptr, Client::Session::maxThumbnailBytes(x3)), Client::OK);
+    EXPECT_EQ(fake->urls, std::vector<std::string>{STOCK_THUMBNAIL_URL}) << x3;
+    EXPECT_EQ(fake->endCalls, 1) << x3;
+  }
+  EXPECT_EQ(Client::Session::maxThumbnailBytes(false), 96u * 1024u);
+  EXPECT_EQ(Client::Session::maxThumbnailBytes(true), 256u * 1024u);
+}
+
+// Lower, exact and one-over bodies, streamed in socket-sized pieces, for each device policy.
+TEST_F(BookOrbitCatalogClientTest, ThumbnailCapAcceptsTheExactLimitAndDeclinesOneMorePerDevice) {
+  for (const bool x3 : {false, true}) {
+    const size_t cap = Client::Session::maxThumbnailBytes(x3);
+    const std::pair<size_t, Client::Error> cases[] = {
+        {cap - 1, Client::OK}, {cap, Client::OK}, {cap + 1, Client::FILE_ERROR}};
+    for (const auto& [size, expected] : cases) {
+      testStorage().reset();
+      FakeKOSyncTransport* fake = nullptr;
+      auto session = makeJsonSession({{200, std::string(size, 'j')}}, &fake);
+      fake->chunkSize = 4096;
+      EXPECT_EQ(session->fetchThumbnail("224", "/scratch", nullptr, cap), expected) << x3 << " " << size;
+      EXPECT_EQ(testStorage().files.count("/scratch"), expected == Client::OK ? 1u : 0u) << x3 << " " << size;
+      if (expected == Client::OK) EXPECT_EQ(testStorage().files["/scratch"].size(), size);
+      EXPECT_EQ(fake->endCalls, 1) << x3 << " " << size;
+    }
+  }
+  // A stock-sized 125.5 KiB thumbnail: X3 keeps it, every other device still declines it.
+  for (const bool x3 : {false, true}) {
+    testStorage().reset();
+    auto session = makeJsonSession({{200, std::string(128525, 'j')}});
+    EXPECT_EQ(session->fetchThumbnail("224", "/scratch", nullptr, Client::Session::maxThumbnailBytes(x3)),
+              x3 ? Client::OK : Client::FILE_ERROR);
+  }
+}
+
+TEST_F(BookOrbitCatalogClientTest, ThumbnailRejectsAZeroOrUndeclaredCapWithoutRequest) {
   FakeKOSyncTransport* fake = nullptr;
-  const std::string fits(Client::Session::MAX_THUMBNAIL_BYTES, 'j');
-  auto session = makeJsonSession({{200, fits}, {200, fits + "x"}}, &fake);
-  ASSERT_EQ(session->fetchThumbnail("224", "/cover/download.tmp", nullptr, true), Client::OK);
-  EXPECT_EQ(fake->urls.front(), "https://books.example.test/api/v1/koreader/plugin/catalog/books/224/thumbnail?variant=x3");
-  EXPECT_EQ(testStorage().files["/cover/download.tmp"].size(), Client::Session::MAX_THUMBNAIL_BYTES);
-  // An older server ignores the query and may send an original past the cap: declined, no scratch.
-  EXPECT_EQ(session->fetchThumbnail("225", "/cover/download.tmp", nullptr, true), Client::FILE_ERROR);
-  EXPECT_EQ(fake->urls.back(), "https://books.example.test/api/v1/koreader/plugin/catalog/books/225/thumbnail?variant=x3");
-  EXPECT_EQ(testStorage().files.count("/cover/download.tmp"), 0u);
-  EXPECT_EQ(Client::Session::MAX_THUMBNAIL_BYTES, 96u * 1024u);
+  auto session = makeJsonSession({}, &fake);
+  EXPECT_EQ(session->fetchThumbnail("224", "/scratch", nullptr, 0), Client::BAD_REQUEST);
+  EXPECT_EQ(session->fetchThumbnail("224", "/scratch", nullptr, Client::Session::X3_MAX_THUMBNAIL_BYTES + 1),
+            Client::BAD_REQUEST);
+  EXPECT_TRUE(fake->urls.empty());
+}
+
+TEST_F(BookOrbitCatalogClientTest, ThumbnailScratchOpenFailureStillEndsTheConnection) {
+  FakeKOSyncTransport* fake = nullptr;
+  auto session = makeJsonSession({{200, "image"}}, &fake);
+  testStorage().failOpenWrite = true;
+  EXPECT_EQ(session->fetchThumbnail("224", "/scratch", nullptr, Client::Session::X3_MAX_THUMBNAIL_BYTES),
+            Client::FILE_ERROR);
+  EXPECT_TRUE(fake->requests.empty());
+  EXPECT_EQ(fake->endCalls, 1);
+  EXPECT_EQ(fake->timeouts, (std::vector<unsigned long>{3000, 60000}));
+  EXPECT_EQ(testStorage().files.count("/scratch"), 0u);
+}
+
+TEST_F(BookOrbitCatalogClientTest, ThumbnailCancelTruncationAndEmptyBodyLeaveNoScratch) {
+  const size_t cap = Client::Session::X3_MAX_THUMBNAIL_BYTES;
+  {  // User input mid-body: the abort callback stops the transfer.
+    FakeKOSyncTransport* fake = nullptr;
+    auto session = makeJsonSession({{200, std::string(200 * 1024, 'j')}}, &fake);
+    fake->chunkSize = 4096;
+    int polls = 0;
+    EXPECT_NE(session->fetchThumbnail("224", "/scratch", [&polls] { return ++polls > 3; }, cap), Client::OK);
+    EXPECT_EQ(polls, 4);
+    EXPECT_EQ(testStorage().files.count("/scratch"), 0u);
+    EXPECT_EQ(fake->endCalls, 1);
+  }
+  {  // The connection drops after part of the body: the transport reports a negative code.
+    testStorage().reset();
+    FakeKOSyncTransport* fake = nullptr;
+    auto session = makeJsonSession({{-1, std::string(100 * 1024, 'j')}}, &fake);
+    fake->chunkSize = 4096;
+    EXPECT_NE(session->fetchThumbnail("224", "/scratch", nullptr, cap), Client::OK);
+    EXPECT_EQ(testStorage().files.count("/scratch"), 0u);
+    EXPECT_EQ(fake->endCalls, 1);
+  }
+  {  // 200 with no body, and a close/flush failure after a complete body.
+    for (const bool failFlush : {false, true}) {
+      testStorage().reset();
+      testStorage().failFlush = failFlush;
+      auto session = makeJsonSession({{200, failFlush ? "image" : ""}});
+      EXPECT_EQ(session->fetchThumbnail("224", "/scratch", nullptr, cap), Client::FILE_ERROR) << failFlush;
+      EXPECT_EQ(testStorage().files.count("/scratch"), 0u) << failFlush;
+    }
+  }
+}
+
+// Acceptance against the actual stock BookOrbit 3.11.0 output, when the extracted bytes are
+// supplied: BOOKORBIT_STOCK_COVER=/path/physical-epub-standard-cover.jpg.
+TEST_F(BookOrbitCatalogClientTest, StockBookOrbitThumbnailIsFetchedAndAdmittedOnlyOnX3) {
+  const char* path = std::getenv("BOOKORBIT_STOCK_COVER");
+  if (!path || !*path) GTEST_SKIP() << "BOOKORBIT_STOCK_COVER not set";
+  std::ifstream in(path, std::ios::binary);
+  ASSERT_TRUE(in) << path;
+  const std::string stock((std::istreambuf_iterator<char>(in)), std::istreambuf_iterator<char>());
+  ASSERT_GT(stock.size(), Client::Session::MAX_THUMBNAIL_BYTES);
+  for (const bool x3 : {false, true}) {
+    testStorage().reset();
+    FakeKOSyncTransport* fake = nullptr;
+    auto session = makeJsonSession({{200, stock}}, &fake);
+    fake->chunkSize = 1460;
+    const auto error =
+        session->fetchThumbnail("224", "/cover/download.tmp", nullptr, Client::Session::maxThumbnailBytes(x3));
+    EXPECT_EQ(fake->urls, std::vector<std::string>{STOCK_THUMBNAIL_URL});
+    if (!x3) {
+      EXPECT_EQ(error, Client::FILE_ERROR);
+      EXPECT_EQ(testStorage().files.count("/cover/download.tmp"), 0u);
+      continue;
+    }
+    ASSERT_EQ(error, Client::OK);
+    EXPECT_EQ(testStorage().files["/cover/download.tmp"], std::vector<uint8_t>(stock.begin(), stock.end()));
+    HalFile file;
+    ASSERT_TRUE(Storage.openFileForRead("test", "/cover/download.tmp", file));
+    bool png = true;
+    EXPECT_TRUE(bookOrbitCoverImageSupported(file, png, true));
+    EXPECT_FALSE(png);
+    EXPECT_FALSE(bookOrbitCoverImageSupported(file, png, false));
+  }
+}
+
+// ---- bookOrbitCoverImageSupported -----------------------------------------------------------
+
+std::string jpegSegment(uint8_t marker, const std::string& body) {
+  const size_t length = body.size() + 2;
+  return std::string{'\xff', static_cast<char>(marker), static_cast<char>(length >> 8),
+                     static_cast<char>(length & 0xff)} + body;
+}
+
+std::string jpegBytes(uint8_t sof, int width, int height, const std::string& prefix = "", bool eoi = true,
+                      uint8_t precision = 8) {
+  std::string frame{static_cast<char>(precision), static_cast<char>(height >> 8), static_cast<char>(height & 0xff),
+                    static_cast<char>(width >> 8),  static_cast<char>(width & 0xff), 3};
+  frame += std::string("\x01\x22\x00\x02\x11\x01\x03\x11\x01", 9);
+  std::string out = std::string("\xff\xd8", 2) + prefix + jpegSegment(sof, frame);
+  out += jpegSegment(0xda, std::string("\x03\x01\x00\x02\x11\x03\x11\x00\x3f\x00", 10)) + std::string(64, '\x5a');
+  if (eoi) out += std::string("\xff\xd9", 2);
+  return out;
+}
+
+bool admitted(const std::string& bytes, bool x3, bool* pngOut = nullptr) {
+  testStorage().files["/raw"] = std::vector<uint8_t>(bytes.begin(), bytes.end());
+  HalFile file;
+  if (!Storage.openFileForRead("test", "/raw", file)) return false;
+  bool png = false;
+  const bool ok = bookOrbitCoverImageSupported(file, png, x3);
+  if (pngOut) *pngOut = png;
+  return ok;
+}
+
+TEST_F(BookOrbitCatalogClientTest, CoverImageAdmitsBaselineEverywhereAndProgressiveOnlyOnX3) {
+  for (const bool x3 : {false, true}) {
+    EXPECT_TRUE(admitted(jpegBytes(0xc0, 400, 600), x3)) << x3;
+    EXPECT_TRUE(admitted(jpegBytes(0xc0, 512, 768), x3)) << x3;
+    EXPECT_EQ(admitted(jpegBytes(0xc2, 400, 600), x3), x3) << x3;
+    EXPECT_EQ(admitted(jpegBytes(0xc2, 512, 768), x3), x3) << x3;
+    // Dimension, precision and other coding modes stay declined on every device.
+    for (const uint8_t sof : {0xc0, 0xc2}) {
+      EXPECT_FALSE(admitted(jpegBytes(sof, 513, 600), x3));
+      EXPECT_FALSE(admitted(jpegBytes(sof, 400, 769), x3));
+      EXPECT_FALSE(admitted(jpegBytes(sof, 0, 600), x3));
+      EXPECT_FALSE(admitted(jpegBytes(sof, 400, 600, "", true, 12), x3));
+    }
+    for (const uint8_t sof : {0xc1, 0xc3, 0xc6, 0xc9, 0xca})
+      EXPECT_FALSE(admitted(jpegBytes(sof, 400, 600), x3)) << int(sof);
+  }
+}
+
+TEST_F(BookOrbitCatalogClientTest, CoverImageDeclinesAProgressiveBodyWithoutEndOfImage) {
+  const std::string whole = jpegBytes(0xc2, 400, 600);
+  EXPECT_FALSE(admitted(jpegBytes(0xc2, 400, 600, "", false), true));
+  EXPECT_FALSE(admitted(whole.substr(0, whole.size() - 1), true));
+  EXPECT_FALSE(admitted(whole.substr(0, whole.size() - 20), true));
+  EXPECT_TRUE(admitted(jpegBytes(0xc0, 400, 600, "", false), true));  // baseline: unchanged rule
+}
+
+TEST_F(BookOrbitCatalogClientTest, CoverImageHeaderWorkIsBoundedOnMalformedInput) {
+  const std::string app = jpegSegment(0xe0, std::string(14, '\0'));
+  // Large legitimate APPn segments are skipped by seeking, not counted byte by byte.
+  EXPECT_TRUE(admitted(jpegBytes(0xc2, 400, 600, jpegSegment(0xe1, std::string(65000, 'e')) + app), true));
+  std::string some;
+  for (int i = 0; i < 100; ++i) some += app;
+  EXPECT_TRUE(admitted(jpegBytes(0xc0, 400, 600, some), true));
+  std::string many;
+  for (int i = 0; i < 130; ++i) many += app;
+  EXPECT_FALSE(admitted(jpegBytes(0xc0, 400, 600, many), true));
+  // 0xff fill before a valid frame: declined after the read budget, not after 256 KiB of reads.
+  EXPECT_FALSE(admitted(std::string("\xff\xd8", 2) + std::string(600, '\xff') + jpegBytes(0xc0, 400, 600).substr(2),
+                        true));
+  EXPECT_FALSE(admitted(std::string("\xff\xd8", 2) + std::string(256 * 1024 - 2, '\xff'), true));
+  EXPECT_FALSE(admitted(std::string(256 * 1024, '\0'), true));
+}
+
+TEST_F(BookOrbitCatalogClientTest, CoverImageKeepsTheNoninterlacedEightBitPngRule) {
+  auto png = [](uint32_t w, uint32_t h, uint8_t depth, uint8_t interlace) {
+    std::string b("\x89PNG\r\n\x1a\n\0\0\0\x0dIHDR", 16);
+    for (const uint32_t v : {w, h})
+      for (int i = 3; i >= 0; --i) b += static_cast<char>((v >> (8 * i)) & 0xff);
+    b += std::string{static_cast<char>(depth), 2, 0, 0, static_cast<char>(interlace)};
+    return b + std::string(16, '\0');
+  };
+  bool isPng = false;
+  EXPECT_TRUE(admitted(png(400, 600, 8, 0), true, &isPng));
+  EXPECT_TRUE(isPng);
+  EXPECT_FALSE(admitted(png(400, 600, 8, 1), true));
+  EXPECT_FALSE(admitted(png(400, 600, 16, 0), true));
+  EXPECT_FALSE(admitted(png(513, 600, 8, 0), false));
 }
 
 TEST_F(BookOrbitCatalogClientTest, ThumbnailRejectsUrlInjectionWithoutRequest) {

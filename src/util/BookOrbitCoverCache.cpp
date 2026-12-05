@@ -5,10 +5,10 @@
 #include <JpegToBmpConverter.h>
 #include <PngToBmpConverter.h>
 
-#include <cstring>
 #include <algorithm>
 
 #include "AtomicFileReplace.h"
+#include "BookOrbitCoverImage.h"
 #include "BookOrbitLibraryStore.h"
 
 namespace {
@@ -34,43 +34,6 @@ bool validBitmap(const std::string& path) {
   return true;
 }
 
-// Inspect dimensions before invoking an existing decoder. JPEG MCU scratch <= 8 KiB;
-// PNG scanlines <= 2 KiB each. Progressive JPEG is deliberately declined.
-bool supportedImage(HalFile& f, bool& png) {
-  uint8_t head[33] = {};
-  if (f.read(head, sizeof(head)) != sizeof(head)) return false;
-  png = memcmp(head, "\x89PNG\r\n\x1a\n", 8) == 0;
-  uint32_t width = 0, height = 0;
-  if (png) {
-    if (memcmp(head + 12, "IHDR", 4) != 0 || head[24] != 8 || head[28] != 0) return false;
-    for (int i = 0; i < 4; ++i) {
-      width = width * 256 + head[16 + i];
-      height = height * 256 + head[20 + i];
-    }
-  } else {
-    if (head[0] != 0xff || head[1] != 0xd8 || !f.seek(2)) return false;
-    while (f.position() + 4 <= f.size()) {
-      if (f.read() != 0xff) return false;
-      int marker = f.read();
-      while (marker == 0xff) marker = f.read();
-      if (marker < 0 || marker == 0xda || marker == 0xd9) return false;
-      const int hi = f.read(), lo = f.read();
-      if (hi < 0 || lo < 0) return false;
-      const int length = hi * 256 + lo;
-      if (length < 2 || f.position() + length - 2 > f.size()) return false;
-      if (marker == 0xc0) {
-        uint8_t frame[6];
-        if (length < 8 || f.read(frame, sizeof(frame)) != sizeof(frame) || frame[0] != 8) return false;
-        height = frame[1] * 256 + frame[2];
-        width = frame[3] * 256 + frame[4];
-        break;
-      }
-      if (marker >= 0xc1 && marker <= 0xcf && marker != 0xc4 && marker != 0xc8 && marker != 0xcc) return false;
-      if (!f.seek(f.position() + length - 2)) return false;
-    }
-  }
-  return width > 0 && width <= 512 && height > 0 && height <= 768 && f.seek(0);
-}
 }  // namespace
 
 BookOrbitCoverCache::BookOrbitCoverCache(const BookOrbitOwnerId& owner) {
@@ -130,18 +93,20 @@ bool BookOrbitCoverCache::makeRoom(const std::vector<std::string>& visibleIds) {
 
 bool BookOrbitCoverCache::fetch(BookOrbitCatalogClient::Session& session, const std::string& bookId,
                                const BookOrbitCatalogClient::AbortCallback& abort,
-                               const std::vector<std::string>& visibleIds, const bool compactX3) {
+                               const std::vector<std::string>& visibleIds, const bool x3Device) {
   const auto path = pathFor(bookId);
   if (path.empty() || !Storage.ensureDirectoryExists(directory.c_str()) ||
       !AtomicFileReplace::recover(MODULE, path)) return false;
   if (available(bookId)) return true;
   if (!makeRoom(visibleIds)) return false;
   const std::string raw = directory + "/download.tmp";
-  const auto error = session.fetchThumbnail(bookId, raw, abort, compactX3);
+  const auto error =
+      session.fetchThumbnail(bookId, raw, abort, BookOrbitCatalogClient::Session::maxThumbnailBytes(x3Device));
   if (error != BookOrbitCatalogClient::OK) return false;
   HalFile input, output;
   bool png = false;
-  bool ok = Storage.openFileForRead(MODULE, raw, input) && supportedImage(input, png);
+  // JPEG MCU scratch stays <= 8 KiB (progressive decodes a 1/8 grid); PNG scanlines <= 2 KiB each.
+  bool ok = Storage.openFileForRead(MODULE, raw, input) && bookOrbitCoverImageSupported(input, png, x3Device);
   if (ok) ok = Storage.openFileForWrite(MODULE, AtomicFileReplace::tmpPath(path), output);
   if (ok) {
     ok = png ? PngToBmpConverter::pngFileTo1BitBmpStreamWithSize(input, output, WIDTH, HEIGHT, false) :

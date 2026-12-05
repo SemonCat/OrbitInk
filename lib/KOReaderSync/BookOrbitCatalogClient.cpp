@@ -391,26 +391,31 @@ BookOrbitCatalogClient::Error BookOrbitCatalogClient::Session::fetchRootSections
 
 BookOrbitCatalogClient::Error BookOrbitCatalogClient::Session::fetchThumbnail(
     const std::string& bookId, const std::string& scratchPath, const AbortCallback& shouldAbort,
-    const bool compactX3) {
+    const size_t maxBytes) {
   lastHttpCode_ = 0;
   if (!BOOKORBIT_STORE.hasCredentials()) return NO_CREDENTIALS;
   if (bookId.empty() || bookId.size() > 20 ||
-      bookId.find_first_not_of("0123456789") != std::string::npos || scratchPath.empty()) return BAD_REQUEST;
-  if (heapTooLowForRequest()) return LOW_MEMORY;
-  if (!transport_->begin(BOOKORBIT_STORE.getBaseUrl() + "/plugin/catalog/books/" + bookId + "/thumbnail" +
-                        (compactX3 ? "?variant=x3" : "")))
+      bookId.find_first_not_of("0123456789") != std::string::npos || scratchPath.empty() || maxBytes == 0 ||
+      maxBytes > X3_MAX_THUMBNAIL_BYTES)
     return BAD_REQUEST;
+  if (heapTooLowForRequest()) return LOW_MEMORY;
+  if (!transport_->begin(BOOKORBIT_STORE.getBaseUrl() + "/plugin/catalog/books/" + bookId + "/thumbnail")) {
+    transport_->end();
+    return BAD_REQUEST;
+  }
   applyBookOrbitAuthHeaders(*transport_);
   transport_->setTimeout(3000);
   HalFile output;
   if (!Storage.openFileForWrite("BOCover", scratchPath, output)) {
     transport_->setTimeout(60000);
+    transport_->end();
+    Storage.remove(scratchPath.c_str());
     return FILE_ERROR;
   }
   size_t received = 0;
   bool failed = false;
   const int code = transport_->sendRequest("GET", nullptr, 0, [&](const uint8_t* bytes, size_t size) {
-    if (failed || size > MAX_THUMBNAIL_BYTES - received) { failed = true; return false; }
+    if (failed || size > maxBytes - received) { failed = true; return false; }
     received += size;
     if (output.write(bytes, size) != size) { failed = true; return false; }
     return true;
@@ -420,8 +425,10 @@ BookOrbitCatalogClient::Error BookOrbitCatalogClient::Session::fetchThumbnail(
   transport_->setTimeout(60000);
   // Release TLS before image decoding on the no-PSRAM X3.
   transport_->end();
-  Error result = categorizeStatus(code);
-  if (result == OK && (failed || !closed || !received)) result = FILE_ERROR;
+  // An overflow or SD write failure stops the body, which the transport then reports as a
+  // transport failure; report the local cause instead.
+  Error result = failed ? FILE_ERROR : categorizeStatus(code);
+  if (result == OK && (!closed || !received)) result = FILE_ERROR;
   if (result != OK) Storage.remove(scratchPath.c_str());
   return result;
 }
