@@ -67,7 +67,7 @@ gtest_discover_tests(DownloadCancellationTest)
 
 add_executable(PowerLifecycleTest PowerLifecycleTest.cpp
   ${REPO_ROOT}/lib/hal/HalPowerManager.cpp ${REPO_ROOT}/lib/hal/HalTiltSensor.cpp
-  ${REPO_ROOT}/lib/hal/X3Battery.cpp)
+  ${REPO_ROOT}/lib/hal/X3Battery.cpp ${REPO_ROOT}/lib/hal/X3BatteryGuard.cpp)
 target_include_directories(PowerLifecycleTest PRIVATE power_stubs
   ${REPO_ROOT}/test/epub_ports/host_stubs ${REPO_ROOT}/lib/hal)
 target_compile_definitions(PowerLifecycleTest PRIVATE CROSSPOINT_EMULATED=1 BOARD_HAS_PSRAM=0)
@@ -75,6 +75,7 @@ target_link_libraries(PowerLifecycleTest PRIVATE crosspoint_test_common GTest::g
 gtest_discover_tests(PowerLifecycleTest)
 
 add_executable(SyncRepairTest SyncRepairTest.cpp sync_stubs/ProgressSyncReceiptStub.cpp
+  sync_stubs/LowBatteryGuardStub.cpp
   ${REPO_ROOT}/src/util/ProgressSyncPosition.cpp
   ${REPO_ROOT}/src/util/ProgressSyncNetwork.cpp
   ${REPO_ROOT}/src/util/ProgressSyncDeferred.cpp

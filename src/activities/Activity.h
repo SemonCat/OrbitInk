@@ -44,6 +44,9 @@ class Activity {
   virtual bool skipLoopDelay() { return false; }
   virtual bool preventAutoSleep() { return false; }
   virtual bool isReaderActivity() const { return false; }
+  // X3 low battery: persist what onExit() would (reading position) without
+  // leaving the activity. Main loop, RenderLock not held. False on a failed write.
+  virtual bool persistForPowerLoss() { return true; }
   // Opt-in for the X3 immediate reader-idle low-power path (see main.cpp's loop() tail): true
   // only for a reader activity's own base idle wait, where dropping straight to 10 MHz without
   // the generic 3s inactivity wait is safe.

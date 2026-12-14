@@ -16,6 +16,7 @@
 #include <limits>
 #include <sstream>
 
+#include "LowBatteryGuardStub.h"
 #include "ProgressSyncDeferred.h"
 #include "ProgressSyncNetwork.h"
 #include "ProgressSyncPosition.h"
@@ -31,6 +32,8 @@ class SyncRepair : public testing::Test {
     Epub::partialLayout = false;
     WiFi = {};
     gpio = {};
+    LowBatteryGuardStub::unattended = true;
+    LowBatteryGuardStub::critical = false;
     KOReaderDocumentId::reads = 0;
     KOReaderDocumentId::identity = std::string(32, 'a');
     EpubReaderUtils::haveProgress = false;
@@ -155,6 +158,36 @@ TEST_F(SyncRepair, UnusedBatchLeavesExistingRadioAloneAndButtonAbortIsShared) {
     EXPECT_EQ(millis(), before);
     EXPECT_EQ(WiFi.associations, 1);
   }
+}
+
+// TDA/SYSDWN/FD or an untrusted gauge: automatic batches (open, close, sleep,
+// timer) never start the radio and repeated provider calls do not retry it.
+// Manual sync outside a batch still connects unless the battery is critical.
+TEST_F(SyncRepair, LowBatteryRefusesAutomaticRadioAndCriticalRefusesManual) {
+  LowBatteryGuardStub::unattended = false;
+  {
+    ProgressSyncNetwork::Batch batch("/book.epub");
+    EXPECT_FALSE(ProgressSyncNetwork::connect());
+    EXPECT_FALSE(ProgressSyncNetwork::connect());
+  }
+  EXPECT_EQ(WiFi.associations, 0);
+  EXPECT_EQ(WiFi.stops, 0);
+  EXPECT_FALSE(ProgressSyncNetwork::available());
+  EXPECT_TRUE(ProgressSyncNetwork::connect());  // manual, user-attended
+  EXPECT_EQ(WiFi.associations, 1);
+  ProgressSyncNetwork::disconnect();
+
+  LowBatteryGuardStub::critical = true;
+  EXPECT_FALSE(ProgressSyncNetwork::connect());
+  EXPECT_EQ(WiFi.associations, 1);
+
+  LowBatteryGuardStub::unattended = true;  // charged: the next event syncs again
+  LowBatteryGuardStub::critical = false;
+  {
+    ProgressSyncNetwork::Batch batch("/book.epub");
+    EXPECT_TRUE(ProgressSyncNetwork::connect());
+  }
+  EXPECT_EQ(WiFi.associations, 2);
 }
 
 TEST_F(SyncRepair, InteriorAnchorWaitsForCompleteCompatibleLayoutAndSurvivesSaveFailure) {

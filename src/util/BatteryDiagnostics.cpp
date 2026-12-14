@@ -13,6 +13,7 @@
 #include <esp_timer.h>
 
 #include "BatteryDiagnosticRecord.h"
+#include "X3BatteryGuard.h"
 #include "activities/RenderLock.h"
 
 namespace BatteryDiagnostics {
@@ -112,12 +113,14 @@ void report(X3Battery::CapacityLoader::Outcome outcome) {
   if (outcome != Loader::Unchanged) requestedEvents |= X3Battery::Capacity;
 }
 
-// Awake main loop only: begin() and the sleep paths never start a load.
+// Awake main loop only: begin() and the sleep paths never start a load. No
+// load starts, and one not yet writing closes, unless the guard's last complete
+// reading was Normal (no TDA/SYSDWN/FD, voltage above LOW_MV).
 void configure() {
   if (capacityReported) return;
   RenderLock lock(false);
   if (!lock.locked()) return;
-  report(capacity.step(millis()));
+  report(capacity.step(millis(), X3BatteryGuard::allowsConfigWrites(X3BatteryGuard::current())));
 }
 }  // namespace
 
@@ -160,6 +163,8 @@ void poll(bool usbProxyChanged) {
   flush();
 }
 
+bool gaugeBusy() { return enabled && capacity.active(); }
+
 void beforeSleep() {
   if (!enabled) return;
   if (capacity.active()) {
@@ -177,5 +182,6 @@ namespace BatteryDiagnostics {
 void begin() {}
 void poll(bool) {}
 void beforeSleep() {}
+bool gaugeBusy() { return false; }
 }  // namespace BatteryDiagnostics
 #endif

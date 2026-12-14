@@ -8,6 +8,7 @@
 #include <optional>
 #include <utility>
 
+#include "LowBatteryGuard.h"
 #include "ProgressSyncDeferred.h"
 #include "ProgressSyncReceipt.h"
 #include "WifiCredentialStore.h"
@@ -54,7 +55,8 @@ Batch::~Batch() {
 bool active() { return depth != 0; }
 
 bool available() {
-  return WIFI_STORE.getCredentialCount() > 0 && BOOKORBIT_STORE.hasCredentials();
+  return WIFI_STORE.getCredentialCount() > 0 && BOOKORBIT_STORE.hasCredentials() &&
+         LowBatteryGuard::unattendedAllowed();
 }
 
 std::string binaryDocument(const std::string& path) {
@@ -64,6 +66,10 @@ std::string binaryDocument(const std::string& path) {
 }
 
 bool connect() {
+  // The one radio entry for automatic batches (open/close/sleep/timer) and manual
+  // sync: TDA, SYSDWN, FD or an untrusted gauge refuses a batch before the radio
+  // starts, without a retry; Critical refuses manual sync too.
+  if (active() ? !LowBatteryGuard::unattendedAllowed() : LowBatteryGuard::critical()) return false;
   if (active() && attempted) return WiFi.status() == WL_CONNECTED;
   if (active()) attempted = true;
   if (WIFI_STORE.getCredentialCount() == 0) return false;

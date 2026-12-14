@@ -53,19 +53,27 @@ struct State {
 // consumption; excluding the renderer also excludes its RTC/USB Wire users.
 Field readSoc();
 void readDetails(Sample& sample);
+Field readRegister(uint8_t reg);  // one standard read command (register pointer only)
 void publish(const State& state);
 uint16_t percentage();  // Atomic cache only: safe in render contexts, no I/O.
 
 // The X3's only gauge writes. Loads the 650 mAh cell into BQ27220 RAM Data
 // Memory (Learned FCC and Design Capacity only) when Design Capacity reads TI's
 // 3000 mAh default, or when FullChargeCapacity() reads more than a quarter above
-// 650; other values are left alone. Same caller rules as above. step() does one
-// short step per call (about 8 s in all, once per boot) and returns Pending
-// until finished. Loaded means 650 mAh read back, out of CONFIG UPDATE, sealed.
+// 650; other values, including a learned 522, are left alone. Same caller rules
+// as above. step() does one short step per call and returns Pending until
+// finished. Loaded means two agreeing readbacks of 650 mAh design and a sane
+// FCC, out of CONFIG UPDATE and sealed. A load that leaves design 650 with FCC
+// still too high (a missed Learned FCC or reinit) is retried in the same boot,
+// at most MAX_ATTEMPTS in all, exiting with reinit.
 class CapacityLoader {
  public:
   enum Outcome : uint8_t { Pending, Unchanged, Loaded, Failed };
-  Outcome step(uint32_t now);
+  static constexpr uint8_t MAX_ATTEMPTS = 3;
+  static constexpr uint32_t RETRY_GAP_MS = 5000;
+  // writesAllowed false (low battery): no load starts, and one in progress
+  // closes before writing any Data Memory.
+  Outcome step(uint32_t now, bool writesAllowed = true);
   // Before deep sleep: leaves CONFIG UPDATE, then seals, bounded to about 7 s.
   // No I/O unless active(), so it never starts a load.
   Outcome close();
@@ -76,19 +84,26 @@ class CapacityLoader {
   // there was nothing to recover,
   // Unchanged when closed but 650 mAh not yet loaded (step() then retries).
   Outcome recover();
-  bool active() const { return at_ > Check && at_ < Done; }
+  bool active() const { return at_ > Check && at_ < Verify; }
+  uint8_t attempts() const { return attempts_; }
 
  private:
-  enum Stage : uint8_t { Check = 0, Keys = 1, LearnedFcc = 6, Design = 7, Exit = 8, Seal = 9, Done = 10 };
+  enum Stage : uint8_t {
+    Check = 0, Keys = 1, LearnedFcc = 6, Design = 7, Exit = 8, Seal = 9, Verify = 10, Done = 11
+  };
   void next(uint8_t stage, uint32_t now, uint32_t gap);
   Outcome closeStep(uint32_t now);
   Outcome settle();
   Outcome drain();
+  Outcome verifyStep(uint32_t now);
   Outcome finish(Outcome outcome);
   uint8_t at_ = Check;  // Keys..Keys+4 send unseal, full access and ENTER_CFG_UPDATE
   bool wrote_ = false;
+  bool staleFcc_ = false;     // design already 650, FCC too high: exit with reinit
   bool unconfirmed_ = false;  // ENTER_CFG_UPDATE sent, CFGUPDATE not yet seen set
   uint8_t tries_ = 0;
+  uint8_t attempts_ = 0;
+  uint16_t agreed_ = 0;  // FCC of the previous good readback
   uint32_t due_ = 0;
   uint32_t since_ = 0;
   Outcome outcome_ = Pending;

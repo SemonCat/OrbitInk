@@ -150,6 +150,14 @@ class ActivityManager {
 
   bool preventAutoSleep() const;
   bool isReaderActivity() const;
+  // X3 low battery, main loop only: every activity's persistForPowerLoss() (the
+  // reader's debounced position), then the boot routing a sleep would save
+  // (resume the reader, no stale Quick Resume frame, load counter cleared).
+  bool persistForPowerLoss();
+  // OTA or SD firmware write/validation in progress: the critical sleep waits for it.
+  bool isFirmwareFlashing() const;
+  // No transition or render pending and no render running: an overlay drawn now stays visible.
+  bool isRenderSettled() const;
   // True only when the current (not stacked) activity is a reader opted into the X3 immediate
   // idle-power path AND nothing is pending: no queued activity transition, no outstanding render
   // request. Checking currentActivity alone (not the stack) deliberately excludes a pushed

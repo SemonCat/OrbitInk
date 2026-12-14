@@ -5,6 +5,7 @@
 #include <HalStorage.h>
 #include <Wire.h>
 #include <X3Battery.h>
+#include <X3BatteryGuard.h>
 #include <esp_timer.h>
 
 #include <set>
@@ -23,6 +24,7 @@ FakeGauge& fresh(uint16_t design = 3000, uint16_t learned = 3000) {
   gauge.set(DM_DC, design);
   gauge.set(DM_FCC, learned);
   gauge.fcc = learned;
+  gauge.registers[0x08] = 3800;  // a healthy idle cell, no BatteryStatus alarms
   return gauge;
 }
 
@@ -347,8 +349,10 @@ TEST(X3GaugeCapacity, MissedKeyWindowIsBoundedAndClosed) {
 TEST(X3GaugeCapacity, DiagnosticsWiringHeadlessAwakeAndSleepMidLoad) {
   using namespace BatteryDiagnostics;
   fresh().sec = 2;  // as shipped
-  gauge.requireLock = true;
   gauge.registers[0x2C] = 3;
+  ASSERT_TRUE(X3BatteryGuard::allowsConfigWrites(X3BatteryGuard::check(true)));  // boot, before rendering
+  gauge.log.clear();
+  gauge.requireLock = true;
   disk = FakeDisk{};
   begin();
   beforeSleep();  // timer wake path: no poll()
@@ -376,11 +380,96 @@ TEST(X3GaugeCapacity, DiagnosticsWiringHeadlessAwakeAndSleepMidLoad) {
   const auto& log = disk.files[CURRENT_PATH];
   EXPECT_NE(log.find("events=192 soc_raw=3 soc_err=0 accepted=3"), std::string::npos) << log;
   EXPECT_NE(log.find("fcc_mah=650 fcc_err=0"), std::string::npos);
-  EXPECT_NE(log.find("op=6 op_err=0 design_mah=3000 design_err=0"), std::string::npos);
+  EXPECT_NE(log.find("op=38 op_err=0 design_mah=3000 design_err=0"), std::string::npos);
   EXPECT_EQ(X3Battery::percentage(), 3);
 
   const auto writes = gauge.writes();
   testMillis += PERIOD_MS;
   poll(false);
   EXPECT_EQ(gauge.writes(), writes);
+}
+
+// The reference X3 after a cold boot: design 650 already in RAM, Learned FCC
+// 650, FullChargeCapacity() still 3000 (650/3000). The old loader wrote nothing,
+// exited without reinit and failed on every boot; now the load exits with
+// reinit and reads back 650/650 sealed in the same boot.
+TEST(X3GaugeCapacity, PartialDesignLoadedFccStaleIsReinitializedSameBoot) {
+  fresh(TARGET, TARGET).fcc = 3000;
+  const auto before = gauge.dm;
+  EXPECT_EQ(boot(), Loader::Loaded);
+  EXPECT_EQ(gauge.fcc, TARGET);
+  EXPECT_EQ(gauge.reinits, 1);
+  EXPECT_EQ(gauge.dm, before);  // no Data Memory word changed
+  expectClosed();
+  expectOnlyCapacityWrites();
+}
+
+// TI defaults 3000/3000 whose first reinit is lost (650/3000 afterwards): a
+// bounded retry in the same boot completes; a gauge that never reinitializes
+// stops after MAX_ATTEMPTS, closed and sealed, and is left to the next boot.
+TEST(X3GaugeCapacity, PartialLoadRetriesInSameBootBounded) {
+  fresh().missReinits = 1;
+  Loader loader;
+  EXPECT_EQ(run(loader), Loader::Loaded);
+  EXPECT_EQ(loader.attempts(), 2);
+  EXPECT_EQ(gauge.get(DM_DC), TARGET);
+  EXPECT_EQ(gauge.fcc, TARGET);
+  expectClosed();
+  expectOnlyCapacityWrites();
+
+  fresh().missReinits = 100;
+  Loader stuck;
+  const uint32_t start = testMillis;
+  EXPECT_EQ(run(stuck, 10000), Loader::Failed);
+  EXPECT_EQ(stuck.attempts(), Loader::MAX_ATTEMPTS);
+  EXPECT_LT(testMillis - start, 60000u);
+  EXPECT_EQ(count("W00=0090"), Loader::MAX_ATTEMPTS);
+  EXPECT_EQ(gauge.get(DM_DC), TARGET);
+  expectClosed();
+  expectOnlyCapacityWrites();
+}
+
+// FullChargeCapacity() taking a while after the reinit is polled for, sealed,
+// and needs two agreeing readbacks; no second load.
+TEST(X3GaugeCapacity, LaggingFccIsVerifiedByAgreeingSealedReadbacks) {
+  fresh().fccLag = 1800;
+  Loader loader;
+  EXPECT_EQ(run(loader), Loader::Loaded);
+  EXPECT_EQ(loader.attempts(), 1);
+  EXPECT_EQ(count("W00=0090"), 1u);
+  EXPECT_GE(count("R12"), 2u);
+  expectClosed();
+}
+
+// A learned 522 mAh (the reference X3's healthy state) is never touched,
+// sealed or unsealed, and nothing recalibrates it.
+TEST(X3GaugeCapacity, ValidLearned522IsKept) {
+  for (const uint8_t sec : {uint8_t{3}, uint8_t{2}}) {
+    fresh(TARGET, 522).sec = sec;
+    EXPECT_EQ(boot(), Loader::Unchanged);
+    EXPECT_EQ(gauge.writes(), 0);
+    EXPECT_EQ(gauge.fcc, 522);
+    EXPECT_EQ(gauge.reinits, 0);
+  }
+}
+
+// Low battery: no load starts (no I/O at all); one that has sent keys closes
+// before any Data Memory write; charged, the same boot loads.
+TEST(X3GaugeCapacity, LowBatteryStartsNoLoadAndClosesOneBeforeDataWrites) {
+  fresh();
+  Loader loader;
+  for (int i = 0; i < 1000; ++i) EXPECT_EQ(loader.step(testMillis += 10, false), Loader::Pending);
+  EXPECT_TRUE(gauge.log.empty());
+  EXPECT_EQ(run(loader), Loader::Loaded);
+
+  fresh();
+  Loader cut;
+  while (!sent("W00=0090")) cut.step(testMillis += 10);
+  auto outcome = Loader::Pending;
+  for (int i = 0; i < 3000 && outcome == Loader::Pending; ++i) outcome = cut.step(testMillis += 10, false);
+  EXPECT_EQ(outcome, Loader::Failed);
+  expectClosed();
+  EXPECT_FALSE(sent("W3E=929D") || sent("W3E=929F"));
+  EXPECT_EQ(gauge.get(DM_DC), 3000);
+  EXPECT_EQ(gauge.reinits, 0);
 }

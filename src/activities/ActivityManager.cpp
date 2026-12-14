@@ -28,6 +28,7 @@
 #include "settings/OpdsServerListActivity.h"
 #include "settings/SettingsActivity.h"
 #include "util/BookOrbitAutoSync.h"
+#include "util/LowBatteryGuard.h"
 #include "util/FullScreenMessageActivity.h"
 #include "util/ProgressSyncNetwork.h"
 #include "util/ProgressSyncDeferred.h"
@@ -164,7 +165,8 @@ void ActivityManager::loop() {
       // EpubReaderActivity::onExit() above has released section/EPUB memory and
       // file handles. Sync before the destination enters so the one-shot notice
       // reaches its first render without competing with reader RAM.
-      if (runCloseSync) {
+      // Low battery: no "Syncing" overlay or radio (ProgressSyncNetwork refuses it too).
+      if (runCloseSync && LowBatteryGuard::unattendedAllowed()) {
         // TLS setup is intentionally performed only after reader teardown to
         // preserve X3 heap. It is synchronous, so paint an explicit progress
         // overlay before entering the bounded network path instead of leaving
@@ -290,7 +292,7 @@ void ActivityManager::goToReader(std::string path, const bool allowFastInitialRe
     pendingReaderSyncPath.clear();
     appliedDeferred = ProgressSyncDeferred::applyForBook(path, renderer);
   }
-  if (checkRemoteProgress && !replacingReader) {
+  if (checkRemoteProgress && !replacingReader && LowBatteryGuard::unattendedAllowed()) {
     if (ProgressSyncNetwork::available()) GUI.drawPopup(renderer, tr(STR_SYNC_PROGRESS));
     ProgressSyncNetwork::Batch syncBatch(path, &renderer);
     BookOrbitAutoSync::syncOnOpen(path, renderer);
@@ -367,6 +369,29 @@ void ActivityManager::popActivity() {
 }
 
 bool ActivityManager::preventAutoSleep() const { return currentActivity && currentActivity->preventAutoSleep(); }
+
+bool ActivityManager::persistForPowerLoss() {
+  bool persisted = true;
+  for (const auto& activity : stackActivities) persisted = activity->persistForPowerLoss() && persisted;
+  if (currentActivity) persisted = currentActivity->persistForPowerLoss() && persisted;
+  const bool reader = isReaderActivity();
+  APP_STATE.lastSleepFromReader = reader;
+  if (reader) APP_STATE.readerActivityLoadCount = 0;
+  // A critical sleep saves no frame: boot with the splash, never Quick Resume.
+  APP_STATE.showBootScreen = true;
+  APP_STATE.quickResumeSkipRenderEligible = false;
+  return APP_STATE.saveToFile() && persisted;
+}
+
+bool ActivityManager::isFirmwareFlashing() const {
+  return currentActivity && (currentActivity->name == "OtaUpdate" || currentActivity->name == "SdFirmwareUpdate") &&
+         currentActivity->preventAutoSleep();
+}
+
+bool ActivityManager::isRenderSettled() const {
+  return pendingAction == PendingAction::None && !requestedUpdate.load(std::memory_order_relaxed) &&
+         !RenderLock::peek();
+}
 
 bool ActivityManager::isReaderActivity() const {
   return std::any_of(stackActivities.begin(), stackActivities.end(),

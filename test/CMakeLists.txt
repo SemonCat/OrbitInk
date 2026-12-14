@@ -39,6 +39,7 @@ enable_testing()
 include(GoogleTest)
 add_subdirectory(battery_diagnostics)
 add_subdirectory(x3_gauge_capacity)
+add_subdirectory(x3_battery_guard)
 
 add_subdirectory(streaming_json_parser)
 add_subdirectory(release_json_parser)

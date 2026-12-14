@@ -15,8 +15,11 @@
 // it ignores keys sent less than 1.5 s apart, drops a second key sent 4 s or more
 // after the first, moves MACData() to the next block when MACDataSum() is read,
 // and misses a block select sent right after a block write. FullChargeCapacity()
-// copies Learned FCC at each reinit. CFGUPDATE can show up to cfgDelay ms after
-// ENTER_CFG_UPDATE (TRM 2.2.21); an exit before then is ignored.
+// copies Learned FCC at each reinit (fccLag ms later; missReinits reinits are
+// lost, as in the X3's 650/3000 partial load). CFGUPDATE can show up to cfgDelay
+// ms after ENTER_CFG_UPDATE (TRM 2.2.21); an exit before then is ignored.
+// OperationStatus() shows INITCOMP from initAt on (a gauge reset with the cell
+// reports placeholders before that).
 constexpr uint16_t DM_BASE = 0x9280;
 constexpr uint16_t DM_FCC = 0x929D;
 constexpr uint16_t DM_DC = 0x929F;
@@ -25,6 +28,7 @@ struct FakeGauge {
   uint8_t sec = 3;  // SEC[1:0]: 3 sealed, 2 unsealed, 1 full access
   bool cfg = false;
   int refuse = -1;          // index of the transaction the bus refuses
+  bool dead = false;        // every transaction refused
   bool ignoreExit = false;  // CFGUPDATE never clears
   bool ignoreSeal = false;
   bool requireLock = false;
@@ -32,6 +36,11 @@ struct FakeGauge {
   bool entering = false;
   uint32_t enterAt = 0;
   int reinits = 0;
+  int missReinits = 0;
+  uint32_t fccLag = 0;
+  uint32_t fccAt = 0;
+  uint16_t fccNext = 0;
+  uint32_t initAt = 0;
   uint16_t fcc = 3000;  // FullChargeCapacity()
   std::array<uint16_t, 256> registers{};
   std::vector<std::string> log;
@@ -78,8 +87,13 @@ struct FakeGauge {
         tick();
       }
       if (word == 0x0091 && cfg && !ignoreExit) {
-        ++reinits;
-        fcc = get(DM_FCC);
+        if (missReinits > 0) {
+          --missReinits;
+        } else {
+          ++reinits;
+          fccNext = get(DM_FCC);
+          fccAt = testMillis + fccLag;
+        }
       }
       if ((word == 0x0091 || word == 0x0092) && !ignoreExit) cfg = false;
       if (word == 0x0030 && !ignoreSeal) sec = 3;
@@ -99,7 +113,7 @@ struct FakeGauge {
   bool read(uint8_t reg, uint16_t& word) {
     if (!record("R" + hex(reg))) return false;
     word = registers[reg];
-    if (reg == 0x3A) word = static_cast<uint16_t>((cfg ? 0x0400 : 0) | sec << 1);
+    if (reg == 0x3A) word = static_cast<uint16_t>((cfg ? 0x0400 : 0) | (testMillis >= initAt ? 0x20 : 0) | sec << 1);
     if (reg == 0x3C) word = get(DM_DC);
     if (reg == 0x12) word = fcc;
     if (reg == 0x40) word = static_cast<uint16_t>(dm.at(mac - DM_BASE) | dm.at(mac - DM_BASE + 1) << 8);
@@ -117,6 +131,10 @@ struct FakeGauge {
     return text;
   }
   void tick() {
+    if (fccNext && testMillis >= fccAt) {
+      fcc = fccNext;
+      fccNext = 0;
+    }
     if (entering && testMillis >= enterAt) {
       cfg = true;
       entering = false;
@@ -125,7 +143,7 @@ struct FakeGauge {
   bool record(const std::string& entry) {
     if (requireLock) assert(RenderLock::held);
     tick();
-    const bool ok = static_cast<int>(log.size()) != refuse;
+    const bool ok = !dead && static_cast<int>(log.size()) != refuse;
     log.push_back(entry + (ok ? "" : "!"));
     return ok;
   }

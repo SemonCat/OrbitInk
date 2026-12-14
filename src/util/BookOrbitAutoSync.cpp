@@ -23,6 +23,7 @@
 #include "Epub.h"
 #include "KOReaderAutoSync.h"
 #include "KOReaderDocumentId.h"
+#include "LowBatteryGuard.h"
 #include "ProgressMapper.h"
 #include "ProgressSyncDeferred.h"
 #include "ProgressSyncRetry.h"
@@ -192,6 +193,11 @@ ProgressSyncRetry::Outcome synchronizeProgress(const std::string& epubPath, GfxR
     ProgressSyncRetry::record(ProgressSyncRetry::Provider::BookOrbit, epubPath, outcome);
     return outcome;
   };
+  // Low battery: no EPUB/hash work, radio or retry bookkeeping (the timer is not re-armed either).
+  if (!LowBatteryGuard::unattendedAllowed()) {
+    LOG_DBG("BOAuto", "Sync: gated out -- low battery");
+    return Outcome::NoRetry;
+  }
   if (!BOOKORBIT_STORE.hasCredentials()) {
     LOG_DBG("BOAuto", "Sync: gated out -- no BookOrbit credentials configured");
     return finish(Outcome::NoRetry);

@@ -106,6 +106,8 @@ constexpr uint16_t UNLOCK[] = {0x0414, 0x3672, 0xFFFF, 0xFFFF, 0x0090};
 constexpr uint8_t EXIT_POLLS = 10;
 constexpr uint8_t SEAL_POLLS = 4;
 constexpr uint8_t CFGUPDATE_VISIBLE_POLLS = 4;
+// Sealed readback polls, 500 ms apart: FullChargeCapacity() can lag the reinit.
+constexpr uint8_t VERIFY_POLLS = 6;
 
 uint8_t security(uint16_t status) { return (status >> 1) & 3; }  // 3 sealed, 2 unsealed, 1 full access
 
@@ -155,6 +157,8 @@ CapacityLoader::Outcome verify() {
 
 Field readSoc() { return checkedSoc(readWord(0x2C)); }
 
+Field readRegister(uint8_t reg) { return readWord(reg); }
+
 void readDetails(Sample& sample) {
   // TI SLUUBD4, sections 2.6-2.10, 2.27-2.28 (standard read commands).
   sample.voltage = readWord(0x08);    // unsigned mV
@@ -194,7 +198,12 @@ CapacityLoader::Outcome CapacityLoader::settle() {
     at_ = Seal;
     tries_ = 0;
   }
-  if (at_ == Seal && read && security(status) == 3) return finish(verify());
+  if (at_ == Seal && read && security(status) == 3) {
+    at_ = Verify;
+    tries_ = 0;
+    agreed_ = 0;
+    return Pending;
+  }
   if (tries_ >= (at_ == Exit ? EXIT_POLLS : SEAL_POLLS)) return finish(Failed);
   if (tries_++ % 2 == 0) {
     writeWord(CONTROL, at_ == Seal ? SEAL : wrote_ ? EXIT_CFG_REINIT : EXIT_CFG);
@@ -210,14 +219,49 @@ CapacityLoader::Outcome CapacityLoader::closeStep(uint32_t now) {
   return outcome;
 }
 
+// Blocking close (sleep, boot recovery): one sealed readback once closed.
 CapacityLoader::Outcome CapacityLoader::drain() {
-  Outcome outcome;
-  while ((outcome = settle()) == Pending) pause(500);
+  Outcome outcome = Pending;
+  while (at_ < Verify && (outcome = settle()) == Pending) pause(500);
+  if (at_ == Verify) outcome = finish(verify());
   return outcome;
 }
 
-CapacityLoader::Outcome CapacityLoader::step(uint32_t now) {
+// One sealed, out-of-CONFIG-UPDATE readback per call. Loaded takes two agreeing
+// reads of design 650 and a sane FCC. Design 650 with FCC still too high is the
+// partial load seen after a cold boot (650/3000): retried in this boot, bounded.
+CapacityLoader::Outcome CapacityLoader::verifyStep(uint32_t now) {
+  uint16_t design = 0;
+  uint16_t full = 0;
+  uint16_t status = 0;
+  const bool read = readValue(OPERATION_STATUS, status) && !(status & CFGUPDATE) && security(status) == 3 &&
+                    readValue(DESIGN_CAPACITY, design) && readValue(FULL_CHARGE_CAPACITY, full);
+  const bool good = read && design == DESIGN_MAH && full != 0 && !tooHigh(full);
+  if (good && agreed_ == full) return finish(Loaded);
+  agreed_ = good ? full : 0;
+  ++tries_;
+  if (tries_ < VERIFY_POLLS || (good && tries_ == VERIFY_POLLS)) {  // a last good read gets its confirmation
+    next(Verify, now, 500);
+    return Pending;
+  }
+  if (read && design == DESIGN_MAH && tooHigh(full) && attempts_ < MAX_ATTEMPTS) {
+    wrote_ = false;
+    staleFcc_ = false;
+    unconfirmed_ = false;
+    tries_ = 0;
+    agreed_ = 0;
+    next(Check, now, RETRY_GAP_MS);
+    return Pending;
+  }
+  return finish(Failed);
+}
+
+CapacityLoader::Outcome CapacityLoader::step(uint32_t now, bool writesAllowed) {
   if (at_ == Done) return outcome_;
+  if (!writesAllowed && at_ < Exit) {
+    if (at_ == Check) return Pending;  // low battery: no load starts, no I/O
+    return closeStep(now);             // nothing written yet in this stage: close
+  }
   if (static_cast<int32_t>(now - due_) < 0) return Pending;
   uint16_t status = 0;
   if (at_ == Check) {
@@ -230,10 +274,15 @@ CapacityLoader::Outcome CapacityLoader::step(uint32_t now) {
     }
     if (design == DESIGN_MAH) {
       if (!readValue(FULL_CHARGE_CAPACITY, full) || full == 0) return finish(Failed);
-      if (!tooHigh(full)) return finish(Unchanged);  // learned on the cell, sealed or not
+      // Learned on the cell (522 included), sealed or not; or settled after our earlier attempt.
+      if (!tooHigh(full)) return finish(attempts_ ? Loaded : Unchanged);
+      // Learned FCC may already hold 650 with FullChargeCapacity() not yet
+      // reinitialized from it: such a load exits with reinit even if no word changes.
+      staleFcc_ = true;
     } else if (design != TI_DEFAULT_MAH) {
       return finish(Unchanged);  // a custom capacity is kept
     }
+    ++attempts_;
     // The suffix of the key sequence this security state still needs (FULL
     // ACCESS was closed by leftOpen()).
     at_ = security(status) == 3 ? Keys : Keys + 2;
@@ -248,6 +297,7 @@ CapacityLoader::Outcome CapacityLoader::step(uint32_t now) {
   if (at_ == LearnedFcc) {
     const bool reached = readValue(OPERATION_STATUS, status) && (status & CFGUPDATE);
     if (reached) unconfirmed_ = false;
+    if (reached && staleFcc_) wrote_ = true;
     if (!reached && now - since_ < 5000) {
       next(at_, now, 500);
       return Pending;
@@ -261,6 +311,8 @@ CapacityLoader::Outcome CapacityLoader::step(uint32_t now) {
     }
   } else if (at_ == Design) {
     writeParam(DM_DESIGN_CAPACITY, wrote_);
+  } else if (at_ == Verify) {
+    return verifyStep(now);
   } else {
     const Outcome outcome = settle();
     if (outcome == Pending) next(at_, now, 500);
@@ -270,6 +322,7 @@ CapacityLoader::Outcome CapacityLoader::step(uint32_t now) {
 }
 
 CapacityLoader::Outcome CapacityLoader::close() {
+  if (at_ == Verify) return finish(verify());  // already sealed: one readback
   if (!active()) return at_ == Done ? outcome_ : Pending;
   if (at_ < Exit) {
     at_ = Exit;

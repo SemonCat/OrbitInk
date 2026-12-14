@@ -14,6 +14,7 @@
 
 #include "HalGPIO.h"
 #include "X3Battery.h"
+#include "X3BatteryGuard.h"
 
 HalPowerManager powerManager;  // Singleton instance
 
@@ -128,6 +129,9 @@ void HalPowerManager::startDeepSleep(HalGPIO& gpio, uint64_t retryDelayMicros) c
   // on battery, so this retry mechanism is enabled only on the X3.
   esp_sleep_disable_wakeup_source(ESP_SLEEP_WAKEUP_TIMER);
   rtcArmedTimerDelayMicros = 0;
+  // Every X3 sleep (interactive, rejected/USB boot, headless, retained re-arm)
+  // passes here: TDA, SYSDWN, FD or an untrusted gauge arms no timer. Button wake stays.
+  if (gpio.deviceIsX3()) retryDelayMicros = X3BatteryGuard::gateTimer(retryDelayMicros);
   if (gpio.deviceIsX3() && retryDelayMicros != 0 && esp_sleep_enable_timer_wakeup(retryDelayMicros) == ESP_OK) {
     rtcArmedTimerDelayMicros = retryDelayMicros;
   }

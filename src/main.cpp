@@ -47,6 +47,7 @@
 #include "util/BookOrbitMigration.h"
 #include "util/BatteryDiagnostics.h"
 #include "util/ButtonNavigator.h"
+#include "util/LowBatteryGuard.h"
 #include "util/ProgressSyncNetwork.h"
 #include "util/ProgressSyncDeferred.h"
 #include "util/ProgressSyncReceipt.h"
@@ -245,8 +246,42 @@ static bool loadSleepFrameBuffer() {
   return true;
 }
 
+// X3 at SYSDWN/FD or critical voltage while awake: panel and radio off, then
+// deep sleep. No SD or APP_STATE write (a brownout mid-write is worse than the
+// position the TDA warning and the reader's debounce already saved), no sleep
+// screen, prompt, sync, diagnostics or timer. The button wakes, and boots once
+// the battery has been charged past SYSDWN. Never returns.
+static void sleepOnCriticalBattery() {
+  LOG_INF("SLP", "Critical battery: sleeping without sleep screen, sync, writes or timer");
+  HalPowerManager::Lock powerLock;
+  deepSleepInProgress = true;
+  if (WiFi.getMode() != WIFI_MODE_NULL) {
+    WiFi.disconnect(true);
+    WiFi.mode(WIFI_OFF);
+  }
+  {
+    RenderLock lock;  // an in-flight render (and its SD font reads) finishes first; loop() starts no other
+    halTiltSensor.deepSleep();
+    display.deepSleep();
+  }
+  powerManager.startDeepSleep(gpio, 0);
+}
+
+// The please-charge prompt, drawn over whatever the screen shows.
+static void drawLowBatteryPrompt() {
+  RenderLock lock;
+  GUI.drawPopup(renderer, tr(STR_LOW_BATTERY_CHARGE));
+}
+
 // Enter deep sleep mode
 void enterDeepSleep(bool fromTimeout = false) {
+  LowBatteryGuard::checkBeforeSleep();
+  if (LowBatteryGuard::critical()) {
+    sleepOnCriticalBattery();
+    return;
+  }
+  // TDA: the sleep screen carries the prompt; the sync below is refused.
+  const bool lowBattery = LowBatteryGuard::warning();
   HalPowerManager::Lock powerLock;  // Ensure we are at normal CPU frequency for sleep preparation
   APP_STATE.lastSleepFromReader = activityManager.isReaderActivity();
   // Must be read before goToSleep() below replaces currentActivity with SleepActivity.
@@ -274,10 +309,12 @@ void enterDeepSleep(bool fromTimeout = false) {
   deepSleepInProgress = true;
   activityManager.goToSleep(sleepPolicy);
   if (sleepPolicy.preserveView && !sleepPolicy.resumeReader) Storage.remove(SLEEP_FRAME_FILE);
+  // After the clean Quick Resume frame was saved, so resume restores the page without it.
+  if (lowBattery) drawLowBatteryPrompt();
 
   // Each provider keeps its own outcome and TLS session within one radio interval.
   ProgressSyncReceipt::begin(ProgressSyncReceipt::Trigger::Sleep);
-  {
+  if (LowBatteryGuard::unattendedAllowed()) {
     ProgressSyncNetwork::Batch syncBatch(APP_STATE.openEpubPath, &renderer);
     BookOrbitAutoSync::syncOnSleep(renderer);
   }
@@ -360,6 +397,15 @@ static bool loadedOrAbsent(Store& store) {
 static void synchronizeProgressHeadlessly() {
   gpio.begin();
   powerManager.begin();
+  // X3 low battery (TDA, SYSDWN, FD, low voltage) or an untrusted gauge: no SD,
+  // receipt, diagnostics or radio. startDeepSleep()'s timer gate keeps the
+  // retained cadence only for a bounded run of unreadable wakes after a healthy one.
+  LowBatteryGuard::checkAtBoot();
+  if (!LowBatteryGuard::unattendedAllowed()) {
+    LOG_INF("MAIN", "Timer wake skipped: low battery or unreadable gauge");
+    powerManager.startDeepSleep(gpio, HalPowerManager::retainedTimerDelayMicros());
+    return;
+  }
   ProgressSyncReceipt::begin(ProgressSyncReceipt::Trigger::Timer);
   uint64_t nextSyncDelayMicros = 0;
   const bool storageReady = Storage.begin();
@@ -434,6 +480,15 @@ void setup() {
 
   gpio.begin();
   powerManager.begin();
+  // X3 low-battery gate for cold, button, USB, flash and restart boots, before
+  // the tilt sensor, clock, SD, display or WiFi. Charging does not release it:
+  // the charger works in deep sleep and the button boots once SYSDWN/FD clear.
+  // Also on the first boot of a new OTA image: it is not marked valid, so the
+  // bootloader may roll it back -- safer than a full boot at SYSDWN.
+  if (LowBatteryGuard::checkAtBoot()) {
+    LOG_INF("MAIN", "Critical battery: back to sleep before boot work");
+    powerManager.startDeepSleep(gpio, 0);
+  }
   halTiltSensor.begin();
   halClock.begin();
   PERF_MARK("boot.hw");
@@ -703,6 +758,21 @@ void setup() {
   }
 }
 
+// TDA or low voltage, once per boot and low episode: save the reading position
+// and boot routing early, then show the prompt once nothing would paint over it.
+static void warnLowBattery() {
+  static bool warned = false;
+  if (!LowBatteryGuard::warning()) {
+    if (LowBatteryGuard::unattendedAllowed()) warned = false;  // charged: a new episode warns again
+    return;
+  }
+  if (warned || millis() < allowSleepAt || !activityManager.isRenderSettled()) return;
+  warned = true;
+  LOG_INF("MAIN", "Low battery: progress saved, prompt shown");
+  if (!activityManager.persistForPowerLoss()) LOG_ERR("MAIN", "Could not persist progress at low battery");
+  drawLowBatteryPrompt();
+}
+
 void loop() {
   static unsigned long maxLoopDuration = 0;
   const unsigned long loopStartTime = millis();
@@ -714,6 +784,14 @@ void loop() {
   if (gpio.wasAnyPressed()) PERF_MARK("input.press");
 #endif
   BatteryDiagnostics::poll(gpio.wasUsbStateChanged());
+  LowBatteryGuard::poll();
+  // Between activity loops, so no SD write or flash step is cut mid-way; a
+  // firmware write or validation runs to completion first.
+  if (LowBatteryGuard::critical() && !activityManager.isFirmwareFlashing()) {
+    sleepOnCriticalBattery();
+    return;
+  }
+  warnLowBattery();
   halTiltSensor.update(SETTINGS.tiltPageTurn, SETTINGS.orientation, activityManager.isReaderActivity());
 
   renderer.setFadingFix(SETTINGS.fadingFix);

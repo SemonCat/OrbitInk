@@ -1,6 +1,7 @@
 add_executable(X3GaugeCapacityTest
   X3GaugeCapacityTest.cpp
   ${REPO_ROOT}/lib/hal/X3Battery.cpp
+  ${REPO_ROOT}/lib/hal/X3BatteryGuard.cpp
   ${REPO_ROOT}/src/util/BatteryDiagnostics.cpp)
 # Local stubs/Wire.h models the gauge; the rest are shared with battery_diagnostics.
 target_include_directories(X3GaugeCapacityTest PRIVATE

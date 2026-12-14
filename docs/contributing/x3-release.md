@@ -125,6 +125,16 @@ ACCESS with Design Capacity 3000 or 650 is only exited and sealed, never
 reprogrammed. UNSEALED alone is never touched at boot. Any further load waits
 for the awake main loop. A failed load retries on the next boot.
 
+Loaded needs two agreeing sealed readbacks, out of CONFIG UPDATE, of design
+650 and a sane FCC, polled for about 3 seconds after the seal because FCC can
+lag the reinit. A load that leaves design 650 with FCC still above 812 (the
+650/3000 partial seen after cold boots) is retried in the same boot, 5 seconds
+later, at most 3 attempts; such a load always exits with reinit, because
+Learned FCC may already hold 650 with FCC not yet reinitialized from it. A
+learned FCC such as 522 is never touched. No load starts, and one not yet
+writing Data Memory closes, unless the low-battery guard's last complete
+reading was Normal (see [X3 low-battery guard](../x3-low-battery-guard.md)).
+
 Outcomes are logged as `BAT X3 gauge capacity loaded|unchanged|failed` or
 `... recovery loaded|closed|failed`. Any outcome except unchanged requests a
 `battery.log` record with event 128. That record's `design_mah`, `fcc_mah` and `op` are the
