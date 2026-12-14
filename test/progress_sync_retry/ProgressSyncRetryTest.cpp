@@ -121,6 +121,45 @@ std::string source(const char* path) {
   return out.str();
 }
 
+// The `{ ... }` block opened by the first brace at or after `from`, braces included.
+std::string braced(const std::string& text, size_t from) {
+  const auto open = text.find('{', from);
+  if (open == std::string::npos) return {};
+  int depth = 0;
+  for (size_t i = open; i < text.size(); ++i) {
+    if (text[i] == '{') ++depth;
+    if (text[i] == '}' && --depth == 0) return text.substr(open, i - open + 1);
+  }
+  return {};
+}
+
+size_t occurrences(const std::string& text, const std::string& needle) {
+  size_t n = 0;
+  for (size_t at = text.find(needle); at != std::string::npos; at = text.find(needle, at + 1)) ++n;
+  return n;
+}
+
+// synchronizeProgressHeadlessly() has exactly two exits: the X3 low-battery branch taken before
+// any store, receipt, diagnostics or radio work, and the normal path after it. Each half is
+// checked on its own so neither can hide behind the other's deep-sleep call.
+struct HeadlessPaths {
+  std::string body, gate, early, normal;
+};
+HeadlessPaths headlessPaths() {
+  HeadlessPaths p;
+  const auto main = source("/src/main.cpp");
+  const auto start = main.find("static void synchronizeProgressHeadlessly()");
+  if (start == std::string::npos) return p;
+  p.body = main.substr(start, main.find("\n}\n", start) - start);
+  const auto check = p.body.find("LowBatteryGuard::checkAtBoot();");
+  const auto branch = p.body.find("if (!LowBatteryGuard::unattendedAllowed())");
+  if (check == std::string::npos || branch == std::string::npos) return p;
+  p.gate = p.body.substr(0, branch);
+  p.early = braced(p.body, branch);
+  p.normal = p.body.substr(branch + p.body.substr(branch).find(p.early) + p.early.size());
+  return p;
+}
+
 // ESP reset causes and deep sleep cannot be linked into the host suite. Check the
 // actual hardware route, including placement before the first display/error UI.
 TEST(ProgressSyncRetry, TimerWakeRoutesBeforeDisplayAndButtonVerification) {
@@ -139,10 +178,9 @@ TEST(ProgressSyncRetry, TimerWakeRoutesBeforeDisplayAndButtonVerification) {
 }
 
 TEST(ProgressSyncRetry, HeadlessTimerPathDoesNotRenderAndAlwaysTearsRadioDown) {
-  const auto main = source("/src/main.cpp");
-  const auto start = main.find("static void synchronizeProgressHeadlessly()");
-  ASSERT_NE(start, std::string::npos);
-  const auto body = main.substr(start, main.find("\n}\n", start) - start);
+  const auto paths = headlessPaths();
+  ASSERT_FALSE(paths.early.empty());
+  const auto& body = paths.body;
   EXPECT_EQ(body.find("display."), std::string::npos);
   EXPECT_EQ(body.find("renderer."), std::string::npos);
   EXPECT_EQ(body.find("activityManager."), std::string::npos);
@@ -151,7 +189,21 @@ TEST(ProgressSyncRetry, HeadlessTimerPathDoesNotRenderAndAlwaysTearsRadioDown) {
   // timer wake, and its credential file cannot gate the overnight cadence.
   EXPECT_EQ(body.find("KOReaderAutoSync"), std::string::npos);
   EXPECT_EQ(body.find("KOREADER_STORE"), std::string::npos);
-  EXPECT_LT(body.find("WiFi.mode(WIFI_OFF)"), body.find("powerManager.startDeepSleep("));
+  // Normal path: the radio is torn down before its one deep sleep, also with no eligible provider.
+  const auto& normal = paths.normal;
+  ASSERT_EQ(occurrences(normal, "powerManager.startDeepSleep("), 1u);
+  EXPECT_NE(normal.find("WiFi.disconnect(true);"), std::string::npos);
+  EXPECT_LT(normal.find("WiFi.disconnect(true);"), normal.find("WiFi.mode(WIFI_OFF)"));
+  EXPECT_LT(normal.find("WiFi.mode(WIFI_OFF)"), normal.find("powerManager.startDeepSleep("));
+  EXPECT_LT(normal.find("BookOrbitAutoSync::syncHeadlessly(path)"), normal.find("WiFi.mode(WIFI_OFF)"));
+  // Low-battery path: right after a deep-sleep reset the radio was never started, and nothing in
+  // the branch can start it, so there is nothing to tear down before its own deep sleep.
+  ASSERT_EQ(occurrences(paths.early, "powerManager.startDeepSleep("), 1u);
+  for (const char* radio : {"WiFi.", "ProgressSyncNetwork", "BookOrbitAutoSync", "halClock."}) {
+    EXPECT_EQ(paths.early.find(radio), std::string::npos) << radio;
+    EXPECT_EQ(paths.gate.find(radio), std::string::npos) << radio;
+  }
+  EXPECT_EQ(occurrences(body, "powerManager.startDeepSleep("), 2u);
   const auto hal = source("/lib/hal/HalPowerManager.cpp");
   EXPECT_LT(hal.find("esp_sleep_enable_timer_wakeup(retryDelayMicros)"),
             hal.find("freeink::PowerManager::deepSleepUntilPowerButton()"));
@@ -511,9 +563,10 @@ TEST(ProgressSyncReceipt, LineHasFixedFieldsSecondsAndUnknownMarkers) {
 // (S5/S7/S8); this pins the device-only parts the simulator cannot reach.
 TEST(ProgressSyncRetry, HeadlessWakeReArmsRetainedDelayOnlyForUnreadableStores) {
   const auto main = source("/src/main.cpp");
-  const auto start = main.find("static void synchronizeProgressHeadlessly()");
-  ASSERT_NE(start, std::string::npos);
-  const auto body = main.substr(start, main.find("\n}\n", start) - start);
+  const auto paths = headlessPaths();
+  ASSERT_FALSE(paths.normal.empty());
+  // Store fallback, budget and receipt ordering belong to the normal path, after the battery gate.
+  const auto& body = paths.normal;
   for (const char* store : {"APP_STATE.loadFromFile()", "loadedOrAbsent(SETTINGS)", "loadedOrAbsent(WIFI_STORE)",
                             "loadedOrAbsent(BOOKORBIT_STORE)"}) {
     EXPECT_LT(body.find(store), body.find("ProgressSyncRetry::sleepDelayMicros()")) << store;
@@ -521,7 +574,23 @@ TEST(ProgressSyncRetry, HeadlessWakeReArmsRetainedDelayOnlyForUnreadableStores) 
   EXPECT_NE(main.find("Storage.probePath(Store::getFilePath()) == HalStorage::PathStatus::Absent"), std::string::npos);
   EXPECT_NE(body.find("nextSyncDelayMicros = HalPowerManager::retainedTimerDelayMicros();"), std::string::npos);
   EXPECT_NE(body.find("ProgressSyncNetwork::UNATTENDED_CONNECT_BUDGET_MS"), std::string::npos);
-  EXPECT_LT(body.find("ProgressSyncReceipt::commit(nextSyncDelayMicros)"), body.find("powerManager.startDeepSleep("));
+  ASSERT_EQ(occurrences(body, "powerManager.startDeepSleep("), 1u);
+  EXPECT_NE(body.find("ProgressSyncReceipt::begin(ProgressSyncReceipt::Trigger::Timer);"), std::string::npos);
+  EXPECT_LT(body.find("ProgressSyncReceipt::begin(ProgressSyncReceipt::Trigger::Timer);"),
+            body.find("Storage.begin()"));
+  EXPECT_LT(body.find("ProgressSyncReceipt::noteStoreFailure();"),
+            body.find("nextSyncDelayMicros = HalPowerManager::retainedTimerDelayMicros();"));
+  EXPECT_LT(body.find("if (storageReady) ProgressSyncReceipt::commit(nextSyncDelayMicros);"),
+            body.find("BatteryDiagnostics::beforeSleep();"));
+  EXPECT_LT(body.find("BatteryDiagnostics::beforeSleep();"),
+            body.find("powerManager.startDeepSleep(gpio, nextSyncDelayMicros);"));
+  // The battery is read again after the radio is off and before the receipt, diagnostics write and
+  // timer: Low (or untrusted) arms nothing and the receipt records 0.
+  const auto after = body.find("if (!batteryAllowsCadenceAfterSync(false)) nextSyncDelayMicros = 0;");
+  ASSERT_NE(after, std::string::npos);
+  EXPECT_LT(body.find("WiFi.mode(WIFI_OFF)"), after);
+  EXPECT_LT(after, body.find("ProgressSyncReceipt::commit(nextSyncDelayMicros)"));
+  EXPECT_LT(after, body.find("BatteryDiagnostics::beforeSleep();"));
 
   // RTC copy: cleared before arming, kept only for a timer the hardware accepted, on the X3 only.
   const auto hal = source("/lib/hal/HalPowerManager.cpp");
@@ -530,6 +599,113 @@ TEST(ProgressSyncRetry, HeadlessWakeReArmsRetainedDelayOnlyForUnreadableStores) 
   EXPECT_NE(hal.find("gpio.deviceIsX3() && retryDelayMicros != 0 && esp_sleep_enable_timer_wakeup(retryDelayMicros) "
                      "== ESP_OK"),
             std::string::npos);
+}
+
+// The X3 low-battery branch of a timer wake (TDA, SYSDWN, FD, low voltage or an untrusted gauge):
+// checked right after gpio/power begin and before storage, receipt, diagnostics, clock or radio;
+// it touches none of them and returns right after its deep sleep. Its re-arm request is the
+// retained cadence, which startDeepSleep()'s timer gate drops unless the gauge was healthy (and
+// then for a bounded number of unreadable wakes) -- see X3BatteryGuardTest's timer gate tests.
+TEST(ProgressSyncRetry, LowBatteryTimerWakeReturnsBeforeStorageReceiptAndRadio) {
+  const auto paths = headlessPaths();
+  ASSERT_FALSE(paths.early.empty());
+  const auto& body = paths.body;
+  const auto check = body.find("LowBatteryGuard::checkAtBoot();");
+  EXPECT_LT(body.find("gpio.begin();"), check);
+  EXPECT_LT(body.find("powerManager.begin();"), check);
+  const auto branch = body.find("if (!LowBatteryGuard::unattendedAllowed())");
+  EXPECT_LT(check, branch);
+  for (const char* later : {"ProgressSyncReceipt::begin(", "Storage.begin()", "BatteryDiagnostics::begin()",
+                            "APP_STATE.loadFromFile()", "halClock.begin()", "ProgressSyncNetwork::Batch",
+                            "WiFi.disconnect(true);", "ProgressSyncReceipt::commit("}) {
+    const auto at = body.find(later);
+    ASSERT_NE(at, std::string::npos) << later;
+    EXPECT_LT(branch, at) << later;
+  }
+  // Nothing in the gate or the branch touches SD, stores, receipts, diagnostics, clock or radio.
+  for (const auto* part : {&paths.gate, &paths.early}) {
+    for (const char* touched : {"Storage.", "APP_STATE", "SETTINGS", "WIFI_STORE", "BOOKORBIT_STORE",
+                                "ProgressSyncReceipt", "ProgressSyncRetry", "BatteryDiagnostics", "halClock",
+                                "WiFi.", "ProgressSyncNetwork", "BookOrbitAutoSync"}) {
+      EXPECT_EQ(part->find(touched), std::string::npos) << touched;
+    }
+  }
+  // The branch is: deep sleep with the retained cadence (gated), then return -- nothing else runs.
+  const auto sleep =
+      paths.early.find("powerManager.startDeepSleep(gpio, HalPowerManager::retainedTimerDelayMicros());");
+  ASSERT_NE(sleep, std::string::npos);
+  const auto ret = paths.early.find("return;", sleep);
+  ASSERT_NE(ret, std::string::npos);
+  EXPECT_EQ(paths.early.find(';', paths.early.find(';', sleep) + 1), ret + 6);  // `return;` is the next statement
+  EXPECT_EQ(paths.early.substr(ret + 7).find(';'), std::string::npos);
+  EXPECT_EQ(occurrences(paths.early, ";"), 3u);  // the log line, the sleep, the return
+
+  // startDeepSleep(): the battery gate sits between clearing the old timer and arming the new one.
+  const auto hal = source("/lib/hal/HalPowerManager.cpp");
+  const auto cleared = hal.find("  rtcArmedTimerDelayMicros = 0;\n");
+  const auto gated = hal.find("retryDelayMicros = X3BatteryGuard::gateTimer(retryDelayMicros);");
+  const auto armed = hal.find("esp_sleep_enable_timer_wakeup(retryDelayMicros)");
+  ASSERT_NE(gated, std::string::npos);
+  EXPECT_LT(hal.find("esp_sleep_disable_wakeup_source(ESP_SLEEP_WAKEUP_TIMER)"), gated);
+  EXPECT_LT(cleared, gated);
+  EXPECT_LT(gated, armed);
+  EXPECT_EQ(occurrences(hal, "esp_sleep_enable_timer_wakeup("), 1u);
+}
+
+// A sync can outlast the 12 s the reference X3 took from SYSDWN to FD. Both sync-then-sleep routes
+// read the battery again after radio teardown, before any receipt, diagnostics write or timer.
+TEST(ProgressSyncRetry, BatteryIsReadAgainAfterSyncBeforeReceiptDiagnosticsAndTimer) {
+  const auto main = source("/src/main.cpp");
+  const auto start = main.find("static bool batteryAllowsCadenceAfterSync(const bool rendering)");
+  ASSERT_NE(start, std::string::npos);
+  const auto helper = braced(main, start);
+  // Closes a capacity load first (its CONFIG UPDATE would read as Unknown), then re-reads; the
+  // headless path passes rendering=false so no RenderLock is taken without a render task.
+  EXPECT_LT(helper.find("BatteryDiagnostics::closeGauge();"), helper.find("LowBatteryGuard::recheck(rendering);"));
+  const auto critical = helper.find("if (LowBatteryGuard::critical())");
+  EXPECT_LT(helper.find("LowBatteryGuard::recheck(rendering);"), critical);
+  const auto criticalBlock = braced(helper, critical);
+  EXPECT_NE(criticalBlock.find("powerManager.startDeepSleep(gpio, 0);"), std::string::npos);
+  for (const char* write : {"ProgressSyncReceipt", "BatteryDiagnostics::beforeSleep", "Storage.", "APP_STATE",
+                            "ProgressSyncRetry", "display.", "renderer."}) {
+    EXPECT_EQ(helper.find(write), std::string::npos) << write;
+  }
+  EXPECT_NE(helper.find("return LowBatteryGuard::unattendedAllowed();"), std::string::npos);
+  const auto recheck = source("/src/util/LowBatteryGuard.cpp");
+  const auto body = braced(recheck, recheck.find("void recheck(bool rendering)"));
+  EXPECT_LT(body.find("if (!rendering)"), body.find("RenderLock lock(true);"));
+
+  // Interactive sleep: after the panel sleeps, before the cadence is computed (which may persist
+  // retry state), the receipt, the diagnostics write and the timer.
+  const auto sleep = braced(main, main.find("void enterDeepSleep("));
+  const auto after = sleep.find("batteryAllowsCadenceAfterSync(true) ? ProgressSyncRetry::sleepDelayMicros() : 0;");
+  ASSERT_NE(after, std::string::npos);
+  for (const char* before :
+       {"BookOrbitAutoSync::syncOnSleep(renderer);", "WiFi.mode(WIFI_OFF);", "display.deepSleep();"}) {
+    EXPECT_LT(sleep.find(before), after) << before;
+  }
+  for (const char* later : {"ProgressSyncReceipt::commit(nextSyncDelayMicros);", "BatteryDiagnostics::beforeSleep();",
+                            "powerManager.startDeepSleep(gpio, nextSyncDelayMicros);"}) {
+    EXPECT_LT(after, sleep.find(later)) << later;
+  }
+  EXPECT_EQ(occurrences(sleep, "ProgressSyncRetry::sleepDelayMicros()"), 1u);
+
+  // Awake: the guard polls and a critical reading sleeps before this loop's diagnostics write, and
+  // the critical sleep closes a capacity load without SD writes.
+  const auto loop = main.substr(main.find("void loop() {"));
+  EXPECT_LT(loop.find("LowBatteryGuard::poll();"), loop.find("sleepOnCriticalBattery();"));
+  EXPECT_LT(loop.find("sleepOnCriticalBattery();"), loop.find("BatteryDiagnostics::poll("));
+  const auto critical2 = braced(main, main.find("static void sleepOnCriticalBattery()"));
+  EXPECT_NE(critical2.find("BatteryDiagnostics::closeGauge();"), std::string::npos);
+  for (const char* write : {"persistForPowerLoss", "APP_STATE", "Storage.", "ProgressSyncReceipt",
+                            "BatteryDiagnostics::beforeSleep"}) {
+    EXPECT_EQ(critical2.find(write), std::string::npos) << write;
+  }
+  EXPECT_NE(critical2.find("powerManager.startDeepSleep(gpio, 0);"), std::string::npos);
+  // An automatic batch that used the radio asks for an immediate awake re-read.
+  const auto network = source("/src/util/ProgressSyncNetwork.cpp");
+  const auto teardown = braced(network, network.find("Batch::~Batch()"));
+  EXPECT_LT(teardown.find("stop();"), teardown.find("LowBatteryGuard::pollSoon();"));
 }
 
 TEST(ProgressSyncRetry, OnlyTheTimerRouteGetsTheLongConnectBudget) {

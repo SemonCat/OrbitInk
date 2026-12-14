@@ -60,6 +60,11 @@ class XtcReaderActivity final : public Activity {
   void loop() override;
   void render(RenderLock&&) override;
   bool isReaderActivity() const override { return true; }
+  // render() also flushes progressDebounce on the render task: lock as loop() does.
+  bool persistForPowerLoss() override {
+    RenderLock lock(true);
+    return flushPendingProgress();
+  }
   bool allowReaderIdlePowerSaving() const override { return true; }
   bool handleForcedRefresh() override {
     {

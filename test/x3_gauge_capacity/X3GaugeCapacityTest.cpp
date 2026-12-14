@@ -473,3 +473,103 @@ TEST(X3GaugeCapacity, LowBatteryStartsNoLoadAndClosesOneBeforeDataWrites) {
   EXPECT_EQ(gauge.get(DM_DC), 3000);
   EXPECT_EQ(gauge.reinits, 0);
 }
+
+namespace {
+// Which FullChargeCapacity() read is the retry's Check: the last R12 before the
+// second attempt's first key, in a boot whose first reinit is lost.
+int retryCheckFccRead() {
+  fresh().missReinits = 1;
+  boot();
+  int keys = 0, reads = 0;
+  for (const auto& entry : gauge.log) {
+    if (entry == "W00=0414" && ++keys == 2) return reads;
+    reads += entry == "R12";
+  }
+  return 0;
+}
+
+// Steps a fresh load until it has sealed and is reading back (not active, seal sent).
+void stepUntilSealedReadback(Loader& loader) {
+  for (int i = 0; i < 3000 && !(sent("W00=0030") && !loader.active()); ++i) loader.step(testMillis += 10);
+  ASSERT_TRUE(sent("W00=0030") && !loader.active());
+}
+}  // namespace
+
+// One sane FCC read in the retry gap is not a load: it is re-verified sealed,
+// and the outcome follows the gauge's real state, still bounded.
+TEST(X3GaugeCapacity, TransientSaneFccDuringRetryGapNeedsTwoAgreeingReadbacks) {
+  const int check = retryCheckFccRead();
+  ASSERT_GT(check, 0);
+
+  fresh().missReinits = 100;  // FCC never really reinitializes
+  gauge.transientRead = check;
+  gauge.transientFcc = TARGET;
+  Loader stuck;
+  EXPECT_EQ(run(stuck, 10000), Loader::Failed);
+  EXPECT_EQ(stuck.attempts(), Loader::MAX_ATTEMPTS);
+  EXPECT_EQ(gauge.fcc, 3000);
+  expectClosed();
+
+  fresh().missReinits = 1;  // the next reinit works: Loaded only on real readbacks
+  gauge.transientRead = check;
+  gauge.transientFcc = TARGET;
+  Loader loader;
+  EXPECT_EQ(run(loader, 10000), Loader::Loaded);
+  EXPECT_EQ(loader.attempts(), 3);  // load, re-verification, load
+  EXPECT_EQ(gauge.fcc, TARGET);
+  EXPECT_EQ(gauge.reinits, 1);
+  expectClosed();
+  expectOnlyCapacityWrites();
+}
+
+// Sleep while the sealed readback is under way: close() blocks for the same two
+// agreeing readbacks, bounded, and a single odd read claims nothing.
+TEST(X3GaugeCapacity, BlockingCloseNeedsTwoAgreeingReadbacks) {
+  fresh();
+  Loader healthy;
+  stepUntilSealedReadback(healthy);
+  EXPECT_EQ(healthy.close(), Loader::Loaded);
+
+  fresh().fccLag = 1200;
+  Loader lagging;
+  stepUntilSealedReadback(lagging);
+  uint32_t start = testMillis;
+  EXPECT_EQ(lagging.close(), Loader::Loaded);
+  EXPECT_LE(testMillis - start, 3000u);
+
+  fresh().missReinits = 1;
+  Loader stale;
+  stepUntilSealedReadback(stale);
+  gauge.transientRead = gauge.fccReads + 1;
+  gauge.transientFcc = TARGET;
+  start = testMillis;
+  EXPECT_EQ(stale.close(), Loader::Failed);
+  EXPECT_LE(testMillis - start, 3000u);
+  EXPECT_EQ(stale.close(), Loader::Failed);  // finished: no further I/O claims
+  expectClosed();
+}
+
+// Boot recovery of an interrupted load claims Loaded only on two agreeing
+// sealed readbacks; one odd read leaves it closed but not loaded.
+TEST(X3GaugeCapacity, RecoverNeedsTwoAgreeingReadbacks) {
+  fresh(TARGET, TARGET).fcc = 3000;
+  gauge.cfg = true;
+  gauge.sec = 1;
+  Loader loader;
+  EXPECT_EQ(loader.recover(), Loader::Loaded);  // exit with reinit applies Learned FCC 650
+  EXPECT_EQ(gauge.fcc, TARGET);
+  expectClosed();
+
+  fresh(TARGET, TARGET).fcc = 3000;
+  gauge.cfg = true;
+  gauge.sec = 1;
+  gauge.missReinits = 1;
+  gauge.transientRead = 1;
+  gauge.transientFcc = TARGET;
+  Loader odd;
+  EXPECT_EQ(odd.recover(), Loader::Unchanged);
+  EXPECT_EQ(gauge.fcc, 3000);
+  expectClosed();
+  EXPECT_EQ(run(odd, 10000), Loader::Loaded);  // the awake loop then loads it properly
+  EXPECT_EQ(gauge.fcc, TARGET);
+}

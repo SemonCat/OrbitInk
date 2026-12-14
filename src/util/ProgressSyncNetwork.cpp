@@ -42,7 +42,10 @@ Batch::~Batch() {
     --depth;
     return;
   }
-  if (attempted) stop();
+  if (attempted) {
+    stop();
+    LowBatteryGuard::pollSoon();  // a sync can pull a low cell under SYSDWN: re-check now
+  }
   attempted = false;
   // No provider transport survives its call, and the radio is off before mapping.
   if (renderer) ProgressSyncDeferred::applyForBook(path, *renderer);

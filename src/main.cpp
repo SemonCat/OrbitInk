@@ -259,12 +259,29 @@ static void sleepOnCriticalBattery() {
     WiFi.disconnect(true);
     WiFi.mode(WIFI_OFF);
   }
+  BatteryDiagnostics::closeGauge();  // never leave a capacity load in CONFIG UPDATE
   {
     RenderLock lock;  // an in-flight render (and its SD font reads) finishes first; loop() starts no other
     halTiltSensor.deepSleep();
     display.deepSleep();
   }
   powerManager.startDeepSleep(gpio, 0);
+}
+
+// After a sync's radio teardown, which can take more than the 12 s the reference
+// X3 needed from SYSDWN to FD: read the battery again before any receipt,
+// diagnostics write or timer. Critical sleeps here with nothing written or
+// armed (the caller has put the panel to sleep, or never woke it); otherwise
+// returns whether the periodic cadence may be armed (false at Low or untrusted).
+static bool batteryAllowsCadenceAfterSync(const bool rendering) {
+  BatteryDiagnostics::closeGauge();
+  LowBatteryGuard::recheck(rendering);
+  if (LowBatteryGuard::critical()) {
+    LOG_INF("SLP", "Critical battery after sync: sleeping without receipt, diagnostics or timer");
+    powerManager.startDeepSleep(gpio, 0);
+    return false;  // host builds only: startDeepSleep() does not return on the device
+  }
+  return LowBatteryGuard::unattendedAllowed();
 }
 
 // The please-charge prompt, drawn over whatever the screen shows.
@@ -275,7 +292,7 @@ static void drawLowBatteryPrompt() {
 
 // Enter deep sleep mode
 void enterDeepSleep(bool fromTimeout = false) {
-  LowBatteryGuard::checkBeforeSleep();
+  LowBatteryGuard::recheck(true);
   if (LowBatteryGuard::critical()) {
     sleepOnCriticalBattery();
     return;
@@ -332,7 +349,9 @@ void enterDeepSleep(bool fromTimeout = false) {
   display.deepSleep();
   LOG_DBG("MAIN", "Entering deep sleep");
 
-  const uint64_t nextSyncDelayMicros = ProgressSyncRetry::sleepDelayMicros();
+  // Low after the sync: no cadence, and the receipt says so (0) instead of a delay the gate drops.
+  const uint64_t nextSyncDelayMicros =
+      batteryAllowsCadenceAfterSync(true) ? ProgressSyncRetry::sleepDelayMicros() : 0;
   ProgressSyncReceipt::commit(nextSyncDelayMicros);
   BatteryDiagnostics::beforeSleep();
   powerManager.startDeepSleep(gpio, nextSyncDelayMicros);
@@ -434,6 +453,8 @@ static void synchronizeProgressHeadlessly() {
   // Also covers a wake with no eligible providers.
   WiFi.disconnect(true);
   WiFi.mode(WIFI_OFF);
+  // No render task on this path: the re-check reads without RenderLock.
+  if (!batteryAllowsCadenceAfterSync(false)) nextSyncDelayMicros = 0;
   if (storageReady) ProgressSyncReceipt::commit(nextSyncDelayMicros);
   BatteryDiagnostics::beforeSleep();
   powerManager.startDeepSleep(gpio, nextSyncDelayMicros);
@@ -760,16 +781,23 @@ void setup() {
 
 // TDA or low voltage, once per boot and low episode: save the reading position
 // and boot routing early, then show the prompt once nothing would paint over it.
+// Never at Critical (no writes there) and never while firmware is being written.
 static void warnLowBattery() {
   static bool warned = false;
   if (!LowBatteryGuard::warning()) {
     if (LowBatteryGuard::unattendedAllowed()) warned = false;  // charged: a new episode warns again
     return;
   }
-  if (warned || millis() < allowSleepAt || !activityManager.isRenderSettled()) return;
+  if (warned || LowBatteryGuard::critical() || activityManager.isFirmwareFlashing() || millis() < allowSleepAt ||
+      !activityManager.isRenderSettled()) {
+    return;
+  }
   warned = true;
-  LOG_INF("MAIN", "Low battery: progress saved, prompt shown");
-  if (!activityManager.persistForPowerLoss()) LOG_ERR("MAIN", "Could not persist progress at low battery");
+  if (activityManager.persistForPowerLoss()) {
+    LOG_INF("MAIN", "Low battery: progress saved, prompt shown");
+  } else {
+    LOG_ERR("MAIN", "Low battery: progress NOT saved, prompt shown");
+  }
   drawLowBatteryPrompt();
 }
 
@@ -783,14 +811,15 @@ void loop() {
 #if defined(ORBITINK_PERF_TRACE) && ORBITINK_PERF_TRACE
   if (gpio.wasAnyPressed()) PERF_MARK("input.press");
 #endif
-  BatteryDiagnostics::poll(gpio.wasUsbStateChanged());
+  // Battery first, so a critical reading sleeps before this loop's diagnostics
+  // write. Between activity loops, so no SD write or flash step is cut mid-way;
+  // a firmware write or validation runs to completion first.
   LowBatteryGuard::poll();
-  // Between activity loops, so no SD write or flash step is cut mid-way; a
-  // firmware write or validation runs to completion first.
   if (LowBatteryGuard::critical() && !activityManager.isFirmwareFlashing()) {
     sleepOnCriticalBattery();
     return;
   }
+  BatteryDiagnostics::poll(gpio.wasUsbStateChanged());
   warnLowBattery();
   halTiltSensor.update(SETTINGS.tiltPageTurn, SETTINGS.orientation, activityManager.isReaderActivity());
 

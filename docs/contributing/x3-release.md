@@ -120,17 +120,22 @@ ENTER_CFG_UPDATE it only trusts a clear CFGUPDATE reading once the flag has
 been seen set, or after 2 seconds (TRM 2.2.21).
 
 Sleep during a load closes it before the sleep sample, bounded to about 7
-seconds. At boot, timer wakes included, a gauge left in CONFIG UPDATE or FULL
+seconds plus up to about 3 seconds of sealed readbacks. At boot, timer wakes
+included, a gauge left in CONFIG UPDATE or FULL
 ACCESS with Design Capacity 3000 or 650 is only exited and sealed, never
 reprogrammed. UNSEALED alone is never touched at boot. Any further load waits
-for the awake main loop. A failed load retries on the next boot.
+for the awake main loop. A load that still fails after its in-boot retries
+retries on the next boot.
 
-Loaded needs two agreeing sealed readbacks, out of CONFIG UPDATE, of design
-650 and a sane FCC, polled for about 3 seconds after the seal because FCC can
-lag the reinit. A load that leaves design 650 with FCC still above 812 (the
+Every Loaded, whether from the awake loader, a sleep-time close or a boot
+recovery, needs two agreeing readbacks of design 650 and a sane FCC, each
+sealed and out of CONFIG UPDATE, polled for up to about 3 seconds because FCC
+can lag the reinit. A load that leaves design 650 with FCC still above 812 (the
 650/3000 partial seen after cold boots) is retried in the same boot, 5 seconds
-later, at most 3 attempts; such a load always exits with reinit, because
-Learned FCC may already hold 650 with FCC not yet reinitialized from it. A
+later; such a load always exits with reinit, because Learned FCC may already
+hold 650 with FCC not yet reinitialized from it. An FCC that reads sane in the
+retry gap is re-verified the same way, never trusted from one read. Loads and
+re-verifications together are at most 3 per boot. A
 learned FCC such as 522 is never touched. No load starts, and one not yet
 writing Data Memory closes, unless the low-battery guard's last complete
 reading was Normal (see [X3 low-battery guard](../x3-low-battery-guard.md)).

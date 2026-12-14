@@ -62,10 +62,12 @@ uint16_t percentage();  // Atomic cache only: safe in render contexts, no I/O.
 // 3000 mAh default, or when FullChargeCapacity() reads more than a quarter above
 // 650; other values, including a learned 522, are left alone. Same caller rules
 // as above. step() does one short step per call and returns Pending until
-// finished. Loaded means two agreeing readbacks of 650 mAh design and a sane
-// FCC, out of CONFIG UPDATE and sealed. A load that leaves design 650 with FCC
-// still too high (a missed Learned FCC or reinit) is retried in the same boot,
-// at most MAX_ATTEMPTS in all, exiting with reinit.
+// finished. Every Loaded, from step(), close() or recover(), means two agreeing
+// readbacks of 650 mAh design and a sane FCC, each sealed and out of CONFIG
+// UPDATE. A load that leaves design 650 with FCC still too high (a missed
+// Learned FCC or reinit) is retried in the same boot, exiting with reinit; an
+// FCC that reads sane during the retry gap is re-verified, never trusted from
+// one read. Loads and re-verifications together are at most MAX_ATTEMPTS.
 class CapacityLoader {
  public:
   enum Outcome : uint8_t { Pending, Unchanged, Loaded, Failed };
@@ -85,7 +87,7 @@ class CapacityLoader {
   // Unchanged when closed but 650 mAh not yet loaded (step() then retries).
   Outcome recover();
   bool active() const { return at_ > Check && at_ < Verify; }
-  uint8_t attempts() const { return attempts_; }
+  uint8_t attempts() const { return attempts_; }  // loads plus gap re-verifications
 
  private:
   enum Stage : uint8_t {

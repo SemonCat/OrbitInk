@@ -357,7 +357,11 @@ class EpubReaderActivity final : public Activity {
   // stopped doing work. Partials and heap catch-up keep their old behavior.
   bool skipLoopDelay() override { return section && !buildHeapPaused && hasBuildWorkInWindow(); }
   bool isReaderActivity() const override { return true; }
-  bool persistForPowerLoss() override { return flushPendingProgress(); }
+  // render() also flushes progressDebounce on the render task: lock as loop() does.
+  bool persistForPowerLoss() override {
+    RenderLock lock(true);
+    return flushPendingProgress();
+  }
   bool allowReaderIdlePowerSaving() const override { return true; }
   bool isQuickResumeEligibleBaseView() const override {
     return footnoteDepth == 0 && !showBookmarkMessage && !showDictionaryMessage && !showKoSyncSuccess &&

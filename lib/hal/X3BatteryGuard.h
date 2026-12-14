@@ -16,7 +16,8 @@ constexpr uint16_t INITCOMP = 0x0020;
 constexpr uint16_t CFGUPDATE = 0x0400;
 // Voltage backup for the flags, measured with INITCOMP set. On the reference X3
 // TDA showed at 3586 mV and SYSDWN at 3033 mV idle, while 3 % under WiFi load
-// read 3217 mV without SYSDWN. Leaving Low needs CLEAR_MV (or charging).
+// read 3217 mV without SYSDWN. Leaving Low needs a complete reading at
+// CLEAR_MV; charging current alone never clears it.
 constexpr uint16_t CRITICAL_MV = 3100;
 constexpr uint16_t LOW_MV = 3450;
 constexpr uint16_t CLEAR_MV = 3550;

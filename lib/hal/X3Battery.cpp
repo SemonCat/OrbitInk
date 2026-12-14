@@ -141,17 +141,36 @@ bool writeParam(uint16_t address, bool& wrote) {
   return writeWord(MAC_DATA, __builtin_bswap16(DESIGN_MAH)) && writeWord(MAC_DATA_SUM, sum);
 }
 
-// Loaded only when the gauge reads back out of CONFIG UPDATE, sealed, at 650 mAh.
-CapacityLoader::Outcome verify() {
-  uint16_t design = 0;
-  uint16_t full = 0;
+// One readback for a Loaded claim: sealed and out of CONFIG UPDATE, then Design
+// Capacity and FullChargeCapacity. Sane is 650 with FCC 1..812, Stale is 650
+// with FCC still too high (the partial load), Other is anything else.
+enum class Readback : uint8_t { Unreliable, Sane, Stale, Other };
+Readback readback(uint16_t& full) {
   uint16_t status = 0;
-  const bool read = readValue(DESIGN_CAPACITY, design) && readValue(FULL_CHARGE_CAPACITY, full) &&
-                    readValue(OPERATION_STATUS, status);
-  return read && design == DESIGN_MAH && full != 0 && !tooHigh(full) && !(status & CFGUPDATE) &&
-                 security(status) == 3
-             ? CapacityLoader::Loaded
-             : CapacityLoader::Failed;
+  uint16_t design = 0;
+  full = 0;
+  if (!readValue(OPERATION_STATUS, status) || (status & CFGUPDATE) || security(status) != 3 ||
+      !readValue(DESIGN_CAPACITY, design) || !readValue(FULL_CHARGE_CAPACITY, full)) {
+    return Readback::Unreliable;
+  }
+  if (design != DESIGN_MAH || full == 0) return Readback::Other;
+  return tooHigh(full) ? Readback::Stale : Readback::Sane;
+}
+
+// Blocking twin of CapacityLoader::verifyStep() for close() and recover(): Loaded
+// takes the same two agreeing Sane readbacks, 500 ms apart, within VERIFY_POLLS + 1
+// reads (about 3 s); Other ends it at once. Never starts another load.
+CapacityLoader::Outcome confirm() {
+  uint16_t agreed = 0;
+  for (uint8_t poll = 0; poll <= VERIFY_POLLS; ++poll) {
+    if (poll) pause(500);
+    uint16_t full = 0;
+    const Readback result = readback(full);
+    if (result == Readback::Sane && agreed == full) return CapacityLoader::Loaded;
+    if (result == Readback::Other) return CapacityLoader::Failed;
+    agreed = result == Readback::Sane ? full : 0;
+  }
+  return CapacityLoader::Failed;
 }
 }  // namespace
 
@@ -219,32 +238,30 @@ CapacityLoader::Outcome CapacityLoader::closeStep(uint32_t now) {
   return outcome;
 }
 
-// Blocking close (sleep, boot recovery): one sealed readback once closed.
+// Blocking close (sleep, boot recovery): once sealed, confirm() as verifyStep().
 CapacityLoader::Outcome CapacityLoader::drain() {
   Outcome outcome = Pending;
   while (at_ < Verify && (outcome = settle()) == Pending) pause(500);
-  if (at_ == Verify) outcome = finish(verify());
+  if (at_ == Verify) outcome = finish(confirm());
   return outcome;
 }
 
-// One sealed, out-of-CONFIG-UPDATE readback per call. Loaded takes two agreeing
-// reads of design 650 and a sane FCC. Design 650 with FCC still too high is the
-// partial load seen after a cold boot (650/3000): retried in this boot, bounded.
+// One readback() per call, 500 ms apart. Loaded takes two agreeing Sane reads.
+// Stale after the polls is the partial load seen after a cold boot (650/3000):
+// retried in this boot, bounded by MAX_ATTEMPTS.
 CapacityLoader::Outcome CapacityLoader::verifyStep(uint32_t now) {
-  uint16_t design = 0;
   uint16_t full = 0;
-  uint16_t status = 0;
-  const bool read = readValue(OPERATION_STATUS, status) && !(status & CFGUPDATE) && security(status) == 3 &&
-                    readValue(DESIGN_CAPACITY, design) && readValue(FULL_CHARGE_CAPACITY, full);
-  const bool good = read && design == DESIGN_MAH && full != 0 && !tooHigh(full);
+  const Readback result = readback(full);
+  const bool good = result == Readback::Sane;
   if (good && agreed_ == full) return finish(Loaded);
+  if (result == Readback::Other) return finish(Failed);  // design not 650: nothing to wait for
   agreed_ = good ? full : 0;
   ++tries_;
   if (tries_ < VERIFY_POLLS || (good && tries_ == VERIFY_POLLS)) {  // a last good read gets its confirmation
     next(Verify, now, 500);
     return Pending;
   }
-  if (read && design == DESIGN_MAH && tooHigh(full) && attempts_ < MAX_ATTEMPTS) {
+  if (result == Readback::Stale && attempts_ < MAX_ATTEMPTS) {
     wrote_ = false;
     staleFcc_ = false;
     unconfirmed_ = false;
@@ -274,8 +291,17 @@ CapacityLoader::Outcome CapacityLoader::step(uint32_t now, bool writesAllowed) {
     }
     if (design == DESIGN_MAH) {
       if (!readValue(FULL_CHARGE_CAPACITY, full) || full == 0) return finish(Failed);
-      // Learned on the cell (522 included), sealed or not; or settled after our earlier attempt.
-      if (!tooHigh(full)) return finish(attempts_ ? Loaded : Unchanged);
+      // Learned on the cell (522 included), sealed or not.
+      if (!tooHigh(full) && !attempts_) return finish(Unchanged);
+      // FCC settled during a retry gap: one read claims nothing. Re-verify sealed
+      // (counted as an attempt, so a flapping FCC stays bounded).
+      if (!tooHigh(full)) {
+        ++attempts_;
+        at_ = Verify;
+        tries_ = 0;
+        agreed_ = 0;
+        return verifyStep(now);
+      }
       // Learned FCC may already hold 650 with FullChargeCapacity() not yet
       // reinitialized from it: such a load exits with reinit even if no word changes.
       staleFcc_ = true;
@@ -322,7 +348,7 @@ CapacityLoader::Outcome CapacityLoader::step(uint32_t now, bool writesAllowed) {
 }
 
 CapacityLoader::Outcome CapacityLoader::close() {
-  if (at_ == Verify) return finish(verify());  // already sealed: one readback
+  if (at_ == Verify) return finish(confirm());  // already sealed: readbacks only
   if (!active()) return at_ == Done ? outcome_ : Pending;
   if (at_ < Exit) {
     at_ = Exit;

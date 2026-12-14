@@ -165,13 +165,16 @@ void poll(bool usbProxyChanged) {
 
 bool gaugeBusy() { return enabled && capacity.active(); }
 
+void closeGauge() {
+  if (!enabled || !capacity.active()) return;
+  // A load cut short by sleep must not leave the gauge in CONFIG UPDATE.
+  RenderLock lock(true);
+  report(capacity.close());
+}
+
 void beforeSleep() {
   if (!enabled) return;
-  if (capacity.active()) {
-    // A load cut short by sleep must not leave the gauge in CONFIG UPDATE.
-    RenderLock lock(true);
-    report(capacity.close());
-  }
+  closeGauge();
   flush(true);
   sample(X3Battery::Sleep);
   flush(true);
@@ -183,5 +186,6 @@ void begin() {}
 void poll(bool) {}
 void beforeSleep() {}
 bool gaugeBusy() { return false; }
+void closeGauge() {}
 }  // namespace BatteryDiagnostics
 #endif

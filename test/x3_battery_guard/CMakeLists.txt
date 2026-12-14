@@ -8,5 +8,5 @@ target_include_directories(X3BatteryGuardTest PRIVATE
   ${REPO_ROOT}/lib/hal)
 target_link_libraries(X3BatteryGuardTest PRIVATE crosspoint_test_common GTest::gtest_main)
 target_compile_options(X3BatteryGuardTest PRIVATE -UNDEBUG)
-target_compile_definitions(X3BatteryGuardTest PRIVATE X3_BATTERY_GUARD_HOST_TEST=1)
+target_compile_definitions(X3BatteryGuardTest PRIVATE X3_BATTERY_GUARD_HOST_TEST=1 REPO_ROOT="${REPO_ROOT}")
 gtest_discover_tests(X3BatteryGuardTest)

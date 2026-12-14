@@ -7,10 +7,14 @@ namespace LowBatteryGuard {
 // tilt sensor, clock or WiFi. Bounded (INITCOMP wait, CONFIG UPDATE recovery).
 // True: SYSDWN, FD or critical voltage -- go straight back to deep sleep.
 bool checkAtBoot();
-// Fresh read before deep sleep, under RenderLock; skipped mid capacity load.
-void checkBeforeSleep();
+// Fresh read before deep sleep or after a sync's radio teardown; skipped mid
+// capacity load. rendering: the render task exists, so take RenderLock (the
+// headless timer path has none and must not).
+void recheck(bool rendering);
 // Awake re-evaluation from loop(); rate-limited, never waits for a render.
 void poll();
+// Make the next poll() read at once (an automatic sync just used the radio).
+void pollSoon();
 
 // Automatic WiFi sync (open, close, sleep, periodic timer): trusted Normal only.
 bool unattendedAllowed();

@@ -19,7 +19,7 @@
 // lost, as in the X3's 650/3000 partial load). CFGUPDATE can show up to cfgDelay
 // ms after ENTER_CFG_UPDATE (TRM 2.2.21); an exit before then is ignored.
 // OperationStatus() shows INITCOMP from initAt on (a gauge reset with the cell
-// reports placeholders before that).
+// reports placeholders before that). transientRead injects one odd FCC read.
 constexpr uint16_t DM_BASE = 0x9280;
 constexpr uint16_t DM_FCC = 0x929D;
 constexpr uint16_t DM_DC = 0x929F;
@@ -41,6 +41,9 @@ struct FakeGauge {
   uint32_t fccAt = 0;
   uint16_t fccNext = 0;
   uint32_t initAt = 0;
+  int fccReads = 0;      // FullChargeCapacity() reads so far
+  int transientRead = 0;  // that read (1-based) returns transientFcc once
+  uint16_t transientFcc = 0;
   uint16_t fcc = 3000;  // FullChargeCapacity()
   std::array<uint16_t, 256> registers{};
   std::vector<std::string> log;
@@ -115,7 +118,7 @@ struct FakeGauge {
     word = registers[reg];
     if (reg == 0x3A) word = static_cast<uint16_t>((cfg ? 0x0400 : 0) | (testMillis >= initAt ? 0x20 : 0) | sec << 1);
     if (reg == 0x3C) word = get(DM_DC);
-    if (reg == 0x12) word = fcc;
+    if (reg == 0x12) word = ++fccReads == transientRead ? transientFcc : fcc;
     if (reg == 0x40) word = static_cast<uint16_t>(dm.at(mac - DM_BASE) | dm.at(mac - DM_BASE + 1) << 8);
     if (reg == 0x60) {
       word = static_cast<uint16_t>(0x2400 | sum(dm.at(mac - DM_BASE), dm.at(mac - DM_BASE + 1)));

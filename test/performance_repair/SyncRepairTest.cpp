@@ -34,6 +34,7 @@ class SyncRepair : public testing::Test {
     gpio = {};
     LowBatteryGuardStub::unattended = true;
     LowBatteryGuardStub::critical = false;
+    LowBatteryGuardStub::pollRequests = 0;
     KOReaderDocumentId::reads = 0;
     KOReaderDocumentId::identity = std::string(32, 'a');
     EpubReaderUtils::haveProgress = false;
@@ -183,11 +184,17 @@ TEST_F(SyncRepair, LowBatteryRefusesAutomaticRadioAndCriticalRefusesManual) {
 
   LowBatteryGuardStub::unattended = true;  // charged: the next event syncs again
   LowBatteryGuardStub::critical = false;
+  EXPECT_EQ(LowBatteryGuardStub::pollRequests, 0);  // a refused batch never used the radio
   {
     ProgressSyncNetwork::Batch batch("/book.epub");
     EXPECT_TRUE(ProgressSyncNetwork::connect());
+    EXPECT_EQ(LowBatteryGuardStub::pollRequests, 0);
   }
   EXPECT_EQ(WiFi.associations, 2);
+  // After the radio is torn down, the awake guard re-reads the battery at once.
+  EXPECT_EQ(LowBatteryGuardStub::pollRequests, 1);
+  { ProgressSyncNetwork::Batch unused("/book.epub"); }
+  EXPECT_EQ(LowBatteryGuardStub::pollRequests, 1);
 }
 
 TEST_F(SyncRepair, InteriorAnchorWaitsForCompleteCompatibleLayoutAndSurvivesSaveFailure) {

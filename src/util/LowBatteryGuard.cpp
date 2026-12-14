@@ -45,12 +45,18 @@ bool checkAtBoot() {
   return X3BatteryGuard::sleepsNow(now);
 }
 
-void checkBeforeSleep() {
+void recheck(bool rendering) {
   if (!gpio.deviceIsX3() || BatteryDiagnostics::gaugeBusy()) return;
-  RenderLock lock(true);
   const auto before = X3BatteryGuard::current();
+  if (!rendering) {
+    note(before, X3BatteryGuard::check(false));
+    return;
+  }
+  RenderLock lock(true);
   note(before, X3BatteryGuard::check(false));
 }
+
+void pollSoon() { polled = false; }
 
 void poll() {
   if (!gpio.deviceIsX3()) return;
@@ -77,8 +83,9 @@ bool warning() { return X3BatteryGuard::warns(X3BatteryGuard::current()); }
 #else
 namespace LowBatteryGuard {
 bool checkAtBoot() { return false; }
-void checkBeforeSleep() {}
+void recheck(bool) {}
 void poll() {}
+void pollSoon() {}
 bool unattendedAllowed() { return true; }
 bool critical() { return false; }
 bool warning() { return false; }

@@ -8,7 +8,9 @@
 
 #include <cstdio>
 #include <cstdlib>
+#include <filesystem>
 #include <fstream>
+#include <iterator>
 #include <map>
 #include <sstream>
 #include <string>
@@ -297,6 +299,130 @@ TEST(X3BatteryGuardIo, TimerGateStopsAtLowAndBoundsBlindRearms) {
   EXPECT_EQ(gateTimer(HOUR), HOUR);
   EXPECT_TRUE(gauge.log.empty());
   BoardConfig::ACTIVE.board = BoardConfig::Board::XteinkX3;
+}
+
+// A long sync pulls a Normal cell to TDA or SYSDWN: the post-teardown re-read
+// (check(false), as LowBatteryGuard::recheck) drops the cadence and, at
+// Critical, the sleep paths arm nothing at all.
+TEST(X3BatteryGuardIo, NormalToLowOrCriticalDuringSyncDropsTheCadence) {
+  constexpr uint64_t HOUR = 3600ULL * 1000 * 1000;
+  struct Case {
+    int mv;
+    uint16_t status;
+    Level level;
+  };
+  for (const auto& c : {Case{3565, 0x402C, Level::Low}, Case{3237, 0x402D, Level::Low},
+                        Case{3016, 0x502E, Level::Critical}, Case{2898, 0xC02F, Level::Critical},
+                        Case{3090, 0x4028, Level::Critical}}) {
+    SCOPED_TRACE(c.mv);
+    hostReset(true);
+    gaugeReads(3620, 0x5028);  // 7 %: the wake is allowed to sync
+    ASSERT_TRUE(allowsUnattended(check(true)));
+    gauge.registers[0x08] = static_cast<uint16_t>(c.mv);
+    gauge.registers[0x0A] = c.status;
+    const auto start = testMillis;
+    const auto after = check(false);
+    EXPECT_EQ(testMillis, start);  // no wait after a sync
+    EXPECT_EQ(after.level, c.level);
+    EXPECT_FALSE(allowsUnattended(after));
+    EXPECT_EQ(sleepsNow(after), c.level == Level::Critical);
+    EXPECT_EQ(gateTimer(HOUR), 0u);
+    EXPECT_EQ(gauge.writes(), 0);
+  }
+  // An unreadable gauge after the sync does not keep a just-failed Normal as trusted.
+  hostReset(true);
+  gaugeReads(3620, 0x5028);
+  check(true);
+  gauge.dead = true;
+  EXPECT_FALSE(allowsUnattended(check(false)));
+}
+
+// --- Device-only wiring the host cannot link (activities, render task) -------
+namespace {
+std::string source(const std::string& path) {
+  std::ifstream file(std::string(REPO_ROOT) + path);
+  std::ostringstream out;
+  out << file.rdbuf();
+  return out.str();
+}
+std::string braced(const std::string& text, size_t from) {
+  const auto open = text.find('{', from);
+  int depth = 0;
+  for (size_t i = open; open != std::string::npos && i < text.size(); ++i) {
+    if (text[i] == '{') ++depth;
+    if (text[i] == '}' && --depth == 0) return text.substr(open, i - open + 1);
+  }
+  return {};
+}
+}  // namespace
+
+// Every reader ReaderActivity can open (EPUB, XTC, TXT) saves its debounced
+// position at TDA. Each flushes state its render() also touches, so each takes
+// RenderLock as its own loop() flush does, and nothing below takes it again. The
+// caller holds no lock, so stacked readers cannot deadlock.
+TEST(X3BatteryGuardWiring, EveryReachableReaderPersistsUnderTheRightLock) {
+  const auto router = source("/src/activities/reader/ReaderActivity.cpp");
+  for (const std::string reader : {"Epub", "Xtc", "Txt"}) {
+    SCOPED_TRACE(reader);
+    EXPECT_NE(router.find("std::make_unique<" + reader + "ReaderActivity>("), std::string::npos);
+    const auto header = source("/src/activities/reader/" + reader + "ReaderActivity.h");
+    const auto at = header.find("bool persistForPowerLoss() override");
+    ASSERT_NE(at, std::string::npos);
+    const auto body = braced(header, at);
+    ASSERT_NE(body.find("return flushPendingProgress();"), std::string::npos);
+    EXPECT_LT(body.find("RenderLock lock(true);"), body.find("flushPendingProgress()"));
+    const auto impl = source("/src/activities/reader/" + reader + "ReaderActivity.cpp");
+    const auto flush = braced(impl, impl.find("bool " + reader + "ReaderActivity::flushPendingProgress()"));
+    ASSERT_FALSE(flush.empty());
+    EXPECT_EQ(flush.find("RenderLock"), std::string::npos);  // no nested lock
+    const auto save = braced(impl, impl.find("bool " + reader + "ReaderActivity::saveProgress("));
+    ASSERT_FALSE(save.empty());
+    EXPECT_EQ(save.find("RenderLock"), std::string::npos);
+    // Its own loop() flush takes the same lock: the render task is the other writer.
+    const auto loop = braced(impl, impl.find("void " + reader + "ReaderActivity::loop()"));
+    EXPECT_LT(loop.find("RenderLock lock(true, true);"), loop.find("progressDebounce.markFlushed()"));
+  }
+  // Any activity with a debounced progress flush must override too: exactly these three.
+  int flushing = 0;
+  for (const auto& entry : std::filesystem::recursive_directory_iterator(std::string(REPO_ROOT) + "/src/activities")) {
+    if (entry.path().extension() != ".h") continue;
+    std::ifstream file(entry.path());
+    const std::string text((std::istreambuf_iterator<char>(file)), std::istreambuf_iterator<char>());
+    if (text.find("bool flushPendingProgress();") == std::string::npos) continue;
+    ++flushing;
+    EXPECT_NE(text.find("bool persistForPowerLoss() override"), std::string::npos) << entry.path();
+  }
+  EXPECT_EQ(flushing, 3);
+  const auto manager = source("/src/activities/ActivityManager.cpp");
+  const auto persist = braced(manager, manager.find("bool ActivityManager::persistForPowerLoss()"));
+  EXPECT_NE(persist.find("stackActivities"), std::string::npos);
+  EXPECT_NE(persist.find("currentActivity->persistForPowerLoss()"), std::string::npos);
+  EXPECT_EQ(persist.find("RenderLock"), std::string::npos);
+}
+
+// The TDA warning never writes at Critical or during a firmware write, and only
+// a successful persist is reported as saved. The flash guard names the real activities.
+TEST(X3BatteryGuardWiring, WarningSkipsCriticalAndFlashingAndReportsPersistHonestly) {
+  const auto main = source("/src/main.cpp");
+  const auto warn = braced(main, main.find("static void warnLowBattery()"));
+  const auto persist = warn.find("activityManager.persistForPowerLoss()");
+  ASSERT_NE(persist, std::string::npos);
+  EXPECT_LT(warn.find("LowBatteryGuard::critical()"), persist);
+  EXPECT_LT(warn.find("activityManager.isFirmwareFlashing()"), persist);
+  const auto ok = braced(warn, warn.find("if (activityManager.persistForPowerLoss())"));
+  EXPECT_NE(ok.find("progress saved"), std::string::npos);
+  EXPECT_EQ(warn.rfind("progress saved"), warn.find("progress saved"));
+  EXPECT_NE(warn.find("progress NOT saved"), std::string::npos);
+
+  const auto manager = source("/src/activities/ActivityManager.cpp");
+  const auto flashing = braced(manager, manager.find("bool ActivityManager::isFirmwareFlashing() const"));
+  for (const auto& [file, name] :
+       {std::pair{"/src/activities/settings/OtaUpdateActivity.h", "OtaUpdate"},
+        std::pair{"/src/activities/settings/SdFirmwareUpdateActivity.h", "SdFirmwareUpdate"}}) {
+    EXPECT_NE(source(file).find(std::string(": Activity(\"") + name + "\""), std::string::npos) << file;
+    EXPECT_NE(flashing.find(std::string("\"") + name + "\""), std::string::npos) << name;
+  }
+  EXPECT_NE(flashing.find("preventAutoSleep()"), std::string::npos);
 }
 
 // --- Replay of a real battery.log through the production policy -------------

@@ -30,19 +30,25 @@ RTC memory across deep sleep; a power-on starts from Unknown.
 - **Critical** returns to deep sleep at once, charging or not (the charger
   works in sleep; the button boots once SYSDWN/FD clear), including the first
   boot of an OTA image, which then stays unconfirmed. Awake, the main loop
-  checks every 15 s (3 s once Low, Critical or untrusted) between activity
-  loops, never waiting for a render or reading during a capacity load, and
-  sleeps without sleep screen, sync, timer or any SD/state write, unless an OTA
-  or SD firmware write is in progress.
+  checks every 15 s (3 s once Low, Critical or untrusted, and at once after an
+  automatic sync used the radio) at the top of the loop, before diagnostics
+  writes, never waiting for a render or reading during a capacity load. It
+  closes an active capacity load and sleeps without sleep screen, sync, timer
+  or any SD/state write, unless an OTA or SD firmware write is in progress.
+- **After a sync** (interactive sleep and timer wake), once the radio is off,
+  the battery is read again before the receipt, diagnostics write and timer:
+  Critical sleeps with none of them; Low or an unreadable gauge arms no timer
+  and the receipt records 0.
 - **Unattended work** (timer wakes, automatic open/close/sleep BookOrbit sync)
   needs a trusted Normal reading. `ProgressSyncNetwork::connect()` refuses an
   automatic batch before the radio starts; manual sync is refused only at
   Critical. `HalPowerManager::startDeepSleep()` arms no timer otherwise, for
   every sleep path; an unreadable gauge after a healthy reading keeps the
   cadence for at most 2 wakes. Low timer wakes touch no SD.
-- **Low** (TDA): once per boot, when no render is pending, the reader's
-  debounced position and the boot routing are saved and a "Low battery -
-  please charge" prompt is drawn. Sleep at Low draws the prompt over the sleep
+- **Low** (TDA): once per episode, when no render is pending and no firmware
+  is being written, every open reader's debounced position (EPUB, XTC, TXT,
+  stacked included) and the boot routing are saved and a "Low battery -
+  please charge" prompt is drawn; a failed save is logged as such. Sleep at Low draws the prompt over the sleep
   screen after the clean Quick Resume frame was saved, so resume restores the
   page and shows the prompt again.
 - **Capacity load**: only on a trusted Normal reading.
