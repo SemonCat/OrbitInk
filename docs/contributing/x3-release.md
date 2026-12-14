@@ -141,7 +141,11 @@ writing Data Memory closes, unless the low-battery guard's last complete
 reading was Normal (see [X3 low-battery guard](../x3-low-battery-guard.md)).
 
 Outcomes are logged as `BAT X3 gauge capacity loaded|unchanged|failed` or
-`... recovery loaded|closed|failed`. Any outcome except unchanged requests a
+`... recovery loaded|closed|failed`, including a recovery the low-battery
+guard's boot check ran before SD was up. A normal sleep while the sealed
+readback runs or waits to retry logs `... verification interrupted by sleep`;
+it is not Loaded, is not finished or retried then, and the next boot checks
+again (critical sleeps log nothing). Any outcome except unchanged requests a
 `battery.log` record with event 128. That record's `design_mah`, `fcc_mah` and `op` are the
 readback: after a successful load, `design_mah=650` and `op` has bit 10 clear
 and bits 2:1 set (sealed).

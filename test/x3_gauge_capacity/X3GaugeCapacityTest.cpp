@@ -573,3 +573,77 @@ TEST(X3GaugeCapacity, RecoverNeedsTwoAgreeingReadbacks) {
   EXPECT_EQ(run(odd, 10000), Loader::Loaded);  // the awake loop then loads it properly
   EXPECT_EQ(gauge.fcc, TARGET);
 }
+
+namespace {
+// Event bits of the first record in a battery.log text.
+int firstEvents(const std::string& log) {
+  const auto at = log.find(" events=");  // not lost_events=
+  return at == std::string::npos ? -1 : std::stoi(log.substr(at + 8));
+}
+}  // namespace
+
+// Normal sleep while the sealed readback runs or waits to retry: no outcome yet,
+// so the sleep record carries the readback as a Capacity event (Sleep|Capacity),
+// without claiming Loaded, blocking to finish it, or starting the retry.
+TEST(X3GaugeCapacity, SleepDuringVerificationOrRetryGapReportsItInterrupted) {
+  using namespace BatteryDiagnostics;
+  for (const uint32_t afterSeal : {1200u, 5000u}) {  // in the readback; in the retry gap
+    SCOPED_TRACE(afterSeal);
+    fresh().fccLag = 1000000;  // FCC stays 3000: never Loaded in this boot
+    X3BatteryGuard::hostReset(true);
+    ASSERT_TRUE(X3BatteryGuard::allowsConfigWrites(X3BatteryGuard::check(true)));
+    hostReset();
+    disk = FakeDisk{};
+    begin();
+    while (!sent("W00=0030")) {
+      testMillis += 10;
+      poll(false);
+    }
+    const uint32_t until = testMillis + afterSeal;
+    while (testMillis < until) {
+      testMillis += 10;
+      poll(false);
+    }
+    ASSERT_EQ(count("W00=0414"), 1u);  // still the first attempt
+    expectClosed();
+    const auto writes = gauge.writes();
+    const uint32_t start = testMillis;
+    beforeSleep();
+    EXPECT_EQ(gauge.writes(), writes);  // no retry, exit or seal
+    EXPECT_LT(testMillis - start, 100u);  // no blocking readback
+    const auto& log = disk.files[CURRENT_PATH];
+    const auto sleep = log.rfind(" events=");  // the sleep record is the last one
+    ASSERT_NE(sleep, std::string::npos);
+    ASSERT_GE(firstEvents(log.substr(sleep)), 0);
+    EXPECT_EQ(firstEvents(log.substr(sleep)) & (X3Battery::Sleep | X3Battery::Capacity),
+              X3Battery::Sleep | X3Battery::Capacity)
+        << log;
+    EXPECT_NE(log.find("fcc_mah=3000 fcc_err=0"), std::string::npos);
+  }
+}
+
+// The guard's boot check closes a stale CONFIG UPDATE before SD is up; that
+// outcome reaches diagnostics begin() once, as Boot|Capacity, and not again.
+TEST(X3GaugeCapacity, GuardBootRecoveryIsForwardedToDiagnosticsOnce) {
+  using namespace BatteryDiagnostics;
+  fresh(TARGET, TARGET).fcc = 3000;
+  gauge.cfg = true;
+  gauge.sec = 1;
+  X3BatteryGuard::hostReset(true);
+  EXPECT_TRUE(X3BatteryGuard::check(true).trusted);
+  expectClosed();
+  EXPECT_EQ(gauge.fcc, TARGET);  // its exit with reinit applied Learned FCC 650
+  hostReset();
+  disk = FakeDisk{};
+  begin();
+  const auto& log = disk.files[CURRENT_PATH];
+  ASSERT_GE(firstEvents(log), 0);
+  EXPECT_EQ(firstEvents(log) & (X3Battery::Boot | X3Battery::Capacity), X3Battery::Boot | X3Battery::Capacity) << log;
+  EXPECT_NE(log.find("fcc_mah=650 fcc_err=0"), std::string::npos);
+  EXPECT_EQ(X3BatteryGuard::takeBootRecovery(), Loader::Pending);  // consumed
+
+  hostReset();  // the next boot: nothing left to forward
+  disk = FakeDisk{};
+  begin();
+  EXPECT_EQ(firstEvents(disk.files[CURRENT_PATH]) & (X3Battery::Boot | X3Battery::Capacity), X3Battery::Boot);
+}

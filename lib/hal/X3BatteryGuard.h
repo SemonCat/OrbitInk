@@ -118,6 +118,9 @@ Assessment check(bool boot);
 Assessment current();  // last check(), or the retained level before the first
 // startDeepSleep()'s timer: requested when allowed, else 0. Counts blind re-arms.
 uint64_t gateTimer(uint64_t requestedMicros);
+// What check(true)'s CONFIG UPDATE recovery returned this boot (Pending if none
+// ran), once: BatteryDiagnostics::begin() logs it. RAM only, never across boots.
+X3Battery::CapacityLoader::Outcome takeBootRecovery();
 #ifdef X3_BATTERY_GUARD_HOST_TEST
 void hostReset(bool powerOn);  // host tests: a new boot, RTC lost on power-on
 #endif

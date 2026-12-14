@@ -87,6 +87,9 @@ class CapacityLoader {
   // Unchanged when closed but 650 mAh not yet loaded (step() then retries).
   Outcome recover();
   bool active() const { return at_ > Check && at_ < Verify; }
+  // A load was made and its sealed readback is under way or waiting to retry:
+  // closed and sealed, but no outcome yet (sleep reports it as interrupted).
+  bool verifying() const { return at_ == Verify || (at_ == Check && attempts_ > 0); }
   uint8_t attempts() const { return attempts_; }  // loads plus gap re-verifications
 
  private:

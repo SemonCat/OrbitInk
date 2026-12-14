@@ -11,6 +11,7 @@ RTC_DATA_ATTR uint8_t retainedLevel = static_cast<uint8_t>(Level::Unknown);
 RTC_DATA_ATTR uint8_t blindTimerWakes = 0;
 bool checked = false;
 Assessment last;
+X3Battery::CapacityLoader::Outcome bootRecovery = X3Battery::CapacityLoader::Pending;
 
 bool isX3() { return BoardConfig::ACTIVE.board == BoardConfig::Board::XteinkX3; }
 
@@ -32,7 +33,7 @@ Reading read(bool boot) {
   r.operation = readRetried(0x3A);
   if (boot && r.operation.valid() && (r.operation.raw & CFGUPDATE)) {
     // An interrupted capacity load: exit and seal (no keys or data), then read again.
-    X3Battery::CapacityLoader{}.recover();
+    bootRecovery = X3Battery::CapacityLoader{}.recover();
     r.operation = readRetried(0x3A);
   }
   // Only an answering, still-initializing gauge is waited for, never a dead bus.
@@ -67,10 +68,17 @@ Assessment current() {
   return a;
 }
 
+X3Battery::CapacityLoader::Outcome takeBootRecovery() {
+  const auto outcome = bootRecovery;
+  bootRecovery = X3Battery::CapacityLoader::Pending;
+  return outcome;
+}
+
 #ifdef X3_BATTERY_GUARD_HOST_TEST
 void hostReset(bool powerOn) {
   checked = false;
   last = {};
+  bootRecovery = X3Battery::CapacityLoader::Pending;
   if (powerOn) {
     retainedLevel = static_cast<uint8_t>(Level::Unknown);
     blindTimerWakes = 0;

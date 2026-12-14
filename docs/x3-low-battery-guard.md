@@ -26,7 +26,9 @@ RTC memory across deep sleep; a power-on starts from Unknown.
 - **Every boot path** (timer, button, cold, USB, flash, restart) checks right
   after `gpio`/`powerManager` begin, before the tilt sensor, clock, SD, display
   or WiFi. Boot waits at most 2 s for INITCOMP and first closes a gauge an
-  interrupted capacity load left in CONFIG UPDATE (exit and seal only).
+  interrupted capacity load left in CONFIG UPDATE (exit and seal only); that
+  outcome is passed to diagnostics `begin()` in the same boot, which low or
+  critical timer wakes never reach.
 - **Critical** returns to deep sleep at once, charging or not (the charger
   works in sleep; the button boots once SYSDWN/FD clear), including the first
   boot of an OTA image, which then stays unconfirmed. Awake, the main loop

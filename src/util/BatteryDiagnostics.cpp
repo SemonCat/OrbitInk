@@ -138,6 +138,8 @@ void begin() {
     RenderLock lock(false);  // As sample(): uncontended this early.
     recovered = capacity.recover();
   }
+  // The guard's boot check may already have closed it (before SD was up).
+  if (recovered == X3Battery::CapacityLoader::Pending) recovered = X3BatteryGuard::takeBootRecovery();
   if (recovered != X3Battery::CapacityLoader::Pending) {
     LOG_INF("BAT", "X3 gauge capacity recovery %s",
             recovered == X3Battery::CapacityLoader::Loaded   ? "loaded"
@@ -165,6 +167,17 @@ void poll(bool usbProxyChanged) {
 
 bool gaugeBusy() { return enabled && capacity.active(); }
 
+#ifdef BATTERY_DIAGNOSTICS_HOST_TEST
+void hostReset() {
+  state = {};
+  capacity = {};
+  pending = {};
+  polled = attemptedWrite = writeFailed = capacityReported = false;
+  lastPoll = lastRecord = lastWrite = 0;
+  requestedEvents = 0;
+}
+#endif
+
 void closeGauge() {
   if (!enabled || !capacity.active()) return;
   // A load cut short by sleep must not leave the gauge in CONFIG UPDATE.
@@ -175,6 +188,14 @@ void closeGauge() {
 void beforeSleep() {
   if (!enabled) return;
   closeGauge();
+  // Sealed readback under way or waiting to retry: not Loaded, and neither
+  // finished nor retried here; the sleep record carries the readback as a
+  // Capacity event and the next boot checks again. (Critical sleeps skip this.)
+  if (!capacityReported && capacity.verifying()) {
+    capacityReported = true;
+    LOG_INF("BAT", "X3 gauge capacity verification interrupted by sleep");
+    requestedEvents |= X3Battery::Capacity;
+  }
   flush(true);
   sample(X3Battery::Sleep);
   flush(true);
