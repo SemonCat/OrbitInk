@@ -11,4 +11,5 @@ target_link_libraries(Cp21UxTest PRIVATE
   crosspoint_test_common
   GTest::gtest_main
 )
+target_compile_definitions(Cp21UxTest PRIVATE REPO_ROOT="${REPO_ROOT}")
 gtest_discover_tests(Cp21UxTest)

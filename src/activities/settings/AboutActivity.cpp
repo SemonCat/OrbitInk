@@ -43,8 +43,10 @@ void AboutActivity::onEnter() {
 }
 
 void AboutActivity::loop() {
-  if (mappedInput.wasReleased(MappedInputManager::Button::Back) ||
-      mappedInput.wasReleased(MappedInputManager::Button::Confirm)) {
+  // On the press: Settings opens this screen on the Select press, and its release would otherwise
+  // close the screen again at once (onEnter blocks for the space query, so that release lands here).
+  if (mappedInput.wasPressed(MappedInputManager::Button::Back) ||
+      mappedInput.wasPressed(MappedInputManager::Button::Confirm)) {
     finish();
   }
 }

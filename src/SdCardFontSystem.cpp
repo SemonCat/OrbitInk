@@ -355,6 +355,18 @@ void SdCardFontSystem::begin(GfxRenderer& renderer) {
 
 void SdCardFontSystem::ensureLoaded(GfxRenderer& renderer) {
   noteUiFontIntent();
+  // The reader is about to load the family the UI font loaded on its own: unload the UI copy first
+  // (same name and size would give the reader's font the UI font's id; see uiFontYieldsToReader).
+  if (uiOwnsFallbacks_ && SETTINGS.sdFontFamilyName[0] != '\0') {
+    const auto* reader = registry_.findFamilyOrEmbedded(SETTINGS.sdFontFamilyName);
+    const bool mayUseEmbedded = embedded_font::linkedAsset() != nullptr &&
+                                std::strcmp(SETTINGS.sdFontFamilyName, embedded_font::LEGACY_SD_FAMILY) == 0;
+    if (ui_font::uiFontYieldsToReader(uiOwnsFallbacks_, uiFamily_.c_str(),
+                                      reader ? reader->name.c_str() : SETTINGS.sdFontFamilyName, mayUseEmbedded,
+                                      embedded_font::FAMILY_NAME)) {
+      unloadUiFont(renderer);
+    }
+  }
   ensureLoadedImpl(renderer);
   // A reader change unloads with SdCardFontManager::unloadAll(), which clears the fallback map and
   // every SD-font registration: the UI font is re-registered and re-mapped (or reloaded) here.

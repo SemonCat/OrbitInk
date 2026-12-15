@@ -2,6 +2,7 @@
 
 #include <cstddef>
 #include <cstdint>
+#include <cstring>
 
 // Which SD/embedded font families may serve as the UI font, and whether there is room to load one.
 // Pure decisions over values the caller measured (no I/O, no allocation), host-tested in
@@ -45,6 +46,20 @@ constexpr Source sourceFor(const bool requested, const bool found, const bool is
   if (!requested) return Source::Default;
   if (!found || !isOffered) return Source::Unavailable;
   return isReaderFamily ? Source::ReaderFonts : Source::OwnFonts;
+}
+
+// A UI family loaded on its own must be unloaded before the reader loads that same family: the
+// same family name and point size give the same font id, so the reader's load would collide with
+// the UI registration, fail, and clear the reader selection (the reader at a UI size: 14 pt on the
+// zh-TW builds, 8/10/12 pt elsewhere). `readerFamily` is the family the reader will load (the stored
+// name resolved through the embedded alias); `readerMayUseEmbedded`: the reader may read some size
+// through the embedded family (a legacy zh-TW family on an embedded-font image). After the reader
+// loads, applyUiFontImpl serves the UI from the reader's own fonts (Source::ReaderFonts).
+inline bool uiFontYieldsToReader(const bool uiOwnsFallbacks, const char* uiFamily, const char* readerFamily,
+                                 const bool readerMayUseEmbedded, const char* embeddedFamily) {
+  if (!uiOwnsFallbacks || !uiFamily || !*uiFamily) return false;
+  if (readerFamily && *readerFamily && std::strcmp(uiFamily, readerFamily) == 0) return true;
+  return readerMayUseEmbedded && embeddedFamily && std::strcmp(uiFamily, embeddedFamily) == 0;
 }
 
 }  // namespace ui_font

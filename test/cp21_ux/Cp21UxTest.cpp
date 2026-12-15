@@ -2,6 +2,10 @@
 // landscape side-button swap, the "Go to %" keypad and the About SD rows.
 #include <gtest/gtest.h>
 
+#include <fstream>
+#include <iterator>
+#include <string>
+
 #include "activities/reader/PercentKeypad.h"
 #include "activities/settings/ControlsGroups.h"
 #include "util/SdSpaceText.h"
@@ -167,3 +171,54 @@ TEST(SdSpace, UnreadableOrImplausibleFiguresAreUnknown) {
 }
 
 }  // namespace
+
+// Review b2d4bdf P2-1: a UI family loaded on its own gives way before the reader loads that family
+// (the same family and point size map to one font id, so the reader's load would fail and clear
+// the reader selection, e.g. the reader at 14 pt on zh-TW builds or 8/10/12 pt elsewhere).
+TEST(UiFontPolicy, AUiFamilyLoadedOnItsOwnYieldsWhenTheReaderLoadsTheSameFamily) {
+  using ui_font::uiFontYieldsToReader;
+  EXPECT_TRUE(uiFontYieldsToReader(true, "Bookerly", "Bookerly", false, "OrbitInkKai"));
+  EXPECT_FALSE(uiFontYieldsToReader(true, "Bookerly", "Literata", false, "OrbitInkKai")) << "another reader family";
+  EXPECT_FALSE(uiFontYieldsToReader(false, "Bookerly", "Bookerly", false, "OrbitInkKai")) << "no UI font of its own";
+  EXPECT_FALSE(uiFontYieldsToReader(true, "", "Bookerly", false, "OrbitInkKai"));
+  // The legacy zh-TW family read through the embedded family on an embedded-font image.
+  EXPECT_TRUE(uiFontYieldsToReader(true, "OrbitInkKai", "GuanKiapTsingKhai", true, "OrbitInkKai"));
+  EXPECT_FALSE(uiFontYieldsToReader(true, "OrbitInkKai", "GuanKiapTsingKhai", false, "OrbitInkKai"))
+      << "an image without the embedded font never reads it";
+  EXPECT_TRUE(uiFontYieldsToReader(true, "OrbitInkKai", "OrbitInkKai", false, "OrbitInkKai"));
+}
+
+namespace {
+std::string repoSource(const char* path) {
+  std::ifstream file(std::string(REPO_ROOT) + "/" + path);
+  return {std::istreambuf_iterator<char>(file), {}};
+}
+std::string section(const std::string& text, const char* from, const char* to) {
+  const auto a = text.find(from);
+  if (a == std::string::npos) return {};
+  return text.substr(a, text.find(to, a + 1) - a);
+}
+}  // namespace
+
+TEST(UiFontPolicy, TheReaderLoadRunsAfterTheCollidingUiFontIsUnloaded) {
+  const auto fs = repoSource("src/SdCardFontSystem.cpp");
+  const auto ensure = section(fs, "void SdCardFontSystem::ensureLoaded(GfxRenderer& renderer) {", "\n}\n");
+  ASSERT_FALSE(ensure.empty());
+  const auto yields = ensure.find("ui_font::uiFontYieldsToReader(");
+  const auto unload = ensure.find("unloadUiFont(renderer);");
+  const auto load = ensure.find("ensureLoadedImpl(renderer);");
+  ASSERT_NE(yields, std::string::npos);
+  EXPECT_LT(yields, unload);
+  EXPECT_LT(unload, load);
+  EXPECT_NE(ensure.find("registry_.findFamilyOrEmbedded(SETTINGS.sdFontFamilyName)"), std::string::npos);
+  EXPECT_NE(ensure.find("embedded_font::LEGACY_SD_FAMILY"), std::string::npos);
+}
+
+// Review b2d4bdf P2-2: screens opened on a Select PRESS must not act on that press's release.
+TEST(NewScreens, AboutClosesOnAPressNotOnTheReleaseOfTheSelectThatOpenedIt) {
+  const auto about = section(repoSource("src/activities/settings/AboutActivity.cpp"), "void AboutActivity::loop()", "\n}\n");
+  ASSERT_FALSE(about.empty());
+  EXPECT_NE(about.find("wasPressed(MappedInputManager::Button::Confirm)"), std::string::npos);
+  EXPECT_NE(about.find("wasPressed(MappedInputManager::Button::Back)"), std::string::npos);
+  EXPECT_EQ(about.find("wasReleased"), std::string::npos);
+}
