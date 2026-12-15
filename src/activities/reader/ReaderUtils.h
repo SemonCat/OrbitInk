@@ -146,13 +146,18 @@ inline void displayWithRefreshCycle(const GfxRenderer& renderer, int& pagesUntil
 // One-pass text AA (X4C, display.combinedTextGrayscale()): the B/W base is NOT shown here; the
 // driver keeps it and displayGrayBuffer() shows base and grays as one waveform. A due maintenance
 // refresh (or a forced clean one) asks for HALF, which the driver turns into its clean text pass.
-// Same cadence bookkeeping as displayWithRefreshCycle (an AA page never takes the no-flash
-// substitute). After CrossPoint 2.1.0 ReaderUtils::displayBaseWithRefreshCycle.
-inline void displayCombinedBaseWithRefreshCycle(const GfxRenderer& renderer, int& pagesUntilFullRefresh,
-                                                int& consecutiveNoFlashMaintenance, const bool forceClean) {
-  const bool maintenanceDue = pagesUntilFullRefresh <= 1;
-  renderer.displayGrayscaleBase((maintenanceDue || forceClean) ? HalDisplay::HALF_REFRESH : HalDisplay::FAST_REFRESH);
-  if (maintenanceDue || forceClean) {
+// The cadence is committed separately, once the page is actually shown (commitCombinedRefreshCycle),
+// so a superseded render leaves a due clean pass due. An AA page never takes the no-flash
+// substitute. After CrossPoint 2.1.0 ReaderUtils::displayBaseWithRefreshCycle.
+inline void displayCombinedBase(const GfxRenderer& renderer, const int pagesUntilFullRefresh, const bool forceClean) {
+  const bool clean = pagesUntilFullRefresh <= 1 || forceClean;
+  renderer.displayGrayscaleBase(clean ? HalDisplay::HALF_REFRESH : HalDisplay::FAST_REFRESH);
+}
+
+// Same bookkeeping as displayWithRefreshCycle, for the page displayCombinedBase() started.
+inline void commitCombinedRefreshCycle(int& pagesUntilFullRefresh, int& consecutiveNoFlashMaintenance,
+                                       const bool forceClean) {
+  if (pagesUntilFullRefresh <= 1 || forceClean) {
     consecutiveNoFlashMaintenance = 0;
     pagesUntilFullRefresh = SETTINGS.getRefreshFrequency();
   } else {

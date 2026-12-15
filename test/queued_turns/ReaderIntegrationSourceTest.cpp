@@ -48,7 +48,21 @@ TEST(ReaderDisplayScope, BookPagesRenderInsideTheReaderRefreshScope) {
   EXPECT_NE(render.find("needsTextGrayscale && !pageHasImages && ReaderUtils::combinedTextGrayscale()"),
             std::string::npos);
   EXPECT_NE(render.find("SETTINGS.textAntiAliasing && readerFontSupportsGrayscale"), std::string::npos);
-  EXPECT_NE(render.find("ReaderUtils::displayCombinedBaseWithRefreshCycle("), std::string::npos);
+  EXPECT_NE(render.find("ReaderUtils::displayCombinedBase(renderer, pagesUntilFullRefresh"), std::string::npos);
+  // The cadence is consumed only where the deferred page is actually shown: after each
+  // displayGrayBuffer() and on the OOM commit, never before the gray passes that may go stale.
+  const auto base = render.find("ReaderUtils::displayCombinedBase(");
+  const auto firstCommit = render.find("commitCombinedCadence();");
+  ASSERT_NE(firstCommit, std::string::npos);
+  EXPECT_LT(base, firstCommit);
+  size_t commits = 0;
+  for (auto at = render.find("commitCombinedCadence();"); at != std::string::npos;
+       at = render.find("commitCombinedCadence();", at + 1)) {
+    ++commits;
+  }
+  EXPECT_EQ(commits, 3u) << "two displayGrayBuffer() paths and the OOM commit";
+  EXPECT_NE(render.find("renderer.displayGrayBuffer();\n      commitCombinedCadence();"), std::string::npos);
+  EXPECT_NE(render.find("renderer.displayGrayBuffer();\n        commitCombinedCadence();"), std::string::npos);
   // Strip-scratch OOM on the one-pass base still commits the base so the page appears.
   EXPECT_NE(render.find("if (overlapRefresh || combinedTextAa) {"), std::string::npos);
   EXPECT_NE(render.find("psramGrayPlanePair(planeBytes)"), std::string::npos);
@@ -77,4 +91,25 @@ TEST(ReaderVectorPrefetch, OnlyX4cTtfFacesAreRasterizedAheadInShortSlicesUnderTh
   EXPECT_NE(tick.find("RenderLock lock(true, true);"), std::string::npos);
   EXPECT_NE(tick.find("PREFETCH_SLICE_MS = 15"), std::string::npos);
   EXPECT_NE(tick.find("pendingManualTurn != 0"), std::string::npos) << "queued turns go first";
+}
+
+TEST(ReaderQueuedTurns, ARealPositionQuestionDropsTurnsStillQueuedFromTheFirstPaint) {
+  const auto open = between(kReader, "void EpubReaderActivity::openPositionChoice()", "startActivityForResult(");
+  ASSERT_FALSE(open.empty());
+  const auto flush = open.find("flushPendingProgress();");
+  const auto pending = open.find("if (!ProgressSyncDeferred::pendingChoice(epub->getPath(), choice)) return;");
+  const auto clear = open.find("pendingManualTurn = 0;");
+  ASSERT_NE(flush, std::string::npos);
+  ASSERT_NE(pending, std::string::npos);
+  ASSERT_NE(clear, std::string::npos);
+  // Applied turns reach disk first (and withdraw a stale question); only a real question clears
+  // the turns not yet applied.
+  EXPECT_LT(flush, pending);
+  EXPECT_LT(pending, clear);
+}
+
+TEST(ReaderVectorPrefetch, TheFontIsLookedUpUnderTheRenderLock) {
+  const auto tick = between(kReader, "void EpubReaderActivity::vectorGlyphPrefetchTick()", "\n}\n");
+  ASSERT_FALSE(tick.empty());
+  EXPECT_LT(tick.find("RenderLock lock(true, true);"), tick.find("renderer.getFontMap()"));
 }

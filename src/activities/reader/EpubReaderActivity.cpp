@@ -430,6 +430,10 @@ void EpubReaderActivity::openPositionChoice() {
   ProgressSyncDeferred::PositionChoice choice;
   // A page turned since (a newer local event) or a newer staged event cleared the question.
   if (!ProgressSyncDeferred::pendingChoice(epub->getPath(), choice)) return;
+  // A real question: page turns still queued from the first paint are not applied after it (they
+  // would step past the answered place and make a newer local event). Turns already applied are
+  // on disk (flushed above) and still withdraw the question.
+  pendingManualTurn = 0;
   startActivityForResult(
       std::make_unique<PositionChoiceActivity>(renderer, mappedInput, choice), [this](const ActivityResult& result) {
         if (result.isCancelled) {
@@ -1003,6 +1007,8 @@ void EpubReaderActivity::vectorGlyphPrefetchTick() {
   if (vectorPrefetchDone && vectorPrefetchSpine == currentSpineIndex && vectorPrefetchPage == section->currentPage) {
     return;
   }
+  RenderLock lock(true, true);  // the font map, font caches and section are the render task's too
+  if (!section || section->isBuilding()) return;
   const int fontId = SETTINGS.getReaderFontId();
   const auto& fonts = renderer.getFontMap();
   const auto it = fonts.find(fontId);
@@ -1012,9 +1018,6 @@ void EpubReaderActivity::vectorGlyphPrefetchTick() {
   // Only FreeType faces gain: TtfEpdFont caches a chapter's glyphs (PSRAM, 1 MB). The embedded
   // OrbitInk Kai (1-bit, also vectorBitmapHandler) keeps a small FIFO that prefetching would churn.
   if (!regular || !regular->vectorBitmapHandler || !regular->is2Bit) return;
-
-  RenderLock lock(true, true);  // the font caches and the section are the render task's too
-  if (!section || section->isBuilding()) return;
   if (vectorPrefetchSpine != currentSpineIndex || vectorPrefetchPage != section->currentPage) {
     vectorPrefetchSpine = currentSpineIndex;
     vectorPrefetchPage = section->currentPage;
@@ -2464,16 +2467,24 @@ void EpubReaderActivity::renderContents(std::unique_ptr<Page> page, const int or
     if (lock.isStale()) return;
     const bool eligibleForNoFlashMaintenance = isEligibleForNoFlashMaintenance(
         pageHasImages, needsTextGrayscale, manualRefreshPending, imageResidueCleanupDue);
-    imageResidueCleanupPending = false;  // consumed: the refresh mode below now reflects it
     if (combinedTextAa) {
-      ReaderUtils::displayCombinedBaseWithRefreshCycle(renderer, pagesUntilFullRefresh, consecutiveNoFlashMaintenance,
-                                                       manualRefreshPending || imageResidueCleanupDue);
+      // The base is deferred: the refresh cadence (and a pending residue cleanup) is consumed only
+      // once displayGrayBuffer() or the OOM commit below actually shows the page, so a superseded
+      // render leaves a due clean pass due (commitCombinedCadence).
+      ReaderUtils::displayCombinedBase(renderer, pagesUntilFullRefresh, manualRefreshPending || imageResidueCleanupDue);
     } else {
+      imageResidueCleanupPending = false;  // consumed: the refresh mode below now reflects it
       ReaderUtils::displayWithRefreshCycle(renderer, pagesUntilFullRefresh, consecutiveNoFlashMaintenance,
                                            overlapRefresh, eligibleForNoFlashMaintenance);
     }
   }
   const auto tDisplay = millis();
+  const auto commitCombinedCadence = [&]() {
+    if (!combinedTextAa) return;
+    ReaderUtils::commitCombinedRefreshCycle(pagesUntilFullRefresh, consecutiveNoFlashMaintenance,
+                                            manualRefreshPending || imageResidueCleanupDue);
+    imageResidueCleanupPending = false;
+  };
 
   // Tiled grayscale: render each plane band-by-band, leaving the BW
   // framebuffer intact so no full-frame storeBwBuffer is needed; controller
@@ -2564,6 +2575,7 @@ void EpubReaderActivity::renderContents(std::unique_ptr<Page> page, const int or
 
       renderer.setRenderMode(GfxRenderer::BW);
       renderer.displayGrayBuffer();
+      commitCombinedCadence();
       const auto tGrayDisplay = millis();
 
       // BW framebuffer is intact; re-sync controller RAM for the next
@@ -2587,6 +2599,7 @@ void EpubReaderActivity::renderContents(std::unique_ptr<Page> page, const int or
         LOG_ERR("ERS", "OOM: grayscale strip scratch (%d bytes); skipping AA this page", gwBytes * STRIP_ROWS);
         // One-pass base: still deferred; this cleanup commits it so the page reaches the panel.
         if (overlapRefresh || combinedTextAa) {
+          commitCombinedCadence();  // the cleanup below shows the deferred base
           // The BW refresh ran the shadow-free async path, so controller RAM's
           // differential baseline was never rebuilt. Even with AA skipped it must
           // be re-synced from the intact BW framebuffer, or the next differential
@@ -2637,6 +2650,7 @@ void EpubReaderActivity::renderContents(std::unique_ptr<Page> page, const int or
 
         renderer.setRenderMode(GfxRenderer::BW);
         renderer.displayGrayBuffer();
+        commitCombinedCadence();
         const auto tGrayDisplay = millis();
 
         // BW framebuffer is intact; re-sync controller RAM for the next
