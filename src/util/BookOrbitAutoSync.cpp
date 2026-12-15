@@ -69,16 +69,23 @@ bool loadEpubForSync(Epub& epub, bool buildIfMissing) {
 // BookOrbitSyncClient::Session::getProgress's own doc comment for the same caveat.
 std::string computeDocumentHash(const std::string& path) { return ProgressSyncNetwork::binaryDocument(path); }
 
-bool resetMarkerMatches(const std::string& path, const std::string& document) {
+// Book, file AND account: another account's reset is never ACKed, advanced or cleared here.
+bool resetMarkerMatches(const std::string& path, const std::string& document, const std::string& owner,
+                        bool localOwnedByOwner) {
   return APP_STATE.bookOrbitResetPath == path && APP_STATE.bookOrbitResetDocument == document &&
-         ProgressTimestamp::valid(APP_STATE.bookOrbitResetTimestamp);
+         ProgressTimestamp::valid(APP_STATE.bookOrbitResetTimestamp) &&
+         BookOrbitResetPolicy::markerBelongsTo(APP_STATE.bookOrbitResetOwner, owner, localOwnedByOwner);
 }
 
-bool persistResetMarkerAcknowledged() {
+// Also binds an unattributed (pre-1215) marker to the account that ACKs it; rolled back together.
+bool persistResetMarkerAcknowledged(const std::string& owner) {
   const bool before = APP_STATE.bookOrbitResetAcknowledged;
+  const std::string beforeOwner = APP_STATE.bookOrbitResetOwner;
   APP_STATE.bookOrbitResetAcknowledged = true;
+  if (APP_STATE.bookOrbitResetOwner.empty()) APP_STATE.bookOrbitResetOwner = owner;
   if (APP_STATE.saveToFile()) return true;
   APP_STATE.bookOrbitResetAcknowledged = before;
+  APP_STATE.bookOrbitResetOwner = beforeOwner;
   return false;
 }
 
@@ -87,15 +94,18 @@ bool clearResetMarker() {
   const std::string oldDocument = APP_STATE.bookOrbitResetDocument;
   const uint64_t oldTimestamp = APP_STATE.bookOrbitResetTimestamp;
   const bool oldAcknowledged = APP_STATE.bookOrbitResetAcknowledged;
+  const std::string oldOwner = APP_STATE.bookOrbitResetOwner;
   APP_STATE.bookOrbitResetPath.clear();
   APP_STATE.bookOrbitResetDocument.clear();
   APP_STATE.bookOrbitResetTimestamp = 0;
   APP_STATE.bookOrbitResetAcknowledged = false;
+  APP_STATE.bookOrbitResetOwner.clear();
   if (APP_STATE.saveToFile()) return true;
   APP_STATE.bookOrbitResetPath = oldPath;
   APP_STATE.bookOrbitResetDocument = oldDocument;
   APP_STATE.bookOrbitResetTimestamp = oldTimestamp;
   APP_STATE.bookOrbitResetAcknowledged = oldAcknowledged;
+  APP_STATE.bookOrbitResetOwner = oldOwner;
   return false;
 }
 
@@ -185,10 +195,11 @@ StandingResetResult handleStandingReset(BookOrbitSyncClient::Session& session, c
                                         const std::string& path, const std::string& document, bool hasLocal,
                                         uint64_t localTimestamp, const SavedProgressPosition& local,
                                         BookOrbitSyncClient::Error& error, bool& pushedLocal,
-                                        bool mayPushLocal) {
+                                        const std::string& owner, bool mayPushLocal) {
   error = BookOrbitSyncClient::OK;
   pushedLocal = false;
-  const bool marked = resetMarkerMatches(path, document);
+  // mayPushLocal == the local event is this account's: decides before any ACK is sent.
+  const bool marked = resetMarkerMatches(path, document, owner, mayPushLocal);
   if (!remote.isWebReset()) {
     if (marked && !clearResetMarker()) return StandingResetResult::PersistenceFailed;
     return StandingResetResult::NotApplicable;
@@ -213,7 +224,7 @@ StandingResetResult handleStandingReset(BookOrbitSyncClient::Session& session, c
     BookOrbitProgress ack = makeProgress("/body/DocFragment[1]/body", 0.0f, APP_STATE.bookOrbitResetTimestamp);
     error = session.updateProgress(ack, userRequestedAbort);
     if (error != BookOrbitSyncClient::OK) return StandingResetResult::RequestFailed;
-    if (!persistResetMarkerAcknowledged()) return StandingResetResult::PersistenceFailed;
+    if (!persistResetMarkerAcknowledged(owner)) return StandingResetResult::PersistenceFailed;
   }
 
   if (decision.holdUnknown || local.xpath.empty()) return StandingResetResult::HoldUnknown;
@@ -397,7 +408,7 @@ ProgressSyncRetry::Outcome synchronizeProgress(const std::string& epubPath, GfxR
     bool pushedAfterReset = false;
     const StandingResetResult resetResult = handleStandingReset(session, remote, epubPath, hash, hasLocal,
                                                                 localTimestamp, saved, resetError, pushedAfterReset,
-                                                                !note.foreign);
+                                                                note.owner, !note.foreign);
     if (resetResult != StandingResetResult::NotApplicable) {
       drainStats(session, epubPath, after);
       disconnectWifi();
@@ -623,7 +634,7 @@ SyncNowResult syncNow(const std::string& epubPath, GfxRenderer& renderer, std::s
       bool pushedAfterReset = false;
       const StandingResetResult resetResult = handleStandingReset(session, remote, epubPath, hash, hasLocal,
                                                                   localTimestamp, saved, resetError, pushedAfterReset,
-                                                                !note.foreign);
+                                                                note.owner, !note.foreign);
       if (resetResult != StandingResetResult::NotApplicable) {
         if (resetResult == StandingResetResult::RequestFailed) {
           disconnectWifi();

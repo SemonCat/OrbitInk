@@ -30,6 +30,7 @@ class CrossPointState : public PersistableStore<CrossPointState> {
   std::string bookOrbitResetDocument;
   uint64_t bookOrbitResetTimestamp = 0;
   bool bookOrbitResetAcknowledged = false;
+  std::string bookOrbitResetOwner;  // BookOrbitOwnerId hex of the account that applied the reset; empty = pre-1215
   uint16_t recentSleepImages[SLEEP_RECENT_COUNT] = {};  // circular buffer of recent wallpaper indices
   uint8_t recentSleepPos = 0;                           // next write slot
   uint8_t recentSleepFill = 0;                          // valid entries (0..SLEEP_RECENT_COUNT)

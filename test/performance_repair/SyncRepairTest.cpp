@@ -668,3 +668,57 @@ TEST_F(SyncRepair, PulledProgressIsSavedAsTheFetchingAccountsEventWithItsOriginT
   EXPECT_EQ(EpubReaderUtils::timestamp, candidate.timestamp);  // server origin time, never restamped
   EXPECT_EQ(BookOrbitSyncState::ownerHexOf(EpubReaderUtils::owner), std::string(32, 'c'));
 }
+
+TEST_F(SyncRepair, AppliedResetMarksItsAccountAndOtherAccountsNeverClearIt) {
+  GfxRenderer renderer;
+  auto reset = remote(true);
+  reset.xpath = "/body/DocFragment[1]/body";
+  reset.percentage = 0.0f;
+  reset.bookOrbitReset = true;  // account 'c' reset this book on the web
+  ASSERT_TRUE(ProgressSyncDeferred::stage(reset));
+  ASSERT_TRUE(ProgressSyncDeferred::applyForBook("/book.epub", renderer));
+  EXPECT_EQ(APP_STATE.bookOrbitResetPath, "/book.epub");
+  EXPECT_EQ(APP_STATE.bookOrbitResetOwner, std::string(32, 'c'));
+  // Account 'd' pulls its own (non-reset) position for the same book: 'c''s marker stays.
+  g_testBookOrbitOwner = std::string(32, 'd');
+  auto other = remote(true);
+  other.owner = g_testBookOrbitOwner;
+  other.timestamp = reset.timestamp + 10;
+  EpubReaderUtils::timestamp = 0;
+  EpubReaderUtils::haveProgress = false;
+  ASSERT_TRUE(ProgressSyncDeferred::stage(other));
+  ASSERT_TRUE(ProgressSyncDeferred::applyForBook("/book.epub", renderer));
+  EXPECT_EQ(APP_STATE.bookOrbitResetOwner, std::string(32, 'c'));
+  EXPECT_FALSE(APP_STATE.bookOrbitResetPath.empty());
+  // A failed state save rolls the marker (and its owner) back with the rest of the handoff.
+  g_testBookOrbitOwner = std::string(32, 'c');
+  auto moveOn = remote(true);
+  moveOn.timestamp = other.timestamp + 10;
+  EpubReaderUtils::haveProgress = false;
+  ASSERT_TRUE(ProgressSyncDeferred::stage(moveOn));
+  APP_STATE.saveWorks = false;
+  ProgressSyncDeferred::applyForBook("/book.epub", renderer);
+  EXPECT_EQ(APP_STATE.bookOrbitResetOwner, std::string(32, 'c'));
+  APP_STATE.saveWorks = true;
+  // 'c' itself moving on clears its own marker (the retry finds progress already saved and only
+  // finishes the handoff).
+  ProgressSyncDeferred::applyForBook("/book.epub", renderer);
+  EXPECT_FALSE(APP_STATE.deferredProgress.valid());
+  EXPECT_TRUE(APP_STATE.bookOrbitResetPath.empty());
+  EXPECT_TRUE(APP_STATE.bookOrbitResetOwner.empty());
+}
+
+TEST(SyncReaderContract, StandingResetIsMatchedByAccountBeforeAnyAck) {
+  std::ifstream file(std::string(REPO_ROOT) + "/src/util/BookOrbitAutoSync.cpp");
+  const std::string src((std::istreambuf_iterator<char>(file)), {});
+  const size_t start = src.find("StandingResetResult handleStandingReset(");
+  ASSERT_NE(start, std::string::npos);
+  const std::string body = src.substr(start, src.find("\n}\n", start) - start);
+  const size_t match = body.find("resetMarkerMatches(path, document, owner, mayPushLocal)");
+  const size_t ack = body.find("session.updateProgress(ack");
+  ASSERT_NE(match, std::string::npos);
+  ASSERT_NE(ack, std::string::npos);
+  EXPECT_LT(match, ack);
+  EXPECT_NE(body.find("persistResetMarkerAcknowledged(owner)"), std::string::npos);
+  EXPECT_NE(src.find("BookOrbitResetPolicy::markerBelongsTo(APP_STATE.bookOrbitResetOwner"), std::string::npos);
+}

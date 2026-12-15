@@ -59,6 +59,7 @@ bool persistClear(bool disableQuickResume = false, const DeferredProgress* appli
   const std::string oldResetDocument = APP_STATE.bookOrbitResetDocument;
   const uint64_t oldResetTimestamp = APP_STATE.bookOrbitResetTimestamp;
   const bool oldResetAcknowledged = APP_STATE.bookOrbitResetAcknowledged;
+  const std::string oldResetOwner = APP_STATE.bookOrbitResetOwner;
   APP_STATE.deferredProgress.clear();
   if (disableQuickResume) APP_STATE.quickResumeSkipRenderEligible = false;
   if (applied && applied->provider == 2) {
@@ -67,12 +68,16 @@ bool persistClear(bool disableQuickResume = false, const DeferredProgress* appli
       APP_STATE.bookOrbitResetDocument = applied->document;
       APP_STATE.bookOrbitResetTimestamp = applied->timestamp;
       APP_STATE.bookOrbitResetAcknowledged = false;
+      APP_STATE.bookOrbitResetOwner = applied->owner;  // the account whose reset was applied
     } else if (APP_STATE.bookOrbitResetPath == applied->path &&
-               APP_STATE.bookOrbitResetDocument == applied->document) {
+               APP_STATE.bookOrbitResetDocument == applied->document &&
+               (APP_STATE.bookOrbitResetOwner.empty() || APP_STATE.bookOrbitResetOwner == applied->owner)) {
+      // This account moved on from its own (or an unattributed) reset; another account's stays.
       APP_STATE.bookOrbitResetPath.clear();
       APP_STATE.bookOrbitResetDocument.clear();
       APP_STATE.bookOrbitResetTimestamp = 0;
       APP_STATE.bookOrbitResetAcknowledged = false;
+      APP_STATE.bookOrbitResetOwner.clear();
     }
   }
   if (APP_STATE.saveToFile()) return true;
@@ -82,6 +87,7 @@ bool persistClear(bool disableQuickResume = false, const DeferredProgress* appli
   APP_STATE.bookOrbitResetDocument = oldResetDocument;
   APP_STATE.bookOrbitResetTimestamp = oldResetTimestamp;
   APP_STATE.bookOrbitResetAcknowledged = oldResetAcknowledged;
+  APP_STATE.bookOrbitResetOwner = oldResetOwner;
   LOG_ERR("SyncDef", "Could not clear deferred progress state");
   return false;
 }

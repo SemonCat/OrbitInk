@@ -455,6 +455,43 @@ TEST(ProgressSyncRetry, DeferredStateKeepsNewestProviderPositionEvenWhenLower) {
   EXPECT_FLOAT_EQ(state.percentage, 0.9f);
 }
 
+TEST(ProgressSyncRetry, ResetMarkerBelongsOnlyToTheAccountThatAppliedIt) {
+  const std::string a(32, 'a'), b(32, 'b');
+  EXPECT_TRUE(BookOrbitResetPolicy::markerBelongsTo(a, a, true));
+  EXPECT_TRUE(BookOrbitResetPolicy::markerBelongsTo(a, a, false));  // A's own reset, even if B read on
+  EXPECT_FALSE(BookOrbitResetPolicy::markerBelongsTo(a, b, true));  // never ACK/advance/clear A's under B
+  EXPECT_FALSE(BookOrbitResetPolicy::markerBelongsTo(a, "", true));
+  // Pre-1215 marker: adopted only with a local event that is this account's.
+  EXPECT_TRUE(BookOrbitResetPolicy::markerBelongsTo("", b, true));
+  EXPECT_FALSE(BookOrbitResetPolicy::markerBelongsTo("", b, false));
+}
+
+TEST(ProgressSyncRetry, ResetMarkerOwnerRoundTripsAndLegacyLoadsUnowned) {
+  auto& app = APP_STATE;
+  app.bookOrbitResetPath = "/book.epub";
+  app.bookOrbitResetDocument = "0123456789abcdef0123456789abcdef";
+  app.bookOrbitResetTimestamp = 1'800'000'001ULL;
+  app.bookOrbitResetAcknowledged = true;
+  app.bookOrbitResetOwner = std::string(32, 'a');
+  JsonDocument persisted;
+  app.toJson(persisted);
+  app.bookOrbitResetOwner.clear();
+  ASSERT_TRUE(app.fromJson(persisted.as<JsonVariantConst>()));
+  EXPECT_EQ(app.bookOrbitResetOwner, std::string(32, 'a'));
+  persisted.remove("bookOrbitResetOwner");  // what 5c88962 wrote
+  ASSERT_TRUE(app.fromJson(persisted.as<JsonVariantConst>()));
+  EXPECT_TRUE(app.bookOrbitResetOwner.empty());
+  EXPECT_EQ(app.bookOrbitResetPath, "/book.epub");
+  persisted["bookOrbitResetTimestamp"] = 0;  // invalid marker clears the owner with it
+  persisted["bookOrbitResetOwner"] = std::string(32, 'a');
+  ASSERT_TRUE(app.fromJson(persisted.as<JsonVariantConst>()));
+  EXPECT_TRUE(app.bookOrbitResetOwner.empty());
+  app.bookOrbitResetPath.clear();
+  app.bookOrbitResetDocument.clear();
+  app.bookOrbitResetTimestamp = 0;
+  app.bookOrbitResetAcknowledged = false;
+}
+
 TEST(ProgressSyncRetry, StandingBookOrbitResetAcknowledgesThenLetsARealAdvanceEscape) {
   // The first reset has no marker yet, so normal timestamp ordering stages and durably applies it.
   auto decision = BookOrbitResetPolicy::decide(/*remoteIsWebReset=*/true, /*markerMatches=*/false,

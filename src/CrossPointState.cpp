@@ -54,6 +54,7 @@ void CrossPointState::toJson(JsonDocument& doc) const {
     doc["bookOrbitResetDocument"] = bookOrbitResetDocument;
     doc["bookOrbitResetTimestamp"] = bookOrbitResetTimestamp;
     doc["bookOrbitResetAcknowledged"] = bookOrbitResetAcknowledged;
+    if (!bookOrbitResetOwner.empty()) doc["bookOrbitResetOwner"] = bookOrbitResetOwner;
   }
   JsonArray recentArr = doc["recentSleepImages"].to<JsonArray>();
   for (int i = 0; i < SLEEP_RECENT_COUNT; i++) recentArr.add(recentSleepImages[i]);
@@ -112,12 +113,14 @@ bool CrossPointState::fromJson(JsonVariantConst doc) {
   bookOrbitResetDocument = doc["bookOrbitResetDocument"] | "";
   bookOrbitResetTimestamp = doc["bookOrbitResetTimestamp"] | static_cast<uint64_t>(0);
   bookOrbitResetAcknowledged = doc["bookOrbitResetAcknowledged"] | false;
+  bookOrbitResetOwner = doc["bookOrbitResetOwner"] | "";
   if (bookOrbitResetPath.empty() || bookOrbitResetDocument.size() != 32 ||
       !ProgressTimestamp::valid(bookOrbitResetTimestamp)) {
     bookOrbitResetPath.clear();
     bookOrbitResetDocument.clear();
     bookOrbitResetTimestamp = 0;
     bookOrbitResetAcknowledged = false;
+    bookOrbitResetOwner.clear();
   }
   memset(recentSleepImages, 0, sizeof(recentSleepImages));
   JsonArrayConst recentArr = doc["recentSleepImages"];
