@@ -4,20 +4,25 @@
 // host tests can drive these classes directly with raw XHTML byte strings (via their Print
 // write() interface) without needing a real Epub/ZIP/HalStorage stack. Not part of
 // ChapterXPathResolver's public API -- callers outside ChapterXPathResolver.cpp and its test
-// should not use this header; use ChapterXPathResolver::findXPathForParagraph/
-// findXPathForProgress instead.
+// should not use this header; use the ChapterXPathResolver functions instead.
 //
 // See ChapterXPathResolver.cpp's top-of-file comment for the full rationale (replacing an
 // Expat-based implementation that could OOM immediately after a TLS handshake on the X3).
+//
+// Visible-text counting follows lib/Epub/Epub/VisibleText.h, the same rule the page builder uses,
+// so an offset produced here names the same code point as a page's LUT offset.
 
 #include <Print.h>
 #include <Utf8.h>
 
 #include <cctype>
 #include <cstdint>
+#include <cstdlib>
 #include <cstring>
+#include <optional>
 #include <string>
 
+#include "Epub/VisibleText.h"
 #include "Epub/htmlEntities.h"
 
 namespace koxpath_detail {
@@ -37,11 +42,7 @@ constexpr int MAX_TAG_NAME_LEN = 15;
 // documented, deterministic (non-crashing) fallback below for the pathological case.
 constexpr int MAX_SIBLING_NAMES_PER_LEVEL = 8;
 
-inline std::string stripPrefix(const char* name) {
-  if (!name) return "";
-  const char* local = std::strrchr(name, ':');
-  return local ? std::string(local + 1) : std::string(name);
-}
+inline std::string stripPrefix(const char* name) { return std::string(visibletext::localName(name)); }
 
 inline size_t countUtf8Codepoints(const char* data, const size_t len) {
   if (!data || len == 0) return 0;
@@ -96,32 +97,128 @@ struct AncestrySegment {
   int index;
 };
 
+// textNodeIndex 0 = element-only pointer. A zero char offset is omitted (legacy paragraph form)
+// unless includeZeroOffset is set; visible-offset anchors always carry it, as CrossPoint does.
 inline std::string buildParagraphXPath(const int spineIndex, const AncestrySegment* path, const int pathCount,
-                                       const int textNodeIndex, const size_t charOffset) {
+                                       const int textNodeIndex, const size_t charOffset,
+                                       const bool includeZeroOffset = false) {
   std::string xpath = "/body/DocFragment[" + std::to_string(spineIndex + 1) + "]/body";
   for (int i = 0; i < pathCount; i++) {
     xpath += "/" + std::string(path[i].name) + "[" + std::to_string(path[i].index) + "]";
   }
-  if (textNodeIndex > 0 && charOffset > 0) {
+  if (textNodeIndex > 0 && (charOffset > 0 || includeZeroOffset)) {
     xpath += "/text()[" + std::to_string(textNodeIndex) + "]." + std::to_string(charOffset);
   }
   return xpath;
 }
 
+// ---- XPointer parsing (KOReader / BookOrbit progress strings) ------------------------------
+struct ParsedXPointer {
+  int docFragment = 0;  // 1-based; 0 = absent
+  AncestrySegment steps[MAX_XPATH_DEPTH];
+  int stepCount = 0;
+  int textNode = 0;  // 1-based; 0 = element-only pointer
+  uint32_t charOffset = 0;
+};
+
+// Accepts /body/DocFragment[N]/body[/name[i]...][/text()[k]][.c]. Missing sibling or fragment
+// indices mean [1]; a bare "/text()" means text()[1]. Returns false for anything else, including paths deeper
+// than MAX_XPATH_DEPTH (callers fall back to the older paragraph/percentage mapping).
+inline bool parseXPointer(const std::string& xpath, ParsedXPointer& out) {
+  out = ParsedXPointer{};
+  static constexpr char kPrefix[] = "/body/DocFragment";
+  const size_t prefixLen = sizeof(kPrefix) - 1;
+  if (xpath.compare(0, prefixLen, kPrefix) != 0) return false;
+  size_t pos = prefixLen;
+  const auto readNumber = [&](uint32_t& value) {
+    const size_t start = pos;
+    uint64_t v = 0;
+    while (pos < xpath.size() && xpath[pos] >= '0' && xpath[pos] <= '9') {
+      v = v * 10 + static_cast<uint64_t>(xpath[pos] - '0');
+      if (v > 0x7FFFFFFFu) return false;
+      pos++;
+    }
+    value = static_cast<uint32_t>(v);
+    return pos > start;
+  };
+  uint32_t fragment = 1;  // BookOrbit's parser also defaults a bare DocFragment to [1]
+  if (pos < xpath.size() && xpath[pos] == '[') {
+    pos++;
+    if (!readNumber(fragment) || fragment == 0 || pos >= xpath.size() || xpath[pos] != ']') return false;
+    pos++;
+  }
+  out.docFragment = static_cast<int>(fragment);
+  static constexpr char kBody[] = "/body";
+  if (xpath.compare(pos, sizeof(kBody) - 1, kBody) != 0) return false;
+  pos += sizeof(kBody) - 1;
+  if (pos < xpath.size() && xpath[pos] == '[') {  // tolerate body[1]
+    pos++;
+    uint32_t ignored = 0;
+    if (!readNumber(ignored) || pos >= xpath.size() || xpath[pos] != ']') return false;
+    pos++;
+  }
+  while (pos < xpath.size() && xpath[pos] == '/') {
+    pos++;
+    static constexpr char kText[] = "text()";
+    if (xpath.compare(pos, sizeof(kText) - 1, kText) == 0) {
+      pos += sizeof(kText) - 1;
+      uint32_t node = 1;
+      if (pos < xpath.size() && xpath[pos] == '[') {
+        pos++;
+        if (!readNumber(node) || node == 0 || pos >= xpath.size() || xpath[pos] != ']') return false;
+        pos++;
+      }
+      out.textNode = static_cast<int>(node);
+      break;
+    }
+    const size_t nameStart = pos;
+    while (pos < xpath.size() && xpath[pos] != '[' && xpath[pos] != '/' && xpath[pos] != '.') pos++;
+    const size_t nameLen = pos - nameStart;
+    if (nameLen == 0 || nameLen > static_cast<size_t>(MAX_TAG_NAME_LEN) || out.stepCount >= MAX_XPATH_DEPTH) {
+      return false;
+    }
+    AncestrySegment& step = out.steps[out.stepCount++];
+    std::memcpy(step.name, xpath.data() + nameStart, nameLen);
+    step.name[nameLen] = '\0';
+    step.index = 1;
+    if (pos < xpath.size() && xpath[pos] == '[') {
+      pos++;
+      uint32_t index = 0;
+      if (!readNumber(index) || index == 0 || pos >= xpath.size() || xpath[pos] != ']') return false;
+      pos++;
+      step.index = static_cast<int>(index);
+    }
+  }
+  if (pos < xpath.size() && xpath[pos] == '.') {
+    pos++;
+    uint32_t offset = 0;
+    if (!readNumber(offset)) return false;
+    // crengine can emit an element-level offset; like BookOrbit, read it as the first text node.
+    if (out.textNode == 0) out.textNode = 1;
+    out.charOffset = offset;
+  }
+  return pos == xpath.size();
+}
+
 // ---- Shared bounded tag/entity tokenizer ---------------------------------------------------
-// Recognizes start/end/self-closing tags, skips comments/CDATA/processing-instructions/doctype,
-// decodes entities, and tracks <body> gating -- everything the three resolvers below need in
-// common. Subclasses react to already-<body>-gated open/close/codepoint events; none of the
-// low-level byte-scanning state (tag name buffer, quote tracking, entity buffer, comment/CDATA
-// skip state) is duplicated per-subclass.
+// Recognizes start/end/self-closing tags, skips comments/processing-instructions/doctype,
+// reports CDATA content as text, decodes entities and UTF-8 to code points, and applies the
+// visibletext::Tracker rule (body gating, non-visible elements). Subclasses react to
+// already-<body>-gated open/close events and to counted code points; none of the low-level
+// byte-scanning state is duplicated per-subclass.
 class BoundedHtmlScanner : public Print {
  public:
-  // Kept for call-site parity with the Expat classes this replaces (findXPathForParagraph/
-  // findXPathForProgress call resolver.ok()/resolver.finish()) -- there is no external parser
-  // object that can fail to construct, and no buffered end-of-stream flush is needed, so both
-  // are trivially true.
+  // Kept for call-site parity with the Expat classes this replaces. There is no external parser
+  // object that can fail to construct. finish() flushes a truncated UTF-8 sequence and lets
+  // resolvers settle a pointer that ended with the stream.
   bool ok() const { return true; }
-  bool finish() { return true; }
+  bool finish() {
+    if (!stopped_) {
+      flushPendingCodepoint();
+      onStreamEnd();
+    }
+    return true;
+  }
 
   size_t write(uint8_t c) override {
     if (stopped_) return 0;
@@ -135,51 +232,104 @@ class BoundedHtmlScanner : public Print {
     return consumed;
   }
 
+  // Visible code points counted so far (the shared visible-text offset of the next code point).
+  uint32_t visibleOffset() const { return visibleOffset_; }
+
  protected:
   virtual void onOpenTag(const char* name) {}
   virtual void onCloseTag(const char* name) {}
   virtual void onBodyOpen() {}
   virtual void onBodyClose() {}
-  virtual void onVisibleCodepoint() {}
+  // `offset` is this code point's zero-based visible offset.
+  virtual void onVisibleCodepoint(uint32_t /*cp*/, uint32_t /*offset*/) {}
+  // Comment/PI/CDATA boundary inside <body>: ends the current text node, like an element edge.
+  virtual void onMarkupBoundary() {}
+  virtual void onStreamEnd() {}
 
   void requestStop() { stopped_ = true; }
-  bool insideBody() const { return insideBody_; }
+  bool insideBody() const { return tracker_.insideBody(); }
 
  private:
   enum SkipKind { SKIP_COMMENT, SKIP_CDATA, SKIP_BANG_OR_PI };
 
   void handleOpenTagName(const char* rawName) {
-    const std::string name = stripPrefix(rawName);
-    if (!insideBody_) {
-      if (name == "body") {
-        insideBody_ = true;
-        bodyDepth_ = htmlDepth_;
-        onBodyOpen();
-      }
-      htmlDepth_++;
+    flushPendingCodepoint();
+    const bool wasInside = tracker_.insideBody();
+    tracker_.onStart(rawName);
+    if (!wasInside) {
+      if (tracker_.insideBody()) onBodyOpen();
       return;
     }
+    const std::string name = stripPrefix(rawName);
     onOpenTag(name.c_str());
-    htmlDepth_++;
   }
 
   void handleCloseTagName(const char* rawName) {
-    const std::string name = stripPrefix(rawName);
-    htmlDepth_--;
-    if (!insideBody_) return;
-    if (htmlDepth_ == bodyDepth_ && name == "body") {
-      insideBody_ = false;
+    flushPendingCodepoint();
+    const bool wasInside = tracker_.insideBody();
+    tracker_.onEnd(rawName);
+    if (!wasInside) return;
+    if (!tracker_.insideBody()) {
       onBodyClose();
       return;
     }
+    const std::string name = stripPrefix(rawName);
     onCloseTag(name.c_str());
+  }
+
+  // Every counted code point funnels through here, so offset and CR/LF folding are defined once.
+  void emitCodepoint(uint32_t cp) {
+    if (cp == '\n' && lastWasCr_) {
+      lastWasCr_ = false;
+      return;  // "\r\n" is one line end
+    }
+    lastWasCr_ = cp == '\r';
+    if (cp == '\r') cp = '\n';
+    if (!tracker_.counting()) return;
+    const uint32_t offset = visibleOffset_++;
+    onVisibleCodepoint(cp, offset);
+  }
+
+  void emitUtf8String(const char* s) {
+    const auto* ptr = reinterpret_cast<const unsigned char*>(s);
+    while (*ptr) emitCodepoint(utf8NextCodepoint(&ptr));
+  }
+
+  void flushPendingCodepoint() {
+    if (utf8Remaining_ > 0) {
+      utf8Remaining_ = 0;
+      emitCodepoint(0xFFFD);  // truncated sequence still occupies one code point, like a lead byte
+    }
+  }
+
+  void decodeTextByte(uint8_t c) {
+    if (c < 0x80) {
+      flushPendingCodepoint();
+      emitCodepoint(c);
+      return;
+    }
+    if ((c & 0xC0) == 0x80) {
+      if (utf8Remaining_ == 0) return;  // stray continuation byte: not a code point
+      utf8Cp_ = (utf8Cp_ << 6) | (c & 0x3F);
+      if (--utf8Remaining_ == 0) emitCodepoint(utf8Cp_);
+      return;
+    }
+    flushPendingCodepoint();
+    if ((c & 0xE0) == 0xC0) {
+      utf8Cp_ = c & 0x1F;
+      utf8Remaining_ = 1;
+    } else if ((c & 0xF0) == 0xE0) {
+      utf8Cp_ = c & 0x0F;
+      utf8Remaining_ = 2;
+    } else {
+      utf8Cp_ = c & 0x07;
+      utf8Remaining_ = 3;
+    }
   }
 
   void finishEntity() {
     entityBuffer_[entityLen_] = '\0';
-    // Numeric entity: &#123; or &#x1F600; -- only the codepoint COUNT matters here (KOReader
-    // text offsets count visible codepoints, never bytes/entities), so no decoding to UTF-8 is
-    // needed, just validating it names a real character.
+    // Numeric entity: &#123; or &#x1F600; -- one code point.
     if (entityLen_ >= 4 && entityBuffer_[1] == '#') {
       const bool isHex = entityBuffer_[2] == 'x' || entityBuffer_[2] == 'X';
       const size_t digitsStart = isHex ? 3 : 2;
@@ -189,52 +339,79 @@ class BoundedHtmlScanner : public Print {
         allDigits = isHex ? std::isxdigit(static_cast<unsigned char>(ch)) != 0 : (ch >= '0' && ch <= '9');
       }
       if (allDigits) {
-        onVisibleCodepoint();
+        const uint32_t cp = static_cast<uint32_t>(std::strtoul(entityBuffer_ + digitsStart, nullptr, isHex ? 16 : 10));
         globalInEntity_ = false;
         entityLen_ = 0;
+        emitCodepoint(cp);
         return;
       }
     }
     const char* resolved = lookupHtmlEntity(entityBuffer_, entityLen_);
-    if (resolved) {
-      const size_t n = countUtf8Codepoints(resolved, std::strlen(resolved));
-      for (size_t i = 0; i < n; i++) onVisibleCodepoint();
-    } else {
-      // Unknown entity: count its literal text as visible characters, matching this file's
-      // prior (Expat-based) behavior of passing unresolved entities through as literal text.
-      for (size_t i = 0; i < entityLen_; i++) onVisibleCodepoint();
-    }
     globalInEntity_ = false;
+    const size_t len = entityLen_;
     entityLen_ = 0;
+    if (resolved) {
+      emitUtf8String(resolved);
+    } else {
+      // Unknown entity: its literal text is what the page builder receives and lays out.
+      for (size_t i = 0; i < len; i++) decodeTextByte(static_cast<uint8_t>(entityBuffer_[i]));
+    }
   }
 
   void flushEntityAsLiteral() {
-    for (size_t i = 0; i < entityLen_; i++) onVisibleCodepoint();
+    const size_t len = entityLen_;
     globalInEntity_ = false;
     entityLen_ = 0;
+    for (size_t i = 0; i < len; i++) decodeTextByte(static_cast<uint8_t>(entityBuffer_[i]));
   }
 
-  // Comment/CDATA use a small rolling suffix match against their closing marker so embedded '>'
-  // characters (e.g. "<!-- a > b -->") don't end the skip early. Generic "<!...>"/"<?...?>"
-  // constructs (DOCTYPE, XML declaration) are skipped to the next unquoted '>' -- EPUB chapter
-  // content never has these inside <body> with an embedded '>', so the simpler scan is safe
-  // there, and content before <body> (where these DO appear) doesn't affect ancestry/counting.
+  void beginSkip(SkipKind kind) {
+    flushPendingCodepoint();
+    inSkip_ = true;
+    skipKind_ = kind;
+    skipTail_ = 0;
+    cdataBrackets_ = 0;
+    if (tracker_.insideBody() && kind != SKIP_BANG_OR_PI) onMarkupBoundary();
+    if (tracker_.insideBody() && kind == SKIP_BANG_OR_PI && isPi_) onMarkupBoundary();
+  }
+
+  void endSkip() {
+    flushPendingCodepoint();
+    inSkip_ = false;
+    if (tracker_.insideBody() && (skipKind_ != SKIP_BANG_OR_PI || isPi_)) onMarkupBoundary();
+    isPi_ = false;
+  }
+
+  // Comment uses a small rolling suffix match so embedded '>' characters (e.g. "<!-- a > b -->")
+  // don't end the skip early. CDATA content is character data (Expat reports it as text), so it
+  // is decoded and counted, holding back "]" runs until we know they are not the "]]>" closer.
+  // Generic "<!...>"/"<?...?>" constructs (DOCTYPE, XML declaration) end at the next '>'.
   void processSkipByte(uint8_t c) {
     switch (skipKind_) {
       case SKIP_COMMENT:
         skipTail_ = ((skipTail_ << 8) | c) & 0xFFFFFF;
-        if (skipTail_ == 0x2D2D3E) {  // "-->"
-          inSkip_ = false;
-        }
+        if (skipTail_ == 0x2D2D3E) endSkip();  // "-->"
         break;
       case SKIP_CDATA:
-        skipTail_ = ((skipTail_ << 8) | c) & 0xFFFFFF;
-        if (skipTail_ == 0x5D5D3E) {  // "]]>"
-          inSkip_ = false;
+        if (c == ']') {
+          if (cdataBrackets_ < 2) {
+            cdataBrackets_++;
+          } else {
+            decodeTextByte(']');  // the oldest held bracket was content
+          }
+        } else if (c == '>' && cdataBrackets_ == 2) {
+          cdataBrackets_ = 0;
+          endSkip();
+        } else {
+          while (cdataBrackets_ > 0) {
+            decodeTextByte(']');
+            cdataBrackets_--;
+          }
+          decodeTextByte(c);
         }
         break;
       case SKIP_BANG_OR_PI:
-        if (c == '>') inSkip_ = false;
+        if (c == '>') endSkip();
         break;
     }
   }
@@ -251,8 +428,8 @@ class BoundedHtmlScanner : public Print {
           bangLen_ = 0;
           tagState_ = TAG_BANG_LOOKAHEAD;
         } else if (c == '?') {
-          inSkip_ = true;
-          skipKind_ = SKIP_BANG_OR_PI;
+          isPi_ = true;
+          beginSkip(SKIP_BANG_OR_PI);
           tagState_ = TAG_SKIPPING;
         } else {
           tagIsClose_ = false;
@@ -264,29 +441,23 @@ class BoundedHtmlScanner : public Print {
       case TAG_BANG_LOOKAHEAD:
         if (bangLen_ < 7) bangLookahead_[bangLen_++] = static_cast<char>(c);
         if (bangLen_ == 2 && bangLookahead_[0] == '-' && bangLookahead_[1] == '-') {
-          inSkip_ = true;
-          skipKind_ = SKIP_COMMENT;
-          skipTail_ = 0;
+          beginSkip(SKIP_COMMENT);
           tagState_ = TAG_SKIPPING;
         } else if (bangLen_ == 7 && std::memcmp(bangLookahead_, "[CDATA[", 7) == 0) {
-          inSkip_ = true;
-          skipKind_ = SKIP_CDATA;
-          skipTail_ = 0;
+          beginSkip(SKIP_CDATA);
           tagState_ = TAG_SKIPPING;
         } else if (bangLen_ >= 2 && !(bangLen_ == 2 && bangLookahead_[0] == '-')) {
           // Not a comment opener and can no longer become "[CDATA[" -- generic bang decl.
           if (!(bangLen_ <= 7 && std::memcmp(bangLookahead_, "[CDATA[", bangLen_) == 0)) {
-            inSkip_ = true;
-            skipKind_ = SKIP_BANG_OR_PI;
+            beginSkip(SKIP_BANG_OR_PI);
             tagState_ = TAG_SKIPPING;
-            if (c == '>') inSkip_ = false;
+            if (c == '>') endSkip();
           }
         }
         break;
       case TAG_SKIPPING:
         // Not currently reachable (processByte()'s own inSkip_ check intercepts every byte
-        // before dispatch reaches here once inSkip_ is set), but kept correct defensively in
-        // case that call order ever changes -- see the matching fix in processByte().
+        // before dispatch reaches here once inSkip_ is set), but kept correct defensively.
         processSkipByte(c);
         if (!inSkip_) {
           tagState_ = TAG_IDLE;
@@ -318,7 +489,7 @@ class BoundedHtmlScanner : public Print {
         } else if (c == attrQuoteChar_) {
           inAttrQuote_ = false;
         }
-        if (c == '/' && !inAttrQuote_) {
+        if (c == '/' && !inAttrQuote_ && !tagIsClose_) {
           handleCloseTagName(lastOpenedName_);  // self-closing, e.g. <img src="x" />
         }
         break;
@@ -331,12 +502,15 @@ class BoundedHtmlScanner : public Print {
         entityBuffer_[entityLen_++] = static_cast<char>(c);
       } else {
         flushEntityAsLiteral();
+        processByte(c);
         return;
       }
       if (c == ';') {
         finishEntity();
-      } else if (c == '<' || c == ' ' || c == '\t' || c == '\n' || c == '\r') {
+      } else if (c == '<' || c == '&' || c == ' ' || c == '\t' || c == '\n' || c == '\r') {
+        entityLen_--;  // the terminator is not part of the literal
         flushEntityAsLiteral();
+        processByte(c);
       }
       return;
     }
@@ -354,12 +528,13 @@ class BoundedHtmlScanner : public Print {
     }
 
     if (c == '<') {
+      flushPendingCodepoint();
       globalInTag_ = true;
       tagState_ = TAG_IDLE;
       tagNameLen_ = 0;
       tagIsClose_ = false;
       inAttrQuote_ = false;
-    } else if (c == '>') {
+    } else if (globalInTag_ && c == '>' && !(tagState_ == TAG_ATTRS && inAttrQuote_)) {
       if (tagState_ == TAG_IN_NAME && tagNameLen_ > 0) {
         tagName_[tagNameLen_] = '\0';
         if (tagIsClose_)
@@ -379,22 +554,22 @@ class BoundedHtmlScanner : public Print {
         lastOpenedName_[sizeof(lastOpenedName_) - 1] = '\0';
       }
       processByteInTag(c);
+    } else if (c == '&') {
+      flushPendingCodepoint();
+      globalInEntity_ = true;
+      entityBuffer_[0] = '&';
+      entityLen_ = 1;
     } else {
-      if (c == '&') {
-        globalInEntity_ = true;
-        entityBuffer_[0] = '&';
-        entityLen_ = 1;
-      } else {
-        const bool startsCodepoint = (c & 0xC0) != 0x80;
-        if (startsCodepoint && insideBody_) onVisibleCodepoint();
-      }
+      decodeTextByte(c);
     }
   }
 
+  visibletext::Tracker tracker_;
   bool stopped_ = false;
-  bool insideBody_ = false;
-  int bodyDepth_ = -1;
-  int htmlDepth_ = 0;
+  uint32_t visibleOffset_ = 0;
+  bool lastWasCr_ = false;
+  uint32_t utf8Cp_ = 0;
+  uint8_t utf8Remaining_ = 0;
 
   bool globalInTag_ = false;
   bool globalInEntity_ = false;
@@ -413,12 +588,14 @@ class BoundedHtmlScanner : public Print {
   char bangLookahead_[7] = {};
   int bangLen_ = 0;
   bool inSkip_ = false;
+  bool isPi_ = false;
   SkipKind skipKind_ = SKIP_BANG_OR_PI;
   uint32_t skipTail_ = 0;
+  uint8_t cdataBrackets_ = 0;
 };
 
 // ---- Ancestry-recording resolvers ----------------------------------------------------------
-// Shared ancestry bookkeeping for the two resolvers below: records (tagName, siblingIndex) at
+// Shared ancestry bookkeeping for the resolvers below: records (tagName, siblingIndex) at
 // each open <body>-descendant level in a fixed array, bounded by MAX_XPATH_DEPTH. Deterministic
 // depth-cap fallback: once real nesting exceeds the cap, paragraph/list-item counting keeps
 // working (it doesn't need the array), but no further ancestry segments are recorded -- a match
@@ -468,13 +645,15 @@ class AncestryRecordingScanner : public BoundedHtmlScanner {
     }
     onChildClosing(name, wasRecorded);
     if (wasRecorded) ancestryCount_--;
+    onChildClosed(name, wasRecorded);
   }
 
   // Hooks for the leaf classes: fire for EVERY element inside <body>, regardless of whether it
   // was beyond the depth cap (see onOpenTag's comment) -- `recorded` tells the leaf class
   // whether ancestryPath()/ancestryDepth() actually grew for this element (false once capped).
-  virtual void onChildOpened(const char* name, bool recorded) {}
-  virtual void onChildClosing(const char* name, bool recorded) {}
+  virtual void onChildOpened(const char* /*name*/, bool /*recorded*/) {}
+  virtual void onChildClosing(const char* /*name*/, bool /*recorded*/) {}  // ancestry still includes it
+  virtual void onChildClosed(const char* /*name*/, bool /*recorded*/) {}  // ancestry popped
 
   int ancestryDepth() const { return ancestryCount_; }
   const AncestrySegment* ancestryPath() const { return ancestry_; }
@@ -524,96 +703,231 @@ class BoundedXPathParagraphResolver final : public AncestryRecordingScanner {
   std::string xpath_;
 };
 
-// Replaces XPathProgressResolver (Expat-based). Finds the ancestry path, text-node index, and
-// intra-text-node character offset for a target visible-codepoint count within <p>/<li> content.
-class BoundedXPathProgressResolver final : public AncestryRecordingScanner {
+// Text-node bookkeeping shared by the two offset resolvers. text()[N] counts the non-empty text
+// runs that are DIRECT children of the innermost open element: an element edge (open or close)
+// or a comment/PI/CDATA boundary ends a run. Whitespace-only runs are numbered like any other,
+// as CrossPoint 2.0.0 does (crengine decides some of those from computed style we do not have).
+class TextNodeScanner : public AncestryRecordingScanner {
+ protected:
+  void onChildOpened(const char* name, bool recorded) override {
+    (void)name;
+    if (recorded) textNodeIndexAtDepth_[ancestryDepth()] = 0;
+    pendingTextNode_ = true;
+  }
+  void onChildClosed(const char* name, bool recorded) override {
+    (void)name;
+    (void)recorded;
+    pendingTextNode_ = true;
+  }
+  void onMarkupBoundary() override { pendingTextNode_ = true; }
+  void onBodyOpen() override {
+    AncestryRecordingScanner::onBodyOpen();
+    textNodeIndexAtDepth_[0] = 0;
+    pendingTextNode_ = true;
+  }
+
+  // Call for every counted code point before using currentTextNode()/offsetInTextNode().
+  void advanceTextNode(uint32_t offset) {
+    if (pendingTextNode_) {
+      textNodeIndexAtDepth_[ancestryDepth()]++;
+      textNodeStart_ = offset;
+      pendingTextNode_ = false;
+    }
+  }
+  int currentTextNode() const { return textNodeIndexAtDepth_[ancestryDepth()]; }
+  uint32_t offsetInTextNode(uint32_t offset) const { return offset - textNodeStart_; }
+  bool textNodeEnded() const { return pendingTextNode_; }
+
+ private:
+  int textNodeIndexAtDepth_[MAX_XPATH_DEPTH + 1] = {};
+  bool pendingTextNode_ = true;
+  uint32_t textNodeStart_ = 0;
+};
+
+// Counts all visible body code points (VisibleText rule). Replaces the <p>-only
+// BoundedVisibleCharCounter, whose narrower basis made div/span/heading-only chapters report no
+// text and fall back to a chapter-root XPath (CrossPoint #3923).
+class BoundedVisibleTextCounter final : public BoundedHtmlScanner {
  public:
-  explicit BoundedXPathProgressResolver(const size_t targetVisibleChar) : targetVisibleChar_(targetVisibleChar) {}
+  uint32_t totalVisibleChars() const { return visibleOffset(); }
+  // Code points up to and including the last non-whitespace one. Trailing formatting whitespace
+  // is excluded so a 100% target still resolves inside real text.
+  uint32_t textEnd() const { return textEnd_; }
+
+ protected:
+  void onVisibleCodepoint(uint32_t cp, uint32_t offset) override {
+    if (!visibletext::isAnchorWhitespace(cp)) textEnd_ = offset + 1;
+  }
+
+ private:
+  uint32_t textEnd_ = 0;
+};
+
+// Visible offset -> XPointer. Exclusive: anchor BEFORE the code point at `target` (zero-based),
+// used for page/selection offsets. Inclusive: anchor AFTER the target-th code point (1-based),
+// used for percentage progress so the output matches CrossPoint's findXPathForProgress.
+// A target on whitespace never anchors there: it carries forward to the next non-whitespace
+// code point, which is the first thing a reader would see.
+class BoundedOffsetXPathResolver final : public TextNodeScanner {
+ public:
+  enum class Mode { Exclusive, Inclusive };
+
+  BoundedOffsetXPathResolver(uint32_t target, Mode mode = Mode::Exclusive) : mode_(mode) {
+    if (mode == Mode::Inclusive) {
+      target_ = target > 0 ? target - 1 : 0;
+    } else {
+      target_ = target;
+    }
+  }
 
   bool hasMatch() const { return !xpath_.empty(); }
   const std::string& getXPath() const { return xpath_; }
   bool wasDepthCapped() const { return depthCapped(); }
+  // Offset of the code point the anchor names (>= target after whitespace carry-forward).
+  uint32_t anchoredOffset() const { return anchoredOffset_; }
 
   int spineIndex = 0;
 
  protected:
-  void onChildOpened(const char* name, bool recorded) override {
-    // Only touch the per-depth text-node slot when this element actually has one (i.e. was
-    // recorded); beyond the depth cap there is no new slot, so leave the capped level's slot
-    // alone rather than index out of bounds or misattribute it.
-    if (recorded && ancestryDepth() - 1 < MAX_XPATH_DEPTH) {
-      textNodeIndexAtDepth_[ancestryDepth() - 1] = 0;
-    }
-    pendingTextNode_ = true;
-    // Counted regardless of `recorded` -- see BoundedXPathParagraphResolver's onChildOpened
-    // comment; the same "count globally, truncate the ancestry only" rationale applies here.
-    if (std::strcmp(name, "p") == 0) paragraphDepth_++;
-    if (std::strcmp(name, "li") == 0) liDepth_++;
-  }
-
-  void onChildClosing(const char* name, bool recorded) override {
-    (void)recorded;
-    if (std::strcmp(name, "p") == 0 && paragraphDepth_ > 0) paragraphDepth_--;
-    if (std::strcmp(name, "li") == 0 && liDepth_ > 0) liDepth_--;
-    if (paragraphDepth_ > 0 || liDepth_ > 0) pendingTextNode_ = true;
-  }
-
-  void onVisibleCodepoint() override {
-    if (stoppedMatching_ || (paragraphDepth_ <= 0 && liDepth_ <= 0)) {
+  void onVisibleCodepoint(uint32_t cp, uint32_t offset) override {
+    advanceTextNode(offset);
+    if (offset < target_) return;
+    if (visibletext::isAnchorWhitespace(cp)) {
+      carried_ = true;
       return;
     }
-    visibleChars_++;
-    if (pendingTextNode_) {
-      const int depth = ancestryDepth() - 1;
-      if (depth >= 0 && depth < MAX_XPATH_DEPTH) textNodeIndexAtDepth_[depth]++;
-      textNodeStartChars_ = visibleChars_ - 1;
-      pendingTextNode_ = false;
-    }
-    if (targetVisibleChar_ <= visibleChars_) {
-      const int depth = ancestryDepth() - 1;
-      const int textNode = (depth >= 0 && depth < MAX_XPATH_DEPTH) ? textNodeIndexAtDepth_[depth] : 1;
-      const size_t charOff = visibleChars_ - 1 - textNodeStartChars_ + (targetVisibleChar_ - (visibleChars_ - 1));
-      xpath_ = buildParagraphXPath(spineIndex, ancestryPath(), ancestryDepth(), textNode, charOff);
-      stoppedMatching_ = true;
-      requestStop();
-    }
+    const bool after = mode_ == Mode::Inclusive && !carried_;
+    const uint32_t charOff = offsetInTextNode(offset) + (after ? 1 : 0);
+    xpath_ = buildParagraphXPath(spineIndex, ancestryPath(), ancestryDepth(), currentTextNode(), charOff,
+                                 /*includeZeroOffset=*/true);
+    anchoredOffset_ = offset;
+    requestStop();
   }
 
  private:
-  const size_t targetVisibleChar_;
-  int paragraphDepth_ = 0;
-  int liDepth_ = 0;
-  bool pendingTextNode_ = true;
-  size_t visibleChars_ = 0;
-  size_t textNodeStartChars_ = 0;
-  int textNodeIndexAtDepth_[MAX_XPATH_DEPTH] = {};
-  bool stoppedMatching_ = false;
+  Mode mode_;
+  uint32_t target_ = 0;
+  bool carried_ = false;
+  uint32_t anchoredOffset_ = 0;
   std::string xpath_;
 };
 
-// Replaces ParagraphTextCounter (Expat-based). Counts visible codepoints within <p> content
-// only (not <li> -- matching the prior implementation's exact, narrower counting basis, since
-// this total is the denominator BoundedXPathProgressResolver's target is computed against).
-class BoundedVisibleCharCounter final : public BoundedHtmlScanner {
+// XPointer -> visible offset, the inverse of BoundedOffsetXPathResolver.
+//   text()[k].c  -> the code point at index c of that text node; a pointer at or past the node's
+//                   end clamps to its last code point (so the page shown still contains it).
+//   element only -> the first non-whitespace code point at or after the element's start
+//                   (an empty <p> therefore resolves to the next real text, not to nothing).
+// If the text node is missing but the element exists, the element rule applies.
+class BoundedXPathOffsetResolver final : public TextNodeScanner {
  public:
-  size_t totalVisibleChars() const { return visibleChars_; }
+  explicit BoundedXPathOffsetResolver(const ParsedXPointer& target) : target_(target) {}
+
+  bool hasMatch() const { return resolved_; }
+  bool elementFound() const { return elementFound_; }
+  uint32_t offset() const { return offset_; }
 
  protected:
-  void onOpenTag(const char* name) override {
-    if (std::strcmp(name, "p") == 0) paragraphDepth_++;
+  void onChildOpened(const char* name, bool recorded) override {
+    endTargetNode();
+    TextNodeScanner::onChildOpened(name, recorded);
+    if (!recorded || resolved_) return;
+    const int d = ancestryDepth() - 1;
+    if (matched_ == d && d < target_.stepCount && visibletext::equalsIgnoreCaseBoth(name, target_.steps[d].name) &&
+        ancestryPath()[d].index == target_.steps[d].index) {
+      matched_ = d + 1;
+      if (matched_ == target_.stepCount && !elementFound_) onTargetElementOpened();
+    }
   }
 
-  void onCloseTag(const char* name) override {
-    if (std::strcmp(name, "p") == 0 && paragraphDepth_ > 0) paragraphDepth_--;
+  void onChildClosing(const char* name, bool recorded) override {
+    (void)name;
+    endTargetNode();
+    if (!recorded || resolved_) return;
+    const int d = ancestryDepth() - 1;
+    if (matched_ > d) {
+      if (matched_ == target_.stepCount && d == target_.stepCount - 1) onTargetElementClosed();
+      matched_ = d;
+    }
   }
 
-  void onVisibleCodepoint() override {
-    if (paragraphDepth_ > 0) visibleChars_++;
+  void onMarkupBoundary() override {
+    endTargetNode();
+    TextNodeScanner::onMarkupBoundary();
+  }
+
+  void onBodyOpen() override {
+    TextNodeScanner::onBodyOpen();
+    if (target_.stepCount == 0) onTargetElementOpened();  // an empty step list targets <body>
+  }
+
+  void onBodyClose() override {
+    endTargetNode();
+    if (!resolved_ && target_.stepCount == 0 && elementFound_) onTargetElementClosed();
+  }
+
+  void onVisibleCodepoint(uint32_t cp, uint32_t offset) override {
+    advanceTextNode(offset);
+    if (resolved_) return;
+    const bool whitespace = visibletext::isAnchorWhitespace(cp);
+    if (seekingText_) {
+      if (!whitespace) resolve(offset);
+      return;
+    }
+    if (!elementFound_ || matched_ != target_.stepCount) return;
+    if (!whitespace && !fallbackOffset_.has_value()) fallbackOffset_ = offset;
+    if (ancestryDepth() == target_.stepCount && !depthCapped() && target_.textNode > 0 &&
+        currentTextNode() == target_.textNode) {
+      inTargetNode_ = true;
+      lastTargetNodeOffset_ = offset;
+      if (offsetInTextNode(offset) == target_.charOffset) resolve(offset);
+    }
+  }
+
+  void onStreamEnd() override {
+    endTargetNode();
+    if (!resolved_ && elementFound_ && fallbackOffset_.has_value()) resolve(*fallbackOffset_);
   }
 
  private:
-  int paragraphDepth_ = 0;
-  size_t visibleChars_ = 0;
+  void onTargetElementOpened() {
+    matched_ = target_.stepCount;
+    elementFound_ = true;
+    seekingText_ = target_.textNode == 0;
+  }
+
+  // The element ended without the requested text node or char: use its first visible text, or
+  // the next text after it when it had none.
+  void onTargetElementClosed() {
+    if (resolved_) return;
+    if (fallbackOffset_.has_value()) {
+      resolve(*fallbackOffset_);
+    } else {
+      seekingText_ = true;
+    }
+  }
+
+  // A text-run boundary while inside the requested node: the char offset was past its end.
+  void endTargetNode() {
+    if (inTargetNode_ && !resolved_) resolve(lastTargetNodeOffset_);
+    inTargetNode_ = false;
+  }
+
+  void resolve(uint32_t offset) {
+    offset_ = offset;
+    resolved_ = true;
+    inTargetNode_ = false;
+    requestStop();
+  }
+
+  ParsedXPointer target_;
+  int matched_ = 0;
+  bool elementFound_ = false;
+  bool seekingText_ = false;
+  bool inTargetNode_ = false;
+  uint32_t lastTargetNodeOffset_ = 0;
+  std::optional<uint32_t> fallbackOffset_;
+  bool resolved_ = false;
+  uint32_t offset_ = 0;
 };
 
 }  // namespace koxpath_detail
