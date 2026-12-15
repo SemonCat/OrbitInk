@@ -16,6 +16,7 @@ bool scanning() { return false; }
 void poll() {}
 bool popKey(KeyPress&) { return false; }
 const char* linkedAddr() { return ""; }
+const char* confirmLinkedAddr() { return ""; }
 const char* linkedName() { return ""; }
 bool armReconnect(const char*) { return false; }
 void scan(uint32_t) {}

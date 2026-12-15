@@ -421,3 +421,68 @@ TEST_F(BlePageTurner, WifiStillExcludesThePairingRadio) {
   EXPECT_FALSE(bleturner::switchOn());
   EXPECT_EQ(radio.begins, 1);
 }
+
+// --- Cached peer address (SdkRadio's 500 ms cache) ---------------------------------------------
+
+TEST_F(BlePageTurner, AFastSameNamedPeerSwitchInsideTheCacheWindowNeverDeliversItsKeys) {
+  bleturner::tick(reader());
+  radio.link(kRemote, "Free3");
+  bleturner::tick(reader());  // the chosen remote's link is seen and cached
+  ASSERT_EQ(radio.cachedAddr, kRemote);
+  // Another remote of the same model takes the link between two polls; the cache still names
+  // the chosen one, and its queued keys must not act.
+  radio.switchPeerWithoutObservedDrop(kStranger, "Free3");
+  press(bleturner::kUsageRight);
+  press(bleturner::kUsageLeft);
+  EXPECT_FALSE(bleturner::tick(reader()));
+  EXPECT_TRUE(gDelivered.empty());
+  EXPECT_EQ(radio.disconnects, 1);  // the live check found the stranger and dropped it
+  EXPECT_TRUE(radio.keys.empty());
+}
+
+TEST_F(BlePageTurner, IdlePassesDoNotQueryTheStackAndKeysAlwaysDo) {
+  bleturner::tick(reader());
+  radio.link(kRemote, "Free3");
+  for (int i = 0; i < 20; ++i) bleturner::tick(reader());
+  EXPECT_EQ(radio.liveResolves, 0);  // no allocating NimBLE query while nothing is pressed
+  press(bleturner::kUsageRight);
+  EXPECT_TRUE(bleturner::tick(reader()));
+  EXPECT_EQ(radio.liveResolves, 1);
+  EXPECT_EQ(gDelivered.size(), 1u);
+}
+
+TEST_F(BlePageTurner, AnObservedDropForgetsTheCachedPeer) {
+  bleturner::tick(reader());
+  radio.link(kRemote, "Free3");
+  bleturner::tick(reader());
+  ASSERT_TRUE(radio.cacheValid);
+  radio.connected = false;
+  bleturner::tick(reader());
+  EXPECT_FALSE(radio.cacheValid);
+  radio.link(kStranger, "Free3");
+  press(bleturner::kUsageRight);
+  bleturner::tick(reader());
+  EXPECT_TRUE(gDelivered.empty());
+  EXPECT_EQ(radio.disconnects, 1);
+}
+
+TEST_F(BlePageTurner, KeyLearningAndPairingConfirmTheLivePeer) {
+  ASSERT_TRUE(bleturner::switchOn());
+  radio.link(kRemote, "Free3");
+  uint8_t usage = 0, mods = 0;
+  EXPECT_FALSE(bleturner::pollKey(usage, mods));  // caches the chosen remote
+  radio.switchPeerWithoutObservedDrop(kStranger, "Free3");
+  press(0x04);
+  EXPECT_FALSE(bleturner::pollKey(usage, mods));  // learning never takes a stranger's key
+  EXPECT_TRUE(radio.keys.empty());
+
+  // Pairing: the cache still names the candidate when another remote has taken the link.
+  radio.link(kStranger, "New");
+  ASSERT_TRUE(bleturner::pair(kStranger, "New"));
+  radio.bonds.push_back({kStranger, "New"});
+  radio.link(kStranger, "New");
+  bleturner::linked();  // caches the candidate's address
+  radio.switchPeerWithoutObservedDrop("AA:BB:CC:DD:EE:77", "New");
+  EXPECT_FALSE(bleturner::service());
+  EXPECT_STREQ(config.peerAddr, kRemote);
+}

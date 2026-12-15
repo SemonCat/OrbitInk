@@ -18,7 +18,10 @@ bool end(uint32_t) {
 }
 bool running() { return radio.running; }
 bool stopping() { return false; }
-bool connected() { return radio.connected; }
+bool connected() {
+  if (!radio.connected) radio.cacheValid = false;
+  return radio.connected;
+}
 bool connecting() { return radio.connecting; }
 bool scanning() { return radio.scanning; }
 void poll() {}
@@ -28,7 +31,24 @@ bool popKey(KeyPress& out) {
   radio.keys.pop_front();
   return true;
 }
-const char* linkedAddr() { return radio.connected && radio.reportsAddr ? radio.linkedAddr.c_str() : ""; }
+const char* liveAddr() { return radio.connected && radio.reportsAddr ? radio.linkedAddr.c_str() : ""; }
+const char* linkedAddr() {
+  if (!radio.connected) {
+    radio.cacheValid = false;
+    return "";
+  }
+  if (!radio.cacheValid) {
+    radio.cachedAddr = liveAddr();
+    radio.cacheValid = !radio.cachedAddr.empty();
+  }
+  return radio.cachedAddr.c_str();
+}
+const char* confirmLinkedAddr() {
+  ++radio.liveResolves;
+  radio.cachedAddr = liveAddr();
+  radio.cacheValid = !radio.cachedAddr.empty();
+  return radio.cachedAddr.c_str();
+}
 const char* linkedName() { return radio.connected ? radio.linkedName.c_str() : ""; }
 bool armReconnect(const char* addr) {
   radio.armed = addr;
@@ -36,10 +56,12 @@ bool armReconnect(const char* addr) {
 }
 void scan(uint32_t ms) { radio.scanning = ms != 0; }
 bool connect(const char* addr) {
+  radio.cacheValid = false;
   radio.connectTarget = addr;
   return radio.running;
 }
 void disconnect() {
+  radio.cacheValid = false;
   ++radio.disconnects;
   radio.connected = false;
 }

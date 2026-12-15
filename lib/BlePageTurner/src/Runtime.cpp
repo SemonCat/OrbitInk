@@ -152,12 +152,14 @@ void followKeyOwner(const char* addr) {
 
 // Known paired device only, failing closed: a link that is not provably the chosen, bonded remote
 // is dropped before a single key is read.
-bool linkedToChosen() {
+// live: confirm the peer with the stack now (key dispatch, learning, pairing acceptance) instead
+// of trusting a cached answer that a fast drop-and-reconnect could have outlived.
+bool linkedToChosen(const bool live) {
   if (!port::connected()) {
     followKeyOwner("");
     return false;
   }
-  const char* addr = port::linkedAddr();
+  const char* addr = live ? port::confirmLinkedAddr() : port::linkedAddr();
   if (peerAllowed(*config, addr, isBonded(config->peerAddr))) {
     followKeyOwner(addr);
     return true;
@@ -243,7 +245,9 @@ bool tick(const Scene& s) {
       return false;
     }
     port::poll();
-    const bool linked = linkedToChosen();
+    // Idle passes use the cached peer (no allocation); keys are only ever acted on after a live
+    // identity check below.
+    const bool linked = linkedToChosen(false);
     if (linked || port::connecting()) lastLinkMs = now;
     const Why keep = keepVerdict(in, linked, port::connecting(), now - lastLinkMs,
                                  elsewhereClockRunning ? now - elsewhereSinceMs : 0);
@@ -257,13 +261,23 @@ bool tick(const Scene& s) {
       return false;
     }
     if (pairingScreen) return false;  // the settings screen polls keys itself
+    // Take what is queued first, then confirm the link that queued it is still the chosen remote:
+    // a fast switch to another (same-named) remote inside the cache window drops these keys.
+    constexpr size_t kBatch = 16;
+    port::KeyPress batch[kBatch];
+    size_t queued = 0;
+    while (queued < kBatch && port::popKey(batch[queued])) ++queued;
+    if (queued == 0) return false;
+    if (!linked || s.where != Where::Reader || !linkedToChosen(true)) {
+      drainKeys();
+      return false;
+    }
     bool acted = false;
-    port::KeyPress key;
-    while (port::popKey(key)) {
+    for (size_t i = 0; i < queued; ++i) {
       // Only the press acts: some remotes send a fixed release frame however long the button is
       // held. Only the book in front takes it; elsewhere the key is dropped, never queued.
-      if (!key.pressed || !linked || s.where != Where::Reader) continue;
-      const Action a = pageActionFor(*config, key.keycode, key.mods);
+      if (!batch[i].pressed) continue;
+      const Action a = pageActionFor(*config, batch[i].keycode, batch[i].mods);
       if (a == Action::None) continue;
       host->deliver(a);
       acted = true;
@@ -373,7 +387,7 @@ bool service() {
   // Only the candidate itself, identified by its actual address and bonded by the stack, becomes
   // the chosen remote. An unknown address (ambiguous link) or another remote that reconnected in
   // the meantime is never taken for it.
-  const char* addr = port::linkedAddr();
+  const char* addr = port::confirmLinkedAddr();  // live: never accept a candidate from a stale answer
   if (!sameAddr(addr, pairingAddr) || !isBonded(pairingAddr)) return false;
   const char* name = port::linkedName();
   copyField(config->peerAddr, pairingAddr, sizeof(config->peerAddr));
@@ -418,19 +432,22 @@ Peer linked() { return {port::linkedAddr(), port::linkedName()}; }
 
 bool pollKey(uint8_t& usage, uint8_t& mods) {
   port::poll();
-  // Decided before reading: a link change drains the queue, and an unproven link reads nothing.
-  if (!linkedToChosen()) {
+  // Cheap check every pass; a key is taken for learning only after a live identity check.
+  if (!linkedToChosen(false)) {
     drainKeys();
     return false;
   }
   port::KeyPress key;
-  while (port::popKey(key)) {
-    if (!key.pressed) continue;
-    usage = key.keycode;
-    mods = key.mods;
-    return true;
+  bool found = false;
+  while (!found && port::popKey(key)) found = key.pressed;
+  if (!found) return false;
+  if (!linkedToChosen(true)) {
+    drainKeys();
+    return false;
   }
-  return false;
+  usage = key.keycode;
+  mods = key.mods;
+  return true;
 }
 
 bool takeConnectFailure(char* out, const size_t outLen) { return port::takeConnectFailure(out, outLen); }

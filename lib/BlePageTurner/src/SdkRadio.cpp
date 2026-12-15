@@ -37,14 +37,20 @@ int64_t resolvedAtUs = 0;
 // another remote between two polls is still seen (getConnectedClients() allocates; not per call).
 constexpr int64_t RECHECK_US = 500 * 1000;
 
-const char* resolveLinkedAddr() {
+void invalidate() {
+  resolved = false;
+  resolvedAddr[0] = '\0';
+}
+
+// live=true always asks NimBLE (one small allocation); false may serve the cached answer, which
+// is only used to decide whether a link needs dropping, never to act on a key or a pairing.
+const char* resolveLinkedAddr(const bool live) {
   if (!hid().isRunning() || !hid().isConnected()) {
-    resolved = false;
-    resolvedAddr[0] = '\0';
+    invalidate();
     return resolvedAddr;
   }
   const int64_t now = esp_timer_get_time();
-  if (resolved && now - resolvedAtUs < RECHECK_US) return resolvedAddr;
+  if (!live && resolved && now - resolvedAtUs < RECHECK_US) return resolvedAddr;
   resolvedAtUs = now;
   resolvedAddr[0] = '\0';
   const std::vector<NimBLEClient*> clients = NimBLEDevice::getConnectedClients();
@@ -67,8 +73,7 @@ const char* resolveLinkedAddr() {
 bool compiledIn() { return true; }
 bool begin() { return hid().begin("OrbitInk"); }
 bool end(const uint32_t timeoutMs) {
-  resolved = false;
-  resolvedAddr[0] = '\0';
+  invalidate();
 #if BLETURNER_SDK_HAS_STOPPING
   return hid().end(timeoutMs);
 #else
@@ -85,7 +90,13 @@ bool stopping() {
   return false;
 #endif
 }
-bool connected() { return hid().isConnected(); }
+bool connected() {
+  // A link seen down drops the cached peer at once: the next link, however fast it comes back,
+  // is resolved afresh.
+  const bool up = hid().isConnected();
+  if (!up) invalidate();
+  return up;
+}
 bool connecting() { return hid().isConnecting(); }
 bool scanning() { return hid().isScanning(); }
 void poll() { hid().poll(); }
@@ -99,7 +110,8 @@ bool popKey(KeyPress& out) {
   return true;
 }
 
-const char* linkedAddr() { return resolveLinkedAddr(); }
+const char* linkedAddr() { return resolveLinkedAddr(false); }
+const char* confirmLinkedAddr() { return resolveLinkedAddr(true); }
 const char* linkedName() { return hid().isConnected() ? hid().connectedName() : ""; }
 
 bool armReconnect(const char* addr) {
@@ -119,10 +131,12 @@ void scan(const uint32_t durationMs) {
     hid().startScan(durationMs);
   }
 }
-bool connect(const char* addr) { return hid().connect(addr); }
+bool connect(const char* addr) {
+  invalidate();
+  return hid().connect(addr);
+}
 void disconnect() {
-  resolved = false;
-  resolvedAddr[0] = '\0';
+  invalidate();
   hid().disconnect();
 }
 void forget(const char* addr) { hid().forget(addr); }

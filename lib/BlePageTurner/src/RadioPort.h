@@ -27,8 +27,12 @@ bool connecting();
 bool scanning();
 void poll();
 bool popKey(KeyPress& out);
-// The live link. linkedAddr is "" on an SDK that does not report it.
+// The live link's peer address, "" when unknown or ambiguous. linkedAddr() may serve a recent
+// cached answer (cheap, for idle passes); confirmLinkedAddr() always asks the stack again and is
+// what any key dispatch, key learning or pairing acceptance must use. A link seen down
+// (connected() false), connect() or disconnect() drops the cached answer.
 const char* linkedAddr();
+const char* confirmLinkedAddr();
 const char* linkedName();
 // Reconnect to this bonded remote only.
 bool armReconnect(const char* addr);
