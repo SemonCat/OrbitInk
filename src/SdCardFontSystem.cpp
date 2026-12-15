@@ -13,6 +13,12 @@
 #include "components/UITheme.h"
 #include "fontIds.h"
 
+#if CROSSPOINT_VECTOR_FONTS
+#include <TtfEpdFont.h>
+#include <VectorFontSource.h>
+#include <esp_heap_caps.h>
+#endif
+
 namespace {
 
 // Point the reader font size at a size the given family actually ships, and
@@ -106,6 +112,34 @@ bool isUiFallbackPointSize(const uint8_t pointSize) {
 
 }  // namespace
 
+#if CROSSPOINT_VECTOR_FONTS
+namespace {
+// Stable, non-zero renderer id for a vector family at a size; `role` separates the reader face
+// from a UI face of the same size. Never collides with a .cpfont id in practice (different seed).
+int computeVectorFontId(const std::string& familyName, const uint8_t pointSize, const char role) {
+  uint32_t hash = 0x811C9DC5u ^ 0x54544600u;  // "TTF"
+  for (const char c : familyName) {
+    hash ^= static_cast<uint8_t>(c);
+    hash *= 16777619u;
+  }
+  hash ^= static_cast<uint8_t>(role);
+  hash *= 16777619u;
+  hash ^= pointSize;
+  hash *= 16777619u;
+  const int id = static_cast<int>(hash & 0x7FFFFFFF);
+  return id != 0 ? id : 1;
+}
+// Reader face: a whole CJK chapter's working set stays cached (PSRAM only).
+constexpr size_t VECTOR_READER_CACHE_BYTES = 1024 * 1024;
+constexpr uint16_t VECTOR_READER_MAX_GLYPHS = 4096;
+constexpr size_t VECTOR_UI_CACHE_BYTES = 128 * 1024;
+constexpr uint16_t VECTOR_UI_MAX_GLYPHS = 768;
+}  // namespace
+#endif
+
+SdCardFontSystem::SdCardFontSystem() = default;
+SdCardFontSystem::~SdCardFontSystem() = default;
+
 void SdCardFontSystem::begin(GfxRenderer& renderer) {
   registry_.discover();
 
@@ -167,7 +201,22 @@ void SdCardFontSystem::begin(GfxRenderer& renderer) {
   // If user has a saved SD font selection, load it
   if (!profileAlreadyLoaded && SETTINGS.sdFontFamilyName[0] != '\0') {
     const auto* family = registry_.findFamily(SETTINGS.sdFontFamilyName);
-    if (family) {
+    bool handled = false;
+#if CROSSPOINT_VECTOR_FONTS
+    if (family && family->hasVector()) {
+      if (loadVectorFamily(*family, renderer, false)) {
+        handled = true;  // rendered from the vector file
+      } else if (family->files.empty()) {
+        // Vector-only family and no vector rendering this boot (PSRAM gate closed): keep the
+        // selection for a later boot and read with the built-in font meanwhile.
+        LOG_ERR("SDFS", "Vector family %s unavailable this boot; using the built-in font", family->name.c_str());
+        handled = true;
+      }
+    }
+#endif
+    if (handled) {
+      // nothing more to load
+    } else if (family) {
       const uint8_t readerPointSize =
           snapReaderPointSize(&registry_, SETTINGS.sdFontFamilyName, SETTINGS.fontPointSize);
       if (manager_.loadFamily(*family, renderer, readerPointSize)) {
@@ -236,6 +285,26 @@ void SdCardFontSystem::ensureLoaded(GfxRenderer& renderer) {
   }
 
   const char* wantedFamily = SETTINGS.sdFontFamilyName;
+
+#if CROSSPOINT_VECTOR_FONTS
+  if (wantedFamily[0] != '\0') {
+    if (const auto* vfam = registry_.findFamily(wantedFamily); vfam && vfam->hasVector()) {
+      if (loadVectorFamily(*vfam, renderer, registryWasDirty)) return;
+      if (vfam->files.empty()) {
+        // No .cpfont to fall back to: the built-in font renders this session; the selection stays.
+        unloadVector(renderer);
+        if (!manager_.currentFamilyName().empty()) manager_.unloadAll(renderer);
+        return;
+      }
+      LOG_INF("SDFS", "Vector font for %s unavailable; using its .cpfont files", wantedFamily);
+    }
+  }
+  if (vectorFont_) {
+    unloadVector(renderer);
+    manager_.unloadAll(renderer);  // UI fallbacks loaded beside the vector face
+  }
+#endif
+
   const std::string& currentFamily = manager_.currentFamilyName();
 
   if (wantedFamily[0] == '\0') {
@@ -356,7 +425,109 @@ void SdCardFontSystem::setupUiFallbacks(GfxRenderer& renderer) {
   }
 }
 
+#if CROSSPOINT_VECTOR_FONTS
+bool SdCardFontSystem::loadVectorFamily(const SdCardFontFamilyInfo& family, GfxRenderer& renderer,
+                                        const bool registryWasDirty) {
+  if (!vector_fonts::vectorFontsUsable()) {
+    LOG_INF("SDFS", "PSRAM gate closed (total %u, largest %u); %s uses its .cpfont files",
+            static_cast<unsigned>(heap_caps_get_total_size(MALLOC_CAP_SPIRAM)),
+            static_cast<unsigned>(heap_caps_get_largest_free_block(MALLOC_CAP_SPIRAM)), family.name.c_str());
+    unloadVector(renderer);
+    return false;
+  }
+  const uint8_t size = snapReaderPointSize(&registry_, family.name.c_str(), SETTINGS.fontPointSize);
+  snapFontPointSizeTo(size);
+  if (!registryWasDirty && vectorFont_ && vectorFamily_ == family.name && vectorFont_->pointSize() == size) {
+    return true;
+  }
+
+  // Same file, new size: rebuild only the reader face (the section caches key on the new font id).
+  if (!registryWasDirty && vectorFont_ && vectorFamily_ == family.name) {
+    renderer.removeFont(vectorFontId_);
+    if (vectorFont_->load(size, VECTOR_READER_CACHE_BYTES, VECTOR_READER_MAX_GLYPHS)) {
+      vectorFontId_ = computeVectorFontId(family.name, size, 'R');
+      renderer.insertFont(vectorFontId_, vectorFont_->family());
+      return true;
+    }
+  }
+
+  unloadVector(renderer);
+  manager_.unloadAll(renderer);  // a .cpfont reader face or UI fallbacks of any family
+
+  auto source = std::unique_ptr<VectorFontSource>(new (std::nothrow) VectorFontSource());
+  auto font = std::unique_ptr<TtfEpdFont>(new (std::nothrow) TtfEpdFont());
+  if (!source || !font || !source->open(family.vectorPath)) {
+    LOG_ERR("SDFS", "Could not open vector font %s", family.vectorPath.c_str());
+    return false;
+  }
+  font->setStreamSource(&VectorFontSource::read, source.get(), source->size());
+  if (!font->load(size, VECTOR_READER_CACHE_BYTES, VECTOR_READER_MAX_GLYPHS)) {
+    LOG_ERR("SDFS", "Vector font %s failed to load at %upt", family.vectorPath.c_str(), size);
+    return false;
+  }
+  vectorSource_ = std::move(source);
+  vectorFont_ = std::move(font);
+  vectorFamily_ = family.name;
+  vectorFontId_ = computeVectorFontId(family.name, size, 'R');
+  renderer.insertFont(vectorFontId_, vectorFont_->family());
+  setupVectorUiFallbacks(family, renderer);
+  LOG_INF("SDFS", "Vector font %s @%upt (face %u); internal heap free %u, PSRAM free %u", family.name.c_str(), size,
+          static_cast<unsigned>(vectorSource_->faceIndex()),
+          static_cast<unsigned>(heap_caps_get_free_size(MALLOC_CAP_INTERNAL)),
+          static_cast<unsigned>(heap_caps_get_free_size(MALLOC_CAP_SPIRAM)));
+  return true;
+}
+
+void SdCardFontSystem::setupVectorUiFallbacks(const SdCardFontFamilyInfo& family, GfxRenderer& renderer) {
+  const auto it = renderer.getFontMap().find(vectorFontId_);
+  if (it == renderer.getFontMap().end()) return;
+  static constexpr uint32_t kCjkProbes[] = {0x4E00, 0x3042, 0x30A2, 0xAC00};
+  bool hasCjk = false;
+  for (const uint32_t cp : kCjkProbes) hasCjk = hasCjk || it->second.hasCodepoint(cp);
+  if (!hasCjk) return;
+  for (const auto& ui : kUiFontSizes) {
+    // The family's own .cpfont at the UI size first: proven glyphs, no second FreeType face.
+    int id = family.findFile(ui.pointSize) ? manager_.loadFamilyExtraSize(family, renderer, ui.pointSize) : 0;
+    if (id == 0) {
+      const int wanted = computeVectorFontId(family.name, ui.pointSize, 'U');
+      for (const int existing : vectorUiIds_) {
+        if (existing == wanted) id = existing;
+      }
+      if (id == 0) {
+        auto face = std::unique_ptr<TtfEpdFont>(new (std::nothrow) TtfEpdFont());
+        if (face) {
+          face->setStreamSource(&VectorFontSource::read, vectorSource_.get(), vectorSource_->size());
+          if (face->load(ui.pointSize, VECTOR_UI_CACHE_BYTES, VECTOR_UI_MAX_GLYPHS)) {
+            id = wanted;
+            renderer.insertFont(id, face->family());
+            vectorUiIds_.push_back(id);
+            vectorUiFonts_.push_back(std::move(face));
+          }
+        }
+      }
+    }
+    if (id != 0) renderer.setFallbackFont(ui.fontId, id);
+  }
+}
+
+void SdCardFontSystem::unloadVector(GfxRenderer& renderer) {
+  if (!vectorFont_ && vectorUiFonts_.empty() && !vectorSource_) return;
+  renderer.clearFallbackFonts();
+  for (const int id : vectorUiIds_) renderer.removeFont(id);
+  vectorUiIds_.clear();
+  vectorUiFonts_.clear();
+  if (vectorFontId_ != 0) renderer.removeFont(vectorFontId_);
+  vectorFontId_ = 0;
+  vectorFont_.reset();
+  vectorSource_.reset();  // after every face that reads it
+  vectorFamily_.clear();
+}
+#endif
+
 int SdCardFontSystem::resolveFontId(const char* familyName, uint8_t /*pointSize*/) const {
+#if CROSSPOINT_VECTOR_FONTS
+  if (vectorFont_ && vectorFamily_ == familyName) return vectorFontId_;
+#endif
   // The manager holds exactly one reader-size font, already selected for
   // SETTINGS.fontPointSize, so the size argument is implicit — always return
   // that font's ID. ensureLoaded() must have run for the current settings first.

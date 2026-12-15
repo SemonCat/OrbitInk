@@ -1,5 +1,7 @@
 #include "WifiSelectionActivity.h"
 
+#include "BlePageTurnerHost.h"
+
 #include <GfxRenderer.h>
 #include <HalClock.h>
 #include <I18n.h>
@@ -99,6 +101,8 @@ void WifiSelectionActivity::startWifiScan(const bool autoScan) {
   requestUpdate();
 
   // Set WiFi mode to station
+  // Bluetooth page turner off first: the radio and Wi-Fi never run together.
+  if (!pageturner::prepareForWifi()) LOG_ERR("BLE", "Radio still stopping as Wi-Fi starts");
   WiFi.mode(WIFI_STA);
   WiFi.disconnect();
   delay(100);
@@ -351,6 +355,8 @@ void WifiSelectionActivity::attemptConnection() {
   requestUpdate();
 
   WiFi.persistent(false);  // Credentials are managed by WifiCredentialStore; suppress SDK NVS auto-connect
+  // Bluetooth page turner off first: the radio and Wi-Fi never run together.
+  if (!pageturner::prepareForWifi()) LOG_ERR("BLE", "Radio still stopping as Wi-Fi starts");
   WiFi.mode(WIFI_STA);
   WiFi.disconnect(true, true);  // Abort any in-progress SDK auto-connect and clear NVS-saved SSID
   delay(100);

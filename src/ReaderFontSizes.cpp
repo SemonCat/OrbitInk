@@ -1,5 +1,7 @@
 #include "ReaderFontSizes.h"
 
+#include <VectorFontSupport.h>
+
 #include <algorithm>
 #include <cstring>
 #include <iterator>
@@ -7,6 +9,11 @@
 std::vector<uint8_t> readerFontPointSizes(const SdCardFontRegistry* registry, const char* sdFamilyName) {
   if (registry && sdFamilyName && sdFamilyName[0] != '\0') {
     if (const auto* family = registry->findFamily(sdFamilyName)) {
+      // A vector family renders at any size while the PSRAM gate is open (X4C); its .cpfont sizes
+      // are what it offers otherwise.
+      if (family->hasVector() && vector_fonts::vectorFontsUsable()) {
+        return {std::begin(VECTOR_READER_POINT_SIZES), std::end(VECTOR_READER_POINT_SIZES)};
+      }
       auto sizes = family->availableSizes();
 #if CROSSFADE_CUSTOM_ZH_TW
       if (std::strcmp(sdFamilyName, "GuanKiapTsingKhai") == 0) {

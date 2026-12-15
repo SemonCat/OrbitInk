@@ -357,6 +357,8 @@ class EpubReaderActivity final : public Activity {
   // stopped doing work. Partials and heap catch-up keep their old behavior.
   bool skipLoopDelay() override { return section && !buildHeapPaused && hasBuildWorkInWindow(); }
   bool isReaderActivity() const override { return true; }
+  bool remotePageShown() const override { return lastRenderCompleteMs != 0; }
+  bool remoteBuildingLayout() const override { return section && section->isBuilding(); }
   // render() also flushes progressDebounce on the render task: lock as loop() does.
   bool persistForPowerLoss() override {
     RenderLock lock(true);

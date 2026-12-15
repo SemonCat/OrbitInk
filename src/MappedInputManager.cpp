@@ -17,7 +17,17 @@ bool MappedInputManager::isNavDirectionSwapped() const {
          (orientation == GfxRenderer::PortraitInverted || orientation == GfxRenderer::LandscapeCounterClockwise);
 }
 
+bool MappedInputManager::remoteEdge(const Button button, bool (HalGPIO::*fn)(uint8_t) const) const {
+  if (remoteActive == REMOTE_NONE) return false;
+  // A remote press is an edge (pressed and released in one frame), never a held key.
+  if (fn != &HalGPIO::wasPressed && fn != &HalGPIO::wasReleased) return false;
+  return (button == Button::PageForward && remoteActive == REMOTE_NEXT) ||
+         (button == Button::PageBack && remoteActive == REMOTE_PREV);
+}
+
 bool MappedInputManager::mapButton(const Button button, bool (HalGPIO::*fn)(uint8_t) const) const {
+  // Checked before the side-key layout: a remote still turns pages with the side keys disabled.
+  if (remoteEdge(button, fn)) return true;
   const auto sideLayout = SETTINGS.sideButtonLayout;
   // The reader-specific table only applies while an actual reader activity is current (see
   // Activity::onEnter(), which sets this on every activity transition) AND the user has opted
@@ -289,11 +299,12 @@ bool MappedInputManager::wasReleased(const Button button) const {
 
 bool MappedInputManager::isPressed(const Button button) const { return mapButton(button, &HalGPIO::isPressed); }
 
-bool MappedInputManager::wasAnyPressed() const { return gpio.wasAnyPressed(); }
+bool MappedInputManager::wasAnyPressed() const { return gpio.wasAnyPressed() || remoteFrameActive(); }
 
-bool MappedInputManager::wasAnyReleased() const { return gpio.wasAnyReleased(); }
+bool MappedInputManager::wasAnyReleased() const { return gpio.wasAnyReleased() || remoteFrameActive(); }
 
 unsigned long MappedInputManager::getHeldTime() const {
+  if (remoteFrameActive() && !gpio.wasAnyPressed() && !gpio.wasAnyReleased()) return 0;
   if (!gpio.wasAnyPressed() && !gpio.wasAnyReleased() && touchHeldOverrideValid &&
       millis() - touchHeldOverrideAt <= TOUCH_HELD_OVERRIDE_WINDOW_MS) {
     return touchHeldOverrideMs;

@@ -43,6 +43,9 @@ class ActivityManager {
   MappedInputManager& mappedInput;
   std::vector<std::unique_ptr<Activity>> stackActivities;
   std::unique_ptr<Activity> currentActivity;
+  // Page-turner visit tracking (readerVisit()); main loop only.
+  const Activity* lastVisitActivity = nullptr;
+  uint32_t readerVisitCounter = 0;
 
   void exitActivity(const RenderLock& lock);
 
@@ -150,6 +153,12 @@ class ActivityManager {
 
   bool preventAutoSleep() const;
   bool isReaderActivity() const;
+  // The current (front) activity is a reader -- not a menu or dialog stacked over one.
+  bool isForegroundReader() const;
+  // Changes whenever a reader comes to the front again (a new visit for the page turner).
+  uint32_t readerVisit();
+  bool readerPageShown() const;
+  bool readerBuildingLayout() const;
   // X3 low battery, main loop only: every activity's persistForPowerLoss() (the
   // reader's debounced position), then the boot routing a sleep would save
   // (resume the reader, no stale Quick Resume frame, load counter cleared).

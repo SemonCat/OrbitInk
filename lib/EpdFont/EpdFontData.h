@@ -240,4 +240,14 @@ typedef struct {
   /// answer from RAM-resident data without storage I/O.  Shares glyphMissCtx.
   /// nullptr for fonts whose interval table is already complete (built-ins).
   bool (*coverageHandler)(void* ctx, uint32_t codepoint);
+
+  /// Vector (TTF/OTF/TTC) fonts rasterized at runtime (TtfEpdFont, X4C only). When non-null,
+  /// GfxRenderer::getGlyphBitmap() returns vectorBitmapHandler(glyphMissCtx, glyph) instead of
+  /// indexing `bitmap` or asking an SdCardFont, and glyphMissCtx is NOT an SdCardFont. nullptr for
+  /// every built-in and .cpfont font (positional initializers and memset leave it zero).
+  const uint8_t* (*vectorBitmapHandler)(void* ctx, const EpdGlyph* glyph);
+
+  /// Pair kerning for vector fonts (4.4 fixed point), checked before the static class tables,
+  /// which vector fonts do not carry. Shares glyphMissCtx. nullptr for every other font.
+  int8_t (*kernHandler)(void* ctx, uint32_t leftCp, uint32_t rightCp);
 } EpdFontData;

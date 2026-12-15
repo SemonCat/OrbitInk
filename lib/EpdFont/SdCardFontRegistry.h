@@ -4,6 +4,8 @@
 #include <string>
 #include <vector>
 
+#include "VectorFontSupport.h"
+
 struct SdCardFontFileInfo {
   std::string path;   // v4 on-disk naming: "/<root>/<Family>/<Family>_<size>.cpfont"
                       // where <root> is "/.fonts" (preferred, hidden) or "/fonts" (visible).
@@ -16,6 +18,11 @@ struct SdCardFontFileInfo {
 struct SdCardFontFamilyInfo {
   std::string name;  // directory name, e.g. "NotoSansCJK"
   std::vector<SdCardFontFileInfo> files;
+  // X4C vector builds only (VectorFontSupport.h): one .ttf/.otf/.ttc/.otc in the family folder,
+  // rendered at any size while PSRAM allows. The family's .cpfont files above stay its fallback.
+  // Empty everywhere else, so the X3 never sees a vector font.
+  std::string vectorPath;
+  bool hasVector() const { return !vectorPath.empty(); }
 
   const SdCardFontFileInfo* findFile(uint8_t size, uint8_t style = 0) const;
   // Installed file closest to `pointSize` (ties → smaller). nullptr when the
@@ -55,6 +62,16 @@ class SdCardFontRegistry {
   std::vector<SdCardFontFamilyInfo> families_;  // sorted alphabetically
 
   static bool parseFilename(const char* filename, uint8_t& size, uint8_t& style);
+
+ public:
+  // Pure helpers (host tests). A TrueType/OpenType file or collection, case-insensitive.
+  static bool isVectorFontFilename(const char* filename);
+  // Of two vector files in one family folder, should `candidate` replace `current` as the one the
+  // family renders? The regular upright design wins over bold/italic/light/... files; between
+  // equals the alphabetically first name, so the choice never depends on directory order.
+  static bool preferVectorFile(const char* candidate, const char* current);
+
+ private:
   static void scanDirectory(const char* dirPath, SdCardFontFamilyInfo& family);
   // Scan one root (e.g. "/.fonts"), append families to `out`, dedup by name.
   static void scanRoot(const char* rootPath, std::vector<SdCardFontFamilyInfo>& out);

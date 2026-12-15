@@ -5,6 +5,7 @@
 
 #include <algorithm>
 #include <cstring>
+#include <strings.h>
 
 // --- SdCardFontFamilyInfo helpers ---
 
@@ -95,6 +96,44 @@ bool SdCardFontRegistry::parseFilename(const char* filename, uint8_t& size, uint
   return true;
 }
 
+namespace {
+bool endsWithNoCase(const char* s, const char* suffix) {
+  const size_t n = strlen(s);
+  const size_t m = strlen(suffix);
+  if (n <= m) return false;
+  return strcasecmp(s + n - m, suffix) == 0;
+}
+bool containsNoCase(const char* s, const char* token) {
+  const size_t m = strlen(token);
+  for (; *s; ++s) {
+    if (strncasecmp(s, token, m) == 0) return true;
+  }
+  return false;
+}
+int vectorFileRank(const char* name) {
+  static constexpr const char* kNonRegular[] = {"bold", "italic", "oblique", "light", "thin", "black",
+                                                "medium", "semi", "heavy", "extra", "condensed"};
+  for (const char* token : kNonRegular) {
+    if (containsNoCase(name, token)) return 1;
+  }
+  return 0;
+}
+}  // namespace
+
+bool SdCardFontRegistry::isVectorFontFilename(const char* filename) {
+  if (filename == nullptr || filename[0] == '.' || filename[0] == '_') return false;
+  return endsWithNoCase(filename, ".ttf") || endsWithNoCase(filename, ".otf") || endsWithNoCase(filename, ".ttc") ||
+         endsWithNoCase(filename, ".otc");
+}
+
+bool SdCardFontRegistry::preferVectorFile(const char* candidate, const char* current) {
+  if (current == nullptr || current[0] == '\0') return true;
+  const int a = vectorFileRank(candidate);
+  const int b = vectorFileRank(current);
+  if (a != b) return a < b;
+  return strcmp(candidate, current) < 0;
+}
+
 void SdCardFontRegistry::scanDirectory(const char* dirPath, SdCardFontFamilyInfo& family) {
   HalFile dir = Storage.open(dirPath);
   if (!dir || !dir.isDirectory()) return;
@@ -113,6 +152,14 @@ void SdCardFontRegistry::scanDirectory(const char* dirPath, SdCardFontFamilyInfo
 
     // Skip macOS resource fork files (._*) and other hidden files
     if (nameBuffer[0] == '.' || nameBuffer[0] == '_') continue;
+
+#if CROSSPOINT_VECTOR_FONTS
+    if (isVectorFontFilename(nameBuffer)) {
+      const char* current = family.vectorPath.empty() ? nullptr : strrchr(family.vectorPath.c_str(), '/') + 1;
+      if (preferVectorFile(nameBuffer, current)) family.vectorPath = std::string(dirPath) + "/" + nameBuffer;
+      continue;
+    }
+#endif
 
     uint8_t size, style;
     if (!parseFilename(nameBuffer, size, style)) continue;
@@ -181,7 +228,7 @@ void SdCardFontRegistry::scanRoot(const char* rootPath, std::vector<SdCardFontFa
       std::string subDirPath = std::string(rootPath) + "/" + nameBuffer;
       SdCardFontRegistry::scanDirectory(subDirPath.c_str(), family);
 
-      if (!family.files.empty()) {
+      if (!family.files.empty() || family.hasVector()) {
         out.push_back(std::move(family));
         LOG_DBG("SDREG", "Found family: %s (%d files) in %s", out.back().name.c_str(),
                 static_cast<int>(out.back().files.size()), rootPath);

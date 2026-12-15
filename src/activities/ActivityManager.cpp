@@ -399,6 +399,23 @@ bool ActivityManager::isReaderActivity() const {
          (currentActivity && currentActivity->isReaderActivity());
 }
 
+bool ActivityManager::isForegroundReader() const { return currentActivity && currentActivity->isReaderActivity(); }
+
+uint32_t ActivityManager::readerVisit() {
+  const Activity* front = isForegroundReader() ? currentActivity.get() : nullptr;
+  if (front != lastVisitActivity) {
+    lastVisitActivity = front;
+    if (front) ++readerVisitCounter;
+  }
+  return readerVisitCounter;
+}
+
+bool ActivityManager::readerPageShown() const { return isForegroundReader() && currentActivity->remotePageShown(); }
+
+bool ActivityManager::readerBuildingLayout() const {
+  return isForegroundReader() && currentActivity->remoteBuildingLayout();
+}
+
 bool ActivityManager::handleForcedRefresh() { return currentActivity && currentActivity->handleForcedRefresh(); }
 
 bool ActivityManager::skipLoopDelay() const { return currentActivity && currentActivity->skipLoopDelay(); }

@@ -1,5 +1,7 @@
 #include "CrossPointWebServerActivity.h"
 
+#include "BlePageTurnerHost.h"
+
 #include <DNSServer.h>
 #include <ESPmDNS.h>
 #include <GfxRenderer.h>
@@ -143,6 +145,8 @@ void CrossPointWebServerActivity::onNetworkModeSelected(const NetworkMode mode) 
   if (mode == NetworkMode::JOIN_NETWORK) {
     // STA mode - launch WiFi selection
     LOG_DBG("WEBACT", "Turning on WiFi (STA mode)...");
+    // Bluetooth page turner off first: the radio and Wi-Fi never run together.
+    if (!pageturner::prepareForWifi()) LOG_ERR("BLE", "Radio still stopping as Wi-Fi starts");
     WiFi.mode(WIFI_STA);
 
     state = WebServerActivityState::WIFI_SELECTION;
@@ -189,6 +193,8 @@ void CrossPointWebServerActivity::startAccessPoint() {
   LOG_DBG("WEBACT", "Free heap before AP start: %d bytes", ESP.getFreeHeap());
 
   // Configure and start the AP
+  // Bluetooth page turner off first: the radio and Wi-Fi never run together.
+  if (!pageturner::prepareForWifi()) LOG_ERR("BLE", "Radio still stopping as Wi-Fi starts");
   WiFi.mode(WIFI_AP);
   delay(100);
 

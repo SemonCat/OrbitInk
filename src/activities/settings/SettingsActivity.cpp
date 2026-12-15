@@ -8,6 +8,7 @@
 #include <cstdio>
 #include <cstring>
 
+#include "BleSettingsActivity.h"
 #include "BookOrbitSettingsActivity.h"
 #include "ButtonRemapActivity.h"
 #include "ClearCacheActivity.h"
@@ -85,6 +86,7 @@ void SettingsActivity::rebuildSettingsLists() {
     controlsSettings.insert(controlsSettings.begin() + 2, SettingInfo::Action(StrId::STR_REMAP_READER_FRONT_BUTTONS,
                                                                               SettingAction::RemapReaderFrontButtons));
   }
+  controlsSettings.push_back(SettingInfo::Action(StrId::STR_BLE_PAGE_TURNER, SettingAction::BlePageTurner));
   systemSettings.push_back(SettingInfo::Action(StrId::STR_WIFI_NETWORKS, SettingAction::Network));
   systemSettings.push_back(SettingInfo::Action(StrId::STR_BOOKORBIT_SYNC, SettingAction::BookOrbitSync));
   systemSettings.push_back(SettingInfo::Action(StrId::STR_OPDS_SERVERS, SettingAction::OPDSBrowser));
@@ -442,6 +444,10 @@ void SettingsActivity::toggleCurrentSetting() {
         break;
       case SettingAction::FileManager:
         activityManager.goToFileBrowser();
+        break;
+      case SettingAction::BlePageTurner:
+        startActivityForResult(std::make_unique<BleSettingsActivity>(renderer, mappedInput),
+                               [this](const ActivityResult&) { requestUpdate(); });
         break;
       case SettingAction::None:
         // Do nothing

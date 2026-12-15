@@ -1,5 +1,7 @@
 #include "FontDownloadActivity.h"
 
+#include "BlePageTurnerHost.h"
+
 #include <ArduinoJson.h>
 #include <GfxRenderer.h>
 #include <HalStorage.h>
@@ -24,6 +26,8 @@ FontDownloadActivity::FontDownloadActivity(GfxRenderer& renderer, MappedInputMan
 
 void FontDownloadActivity::onEnter() {
   Activity::onEnter();
+  // Bluetooth page turner off first: the radio and Wi-Fi never run together.
+  if (!pageturner::prepareForWifi()) LOG_ERR("BLE", "Radio still stopping as Wi-Fi starts");
   WiFi.mode(WIFI_STA);
   startActivityForResult(std::make_unique<WifiSelectionActivity>(renderer, mappedInput),
                          [this](const ActivityResult& result) { onWifiSelectionComplete(!result.isCancelled); });

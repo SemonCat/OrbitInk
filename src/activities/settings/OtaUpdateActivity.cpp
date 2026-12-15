@@ -1,5 +1,7 @@
 #include "OtaUpdateActivity.h"
 
+#include "BlePageTurnerHost.h"
+
 #include <FontCacheManager.h>
 #include <GfxRenderer.h>
 #include <HalStorage.h>
@@ -109,6 +111,8 @@ void OtaUpdateActivity::onEnter() {
 
   // Turn on WiFi immediately
   LOG_DBG("OTA", "Turning on WiFi...");
+  // Bluetooth page turner off first: the radio and Wi-Fi never run together.
+  if (!pageturner::prepareForWifi()) LOG_ERR("BLE", "Radio still stopping as Wi-Fi starts");
   WiFi.mode(WIFI_STA);
 
   // Launch WiFi selection subactivity

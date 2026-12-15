@@ -1,5 +1,7 @@
 #include "EpubReaderActivity.h"
 
+#include <BlePageTurner.h>
+
 #include <Epub/Page.h>
 #include <Epub/blocks/TextBlock.h>
 #include <FontCacheManager.h>
@@ -388,6 +390,9 @@ bool EpubReaderActivity::buildTickHeapGate() {
   // no build work is actually happening (the gate can stay closed for a long
   // stretch if the retained build context itself holds the heap down).
   buildHeapPaused = freeHeap < BACKGROUND_BUILD_MIN_FREE_HEAP || maxBlock < BACKGROUND_BUILD_MIN_MAX_ALLOC;
+  // A section build waiting on the heap outranks the page turner: its radio stops at the next
+  // main-loop pass and stays off for this visit (the side keys keep working).
+  if (buildHeapPaused) bleturner::requestHeapRelease();
   return !buildHeapPaused;
 }
 

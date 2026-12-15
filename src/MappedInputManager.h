@@ -69,9 +69,27 @@ class MappedInputManager {
   // itself) still use the system mapping like everything else.
   void setReaderContext(const bool active) { readerContextActive = active; }
 
+  // Bluetooth page turner: a remote press becomes one loop's PageForward/PageBack press and
+  // release, read by every reader through the same wasPressed()/wasReleased() calls as the side
+  // keys (held time 0, so never a long press). main.cpp opens the frame before the activity loop
+  // and closes it after; a press injected between frames waits for the next one.
+  void injectRemotePageTurn(const bool next) { remotePending = next ? REMOTE_NEXT : REMOTE_PREV; }
+  void beginRemoteFrame() {
+    remoteActive = remotePending;
+    remotePending = REMOTE_NONE;
+  }
+  void endRemoteFrame() { remoteActive = REMOTE_NONE; }
+  bool remoteFrameActive() const { return remoteActive != REMOTE_NONE; }
+
  private:
   HalGPIO& gpio;
   bool readerContextActive = false;
+  static constexpr uint8_t REMOTE_NONE = 0;
+  static constexpr uint8_t REMOTE_PREV = 1;
+  static constexpr uint8_t REMOTE_NEXT = 2;
+  uint8_t remotePending = REMOTE_NONE;
+  uint8_t remoteActive = REMOTE_NONE;
+  bool remoteEdge(Button button, bool (HalGPIO::*fn)(uint8_t) const) const;
   // Logical-to-physical button mapping depends on what the user is actually looking at: when the
   // screen is rendered rotated, the directional buttons must flip to match. The renderer is the only
   // authority on the *live* orientation (the reader rotates it and restores portrait on exit), so we

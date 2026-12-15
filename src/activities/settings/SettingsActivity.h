@@ -28,6 +28,7 @@ enum class SettingAction {
   RebuildLibraryIndex,
   RemapReaderFrontButtons,
   FileManager,
+  BlePageTurner,
 };
 
 struct SettingInfo {

@@ -57,6 +57,7 @@
 #include "util/ProgressSyncRetry.h"
 #include "util/ScreenshotUtil.h"
 #include "util/DeviceTarget.h"
+#include "BlePageTurnerHost.h"
 
 GfxRenderer renderer(display);
 MappedInputManager mappedInputManager(gpio, renderer);
@@ -259,6 +260,7 @@ static void sleepOnCriticalBattery() {
   LOG_INF("SLP", "Critical battery: sleeping without sleep screen, sync, writes or timer");
   HalPowerManager::Lock powerLock;
   deepSleepInProgress = true;
+  pageturner::beforeSleep();
   if (WiFi.getMode() != WIFI_MODE_NULL) {
     WiFi.disconnect(true);
     WiFi.mode(WIFI_OFF);
@@ -304,6 +306,8 @@ void enterDeepSleep(bool fromTimeout = false) {
   // TDA: the sleep screen carries the prompt; the sync below is refused.
   const bool lowBattery = LowBatteryGuard::warning();
   HalPowerManager::Lock powerLock;  // Ensure we are at normal CPU frequency for sleep preparation
+  // The radio goes first: a sleep-time sync may start Wi-Fi below, and the two never run together.
+  pageturner::beforeSleep();
   APP_STATE.lastSleepFromReader = activityManager.isReaderActivity();
   // Must be read before goToSleep() below replaces currentActivity with SleepActivity.
   const bool quickResumeCleanBaseView = activityManager.isQuickResumeBaseViewEligible();
@@ -569,6 +573,7 @@ void setup() {
   // guide, even if the credentials are cleared later. One guarded write; reader resume is unaffected.
   BookOrbitSetupGuideActivity::recordHandledIfConfigured();
   OPDS_STORE.loadFromFile();
+  pageturner::begin();
   UITheme::getInstance().reload();
   ButtonNavigator::setMappedInputManager(mappedInputManager);
   PERF_MARK("boot.stores");
@@ -854,6 +859,9 @@ void loop() {
   BatteryDiagnostics::poll(gpio.wasUsbStateChanged());
   warnLowBattery();
   halTiltSensor.update(SETTINGS.tiltPageTurn, SETTINGS.orientation, activityManager.isReaderActivity());
+  // Bluetooth page turner: a delivered remote press becomes this loop's page-turn key frame.
+  const bool remoteActed = pageturner::tick();
+  mappedInputManager.beginRemoteFrame();
 
   renderer.setFadingFix(SETTINGS.fadingFix);
 
@@ -888,7 +896,7 @@ void loop() {
   // it finishes, instead of having to prevent auto-sleep forever.
   const bool idleBaselineResetRequested = activityManager.consumeIdleTimerReset();
   if (gpio.wasAnyPressed() || gpio.wasAnyReleased() || gpio.wasTouchActivity() || halTiltSensor.hadActivity() ||
-      activityManager.preventAutoSleep() || idleBaselineResetRequested) {
+      remoteActed || activityManager.preventAutoSleep() || idleBaselineResetRequested) {
     lastActivityTime = millis();         // Reset inactivity timer
     powerManager.setPowerSaving(false);  // Restore normal CPU frequency on user activity
   }
@@ -959,6 +967,7 @@ void loop() {
 
   const unsigned long activityStartTime = millis();
   activityManager.loop();
+  mappedInputManager.endRemoteFrame();
   const unsigned long activityDuration = millis() - activityStartTime;
 #if defined(ORBITINK_PERF_TRACE) && ORBITINK_PERF_TRACE
   // Print a few buffered timing marks while no render is in flight (see PerfTrace.h).
@@ -979,6 +988,10 @@ void loop() {
   if (activityManager.skipLoopDelay()) {
     powerManager.setPowerSaving(false);  // Make sure we're at full performance when skipLoopDelay is requested
     yield();                             // Give FreeRTOS a chance to run tasks, but return immediately
+  } else if (pageturner::holdsCpu()) {
+    // The BLE radio needs a steady CPU clock while it is up or stopping.
+    powerManager.setPowerSaving(false);
+    delay(10);
   } else if (activityManager.canEnterReaderIdlePowerSaving() && !gpio.wasAnyPressed() && !gpio.wasAnyReleased()) {
     // X3 reader idle: drop to low power immediately, without the generic inactivity wait below --
     // the reader has nothing else to do while waiting for a page-turn button. Re-poll quickly

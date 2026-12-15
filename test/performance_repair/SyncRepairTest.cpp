@@ -1,4 +1,6 @@
 #include <gtest/gtest.h>
+
+#include "BlePageTurnerHost.h"
 #include <Arduino.h>
 #include <ArduinoJson.h>
 #include <CrossPointState.h>
@@ -125,6 +127,24 @@ TEST_F(SyncRepair, TwoProvidersShareOneAssociationIdentityAndTeardown) {
   }
   EXPECT_EQ(WiFi.stops, 1);
   EXPECT_FALSE(ProgressSyncNetwork::active());
+}
+
+TEST_F(SyncRepair, BluetoothRadioStopsBeforeWifiAndARadioThatWillNotStopDefersTheSync) {
+  pageturner::prepareForWifiCalls = 0;
+  pageturner::prepareForWifiResult = false;
+  {
+    ProgressSyncNetwork::Batch batch("/book.epub");
+    EXPECT_FALSE(ProgressSyncNetwork::connect());
+    EXPECT_EQ(WiFi.associations, 0);  // Wi-Fi never started beside the radio
+  }
+  EXPECT_EQ(pageturner::prepareForWifiCalls, 1);
+  pageturner::prepareForWifiResult = true;
+  {
+    ProgressSyncNetwork::Batch batch("/book.epub");
+    EXPECT_TRUE(ProgressSyncNetwork::connect());
+    EXPECT_EQ(WiFi.associations, 1);
+  }
+  EXPECT_EQ(pageturner::prepareForWifiCalls, 2);
 }
 
 TEST_F(SyncRepair, FailedAssociationIsSharedButNextEventRetries) {

@@ -1,8 +1,11 @@
 #include "ProgressSyncNetwork.h"
 
+#include "BlePageTurnerHost.h"
+
 #include <HalGPIO.h>
 #include <BookOrbitCredentialStore.h>
 #include <KOReaderDocumentId.h>
+#include <Logging.h>
 #include <WiFi.h>
 
 #include <optional>
@@ -82,6 +85,12 @@ bool connect() {
   if (!credential) credential = WIFI_STORE.getCredentialAt(0);
   if (!credential) return false;
 
+  // The Bluetooth page turner and Wi-Fi never run together; a radio that cannot stop in time
+  // defers this sync rather than sharing the antenna and the heap.
+  if (!pageturner::prepareForWifi()) {
+    LOG_ERR("SYNC", "Bluetooth radio did not stop; sync deferred");
+    return false;
+  }
   WiFi.mode(WIFI_STA);
   if (credential->password.empty()) {
     WiFi.begin(credential->ssid.c_str());
