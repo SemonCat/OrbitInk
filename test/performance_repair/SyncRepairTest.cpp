@@ -1839,3 +1839,54 @@ TEST_F(PositionsDiffer, ALateLocalTurnWithdrawsTheQuestionBeforeItIsShownOrAnswe
   EXPECT_FALSE(APP_STATE.deferredProgress.userChoseJump);
   EXPECT_FALSE(HalStorage::hasTestFile(kKeptFile)) << "nothing kept for a comparison that no longer holds";
 }
+
+// ---- CrossPoint #4688: indexed CREngine heads on the deferred / direction / KOReader paths -------
+namespace {
+DeferredProgress indexedStart(int spine, float percentage) {
+  auto p = chapterStart(spine);
+  p.xpath = "/body[1]/DocFragment[" + std::to_string(spine + 1) + "]/body[1]";
+  p.percentage = percentage;  // deliberately pointing at the other chapter
+  return p;
+}
+}  // namespace
+
+TEST_F(PositionsDiffer, IndexedChapterStartIsAheadAndJumpsLikeThePlainForm) {
+  // Parent probe: "/body[1]/DocFragment[2]/body[1]" at 1% stayed in chapter 1 on 1260499.
+  localAt(0, 0, 0, 1800000000 - 600);
+  const auto remote = indexedStart(1, 0.01f);
+  ASSERT_TRUE(ProgressSyncDeferred::stage(remote));
+  EXPECT_EQ(ProgressSyncDeferred::readerSpine(std::make_shared<Epub>("/book.epub", "/cache")), std::optional<int>(1));
+  EXPECT_TRUE(ProgressSyncDeferred::applyForBook("/book.epub", renderer));
+  EXPECT_EQ(EpubReaderUtils::spine, 1);
+  EXPECT_EQ(EpubReaderUtils::page, 0);
+  EXPECT_EQ(EpubReaderUtils::timestamp, remote.timestamp);  // origin time kept, not restamped
+}
+
+TEST_F(PositionsDiffer, IndexedChapterStartBehindStaysBehindByDefault) {
+  localAt(1, 0, 0, 1800000000 - 600);
+  ASSERT_TRUE(ProgressSyncDeferred::stage(indexedStart(0, 0.99f)));
+  EXPECT_FALSE(ProgressSyncDeferred::applyForBook("/book.epub", renderer));
+  EXPECT_EQ(ProgressSyncDeferred::lastApplyResult(), ProgressSyncDeferred::ApplyResult::Kept);
+  EXPECT_EQ(ProgressSyncDeferred::lastKeptDirection(), PositionDifferencePolicy::Direction::Behind);
+  EXPECT_EQ(EpubReaderUtils::saves, 0);
+}
+
+TEST_F(PositionsDiffer, MalformedIndexedHeadIsNotTrustedAsAChapter) {
+  localAt(0, 0, 0, 1800000000 - 600);
+  auto bad = indexedStart(1, 0.01f);
+  bad.xpath = "/body[2]/DocFragment[2]/body[1]";
+  ASSERT_TRUE(ProgressSyncDeferred::stage(bad));
+  // By percentage (1%) this is chapter 1: not decided as "ahead into chapter 2".
+  EXPECT_EQ(ProgressSyncDeferred::readerSpine(std::make_shared<Epub>("/book.epub", "/cache")), std::optional<int>(0));
+}
+
+TEST_F(SyncRepair, StagedIndexedXPathKeepsItsWireFormForSameEventComparisons) {
+  auto a = remote(true);
+  a.xpath = "/body[1]/DocFragment[2]/body[1]";
+  ASSERT_TRUE(ProgressSyncDeferred::stage(a));
+  EXPECT_EQ(APP_STATE.deferredProgress.xpath, "/body[1]/DocFragment[2]/body[1]");
+  auto plain = a;
+  plain.xpath = "/body/DocFragment[2]/body";
+  EXPECT_FALSE(APP_STATE.deferredProgress.samePositionAs(plain));  // wire identity, not normalized
+  EXPECT_TRUE(APP_STATE.deferredProgress.covers(a));
+}

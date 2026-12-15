@@ -53,6 +53,12 @@ class ActivityManager {
   std::unique_ptr<Activity> pendingActivity;
   enum class PendingAction { None, Push, Pop, Replace };
   PendingAction pendingAction = PendingAction::None;
+  // A sync-carrying change waiting for the page turner's radio to stop (ScreenChangeGate.h).
+  // While set the outgoing screen does not run. Main loop only.
+  bool screenChangeWaiting = false;
+  uint32_t screenChangeWaitSinceMs = 0;
+  // goToSleep(): the sleep screen is never held back.
+  bool pendingForSleep = false;
 
   // Task to render and display the activity
   TaskHandle_t renderTaskHandle = nullptr;

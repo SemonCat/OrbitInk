@@ -50,6 +50,8 @@ bool tick(const Scene& scene);
 // Wi-Fi is about to start: stop the radio now (waiting up to timeoutMs) and keep it off until Wi-Fi
 // has been off for a while. False when it did not stop in time; the caller must not start Wi-Fi.
 bool beforeWifi(uint32_t timeoutMs);
+// beforeWifi() without waiting: sets the same Wi-Fi hold and starts the stop; tick() finishes it.
+void requestStopForWifi();
 // The device is going to sleep: stop the radio (waiting up to timeoutMs). False when it did not.
 bool beforeSleep(uint32_t timeoutMs);
 // A section build or render found the heap short: the radio stops at the next tick and stays off

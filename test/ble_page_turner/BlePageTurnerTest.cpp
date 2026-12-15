@@ -486,3 +486,140 @@ TEST_F(BlePageTurner, KeyLearningAndPairingConfirmTheLivePeer) {
   EXPECT_FALSE(bleturner::service());
   EXPECT_STREQ(config.peerAddr, kRemote);
 }
+
+// --- CrossPoint #4533 port: the screen change starts the stop and the radio finishes it ----------
+TEST_F(BlePageTurner, AsyncWifiStopHoldsTheRadioOffAndFinishesOverLaterTicks) {
+  bleturner::tick(reader());
+  radio.link(kRemote, "Free3");
+  bleturner::tick(reader());
+  ASSERT_TRUE(bleturner::holdsCpu());
+  radio.stopCallsLeft = 2;  // the stack needs a few passes to come down
+  press(bleturner::kUsageRight);
+  bleturner::requestStopForWifi();
+  EXPECT_TRUE(bleturner::holdsCpu());  // still stopping: the screen change keeps waiting
+  EXPECT_TRUE(radio.keys.empty());     // a queued press never acts across the change
+  bleturner::tick(reader());
+  EXPECT_TRUE(bleturner::holdsCpu());
+  bleturner::tick(reader());
+  EXPECT_FALSE(bleturner::holdsCpu());  // down: the change proceeds and Wi-Fi may start
+  EXPECT_TRUE(gDelivered.empty());
+  // The same Wi-Fi hold as beforeWifi(): no restart while Wi-Fi runs or right after.
+  const int begins = radio.begins;
+  gWifi = true;
+  bleturner::tick(reader(2));
+  gWifi = false;
+  radio.now += 1000;
+  bleturner::tick(reader(3));
+  EXPECT_EQ(radio.begins, begins);
+  radio.now += 3000;
+  bleturner::tick(reader(4));
+  EXPECT_EQ(radio.begins, begins + 1);  // released only after Wi-Fi has been off for a while
+}
+
+TEST_F(BlePageTurner, AsyncWifiStopWithTheRadioOffIsANoOp) {
+  bleturner::requestStopForWifi();
+  EXPECT_FALSE(bleturner::holdsCpu());
+  EXPECT_EQ(radio.ends, 0);
+}
+
+// --- CrossPoint 2.1.0: reconnect whichever bonded remote paired here is advertising -------------
+namespace {
+constexpr char kSecond[] = "AA:BB:CC:DD:EE:02";
+constexpr char kThird[] = "AA:BB:CC:DD:EE:03";
+}  // namespace
+
+TEST(BlePolicy, RememberedRemotesAreKnownStrangersAndUnbondedAreNot) {
+  bleturner::Config c;
+  strcpy(c.peerAddr, kRemote);
+  strcpy(c.knownAddr[0], kSecond);
+  EXPECT_TRUE(bleturner::peerAllowed(c, kRemote, true));
+  EXPECT_TRUE(bleturner::peerAllowed(c, kSecond, true));
+  EXPECT_FALSE(bleturner::peerAllowed(c, kSecond, false));  // known but not bonded: fail closed
+  EXPECT_FALSE(bleturner::peerAllowed(c, kStranger, true));  // bonded but never paired here
+  EXPECT_FALSE(bleturner::peerAllowed(c, "", true));
+  bleturner::Config empty;
+  EXPECT_FALSE(bleturner::anyKnownRemote(empty));
+  EXPECT_FALSE(bleturner::peerAllowed(empty, "", true));  // empty slots never match an empty address
+}
+
+TEST(BlePolicy, RememberChosenKeepsMostRecentFirstAndEvictsTheOldest) {
+  bleturner::Config c;
+  char evicted[18];
+  strcpy(c.peerAddr, kRemote);
+  bleturner::rememberChosen(c, kSecond, evicted);
+  EXPECT_STREQ(c.knownAddr[0], kRemote);
+  EXPECT_STREQ(evicted, "");
+  strcpy(c.peerAddr, kSecond);
+  bleturner::rememberChosen(c, kThird, evicted);
+  strcpy(c.peerAddr, kThird);
+  EXPECT_STREQ(c.knownAddr[0], kSecond);
+  EXPECT_STREQ(c.knownAddr[1], kRemote);
+  bleturner::rememberChosen(c, kRemote, evicted);  // re-pairing a remembered one: no duplicate
+  strcpy(c.peerAddr, kRemote);
+  EXPECT_STREQ(c.knownAddr[0], kThird);
+  EXPECT_STREQ(c.knownAddr[1], kSecond);
+  EXPECT_STREQ(c.knownAddr[2], "");
+  strcpy(c.knownAddr[2], "AA:BB:CC:DD:EE:04");  // full list
+  bleturner::rememberChosen(c, "AA:BB:CC:DD:EE:05", evicted);
+  EXPECT_STREQ(evicted, "AA:BB:CC:DD:EE:04");
+  EXPECT_STREQ(c.knownAddr[0], kRemote);
+}
+
+TEST(BlePolicy, OnlyWellFormedAddressesAreLoaded) {
+  EXPECT_TRUE(bleturner::wellFormedAddr("AA:BB:CC:dd:ee:01"));
+  for (const char* bad : {"", "AA:BB:CC:DD:EE", "AA:BB:CC:DD:EE:0G", "AA-BB-CC-DD-EE-01", "AA:BB:CC:DD:EE:011"}) {
+    EXPECT_FALSE(bleturner::wellFormedAddr(bad)) << bad;
+  }
+  EXPECT_FALSE(bleturner::wellFormedAddr(nullptr));
+}
+
+TEST_F(BlePageTurner, EitherRememberedRemoteReconnectsAndStrangersStillDoNot) {
+  strcpy(config.knownAddr[0], kSecond);
+  radio.bonds = {{kRemote, "Free3"}, {kSecond, "Kobo remote"}, {kStranger, "Free3"}};
+  bleturner::tick(reader());
+  ASSERT_TRUE(radio.running);
+  ASSERT_EQ(radio.bonds.size(), 2u);   // the stranger's bond is gone before the SDK can try it
+  EXPECT_TRUE(radio.armed.empty());     // no single-peer plan: the SDK tries each known bond
+  radio.link(kSecond, "Kobo remote");   // the remembered remote is the one switched on
+  bleturner::tick(reader());
+  press(bleturner::kUsageRight);
+  EXPECT_TRUE(bleturner::tick(reader()));
+  ASSERT_EQ(gDelivered.size(), 1u);
+  EXPECT_STREQ(config.peerAddr, kRemote);  // advertising never changes the choice
+  // A stranger that still manages to link is dropped before a key is read.
+  radio.connected = false;
+  bleturner::tick(reader());
+  radio.link(kStranger, "Free3");
+  press(bleturner::kUsageRight);
+  bleturner::tick(reader());
+  EXPECT_EQ(gDelivered.size(), 1u);
+  EXPECT_GE(radio.disconnects, 1);
+}
+
+TEST_F(BlePageTurner, ARememberedRemoteAloneUsesTheBoundedSinglePeerPlan) {
+  strcpy(config.knownAddr[0], kSecond);
+  radio.bonds = {{kSecond, "Kobo remote"}};  // the chosen remote's bond is gone, the other one is not
+  bleturner::tick(reader());
+  ASSERT_TRUE(radio.running);
+  EXPECT_EQ(radio.armed, kSecond);
+  EXPECT_NE(bleturner::status().why, bleturner::Why::BondMissing);
+}
+
+TEST_F(BlePageTurner, PairingASecondRemoteKeepsTheFirstAndCancellingAKnownOneKeepsIt) {
+  ASSERT_TRUE(bleturner::switchOn());
+  ASSERT_TRUE(bleturner::pair(kSecond, "Kobo remote"));
+  radio.bonds.push_back({kSecond, "Kobo remote"});
+  radio.link(kSecond, "Kobo remote");
+  ASSERT_TRUE(bleturner::service());
+  EXPECT_STREQ(config.peerAddr, kSecond);
+  EXPECT_STREQ(config.knownAddr[0], kRemote);
+  ASSERT_EQ(radio.bonds.size(), 2u);  // the first remote stays bonded
+  // Re-pairing the first one and giving up: it was paired here, so its bond is not forgotten.
+  ASSERT_TRUE(bleturner::pair(kRemote, "Free3"));
+  bleturner::cancelPairing();
+  EXPECT_EQ(radio.bonds.size(), 2u);
+  // Forget all clears the choice and the list.
+  ASSERT_TRUE(bleturner::forgetAll());
+  EXPECT_FALSE(bleturner::anyKnownRemote(config));
+  EXPECT_TRUE(radio.bonds.empty());
+}

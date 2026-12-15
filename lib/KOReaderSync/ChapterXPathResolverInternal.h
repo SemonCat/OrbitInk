@@ -24,6 +24,7 @@
 
 #include "Epub/VisibleText.h"
 #include "Epub/htmlEntities.h"
+#include "XPointerHead.h"
 
 namespace koxpath_detail {
 
@@ -124,8 +125,11 @@ struct ParsedXPointer {
 // Accepts /body/DocFragment[N]/body[/name[i]...][/text()[k]][.c]. Missing sibling or fragment
 // indices mean [1]; a bare "/text()" means text()[1]. Returns false for anything else, including paths deeper
 // than MAX_XPATH_DEPTH (callers fall back to the older paragraph/percentage mapping).
-inline bool parseXPointer(const std::string& xpath, ParsedXPointer& out) {
+inline bool parseXPointer(const std::string& raw, ParsedXPointer& out) {
   out = ParsedXPointer{};
+  // CREngine 20260812 indexed head ("/body[1]/DocFragment[N]/body[1]/...") -> plain head; a
+  // malformed head is rejected (XPointerHead.h).
+  const std::string xpath = xpointerhead::interpret(raw);
   static constexpr char kPrefix[] = "/body/DocFragment";
   const size_t prefixLen = sizeof(kPrefix) - 1;
   if (xpath.compare(0, prefixLen, kPrefix) != 0) return false;

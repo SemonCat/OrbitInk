@@ -103,6 +103,7 @@ add_subdirectory(wakeup_policy)
 add_subdirectory(ble_page_turner)
 add_subdirectory(vector_font_policy)
 add_subdirectory(embedded_font)
+add_subdirectory(screen_change_gate)
 
 # CrossPoint 2.1.0 lib/ImageOps (crosspoint-reader#4575): portable kernels, the C3 build with the
 # kernels off and on, and the S3 wrappers against C models of the PIE routines (host only; the
