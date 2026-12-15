@@ -24,6 +24,7 @@ FetchContent_MakeAvailable(ArduinoJson)
 # ---- BookOrbitSyncClient protocol --------------------------------------------------------------
 add_executable(BookOrbitClientProtocolTest
   BookOrbitClientProtocolTest.cpp
+  ${REPO_ROOT}/lib/KOReaderSync/BookOrbitSyncState.cpp
   ${REPO_ROOT}/lib/KOReaderSync/BookOrbitSyncClient.cpp
   ${REPO_ROOT}/lib/KOReaderSync/BookOrbitBookmarks.cpp
   ${REPO_ROOT}/lib/KOReaderSync/BookOrbitOwnerId.cpp

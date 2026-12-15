@@ -23,6 +23,7 @@
 #include "BookOrbitCredentialStore.h"
 #include "BookOrbitStats.h"
 #include "BookOrbitSyncClient.h"
+#include "BookOrbitSyncState.h"
 #include "KOSyncTransport.h"
 #include "Logging.h"
 
@@ -1252,4 +1253,81 @@ TEST_F(BookOrbitClientProtocolTest, MalformedUrlIsPermanentWithoutSendingAReques
   BookOrbitSyncClient::Capabilities caps;
   EXPECT_EQ(session.probeCapabilities(caps), BookOrbitSyncClient::BAD_REQUEST);
   EXPECT_TRUE(fake->requests.empty());
+}
+
+// ---- Stock BookOrbit 3.11 readback behaviour (observed on a local stock server) -----------------
+// The PUT answers 200 with our timestamp whether or not the shared position moved; only the
+// readback tells. These pin how each observed case is classified for the sync state indicator.
+namespace {
+constexpr int64_t kNow = 1791072000;
+BookOrbitProgress pushOf(const std::string& xpath, float pct, int64_t ts) {
+  BookOrbitProgress p;
+  p.document = DOC_HASH;
+  p.progress = xpath;
+  p.percentage = pct;
+  p.deviceId = DEVICE_ID;
+  p.timestamp = ts;
+  return p;
+}
+BookOrbitSyncState::Record classify(const BookOrbitProgress& sent, BookOrbitSyncClient::Error e,
+                                    const BookOrbitProgress& selected) {
+  BookOrbitSyncState::LocalSnapshot local;
+  local.has = true;
+  local.timestamp = static_cast<uint64_t>(sent.timestamp);
+  local.xpath = sent.progress;
+  const auto result = e == BookOrbitSyncClient::OK ? BookOrbitSyncState::PushResult::Confirmed
+                      : e == BookOrbitSyncClient::PROGRESS_NOT_CONFIRMED ? BookOrbitSyncState::PushResult::NotConfirmed
+                                                                        : BookOrbitSyncState::PushResult::Failed;
+  return BookOrbitSyncState::afterPush(std::string(32, 'a'), DOC_HASH, local, result, selected.progress,
+                                       selected.percentage, static_cast<uint64_t>(selected.timestamp));
+}
+}  // namespace
+
+TEST_F(BookOrbitClientProtocolTest, StockDropOfAStaleBehindPushIsNeverShownAsVerified) {
+  // Device B, 600 s old and behind: 200 + echoed timestamp, but GET still selects the newer record.
+  const auto sent = pushOf("/body/DocFragment[2]/body/p[1]/text()[1].0", 0.10f, kNow - 600);
+  Rig rig({{200, R"({"document":"0123456789abcdef0123456789abcdef","timestamp":1791071400})"},
+           {200, R"({"progress":"/body/DocFragment[2]/body/p[4]/text()[1].0","percentage":0.4,"timestamp":1791072000})"}});
+  BookOrbitProgress selected;
+  const auto e = rig.session.updateProgressAndVerify(sent, nullptr, &selected);
+  EXPECT_EQ(e, BookOrbitSyncClient::PROGRESS_NOT_CONFIRMED);
+  const auto r = classify(sent, e, selected);
+  EXPECT_EQ(r.state, BookOrbitSyncState::State::Pending);  // the remote is newer: pull it next
+  EXPECT_EQ(r.reason, BookOrbitSyncState::Reason::RemoteNewerStaged);
+  EXPECT_EQ(rig.fake->requests.size(), 2u);  // no second write
+}
+
+TEST_F(BookOrbitClientProtocolTest, StockOlderButFurtherRecordKeptOverADeliberateRereadIsAConflict) {
+  // Another device's 300 s old but further push was accepted; our newer reread is then dropped.
+  const auto sent = pushOf("/body/DocFragment[2]/body/p[2]/text()[1].0", 0.20f, kNow);
+  Rig rig({{200, R"({"timestamp":1791072000})"},
+           {200, R"({"progress":"/body/DocFragment[2]/body/p[9]/text()[1].0","percentage":0.6,"timestamp":1791071700})"}});
+  BookOrbitProgress selected;
+  const auto e = rig.session.updateProgressAndVerify(sent, nullptr, &selected);
+  const auto r = classify(sent, e, selected);
+  EXPECT_EQ(r.state, BookOrbitSyncState::State::Conflict);
+  EXPECT_EQ(r.remoteXpath, "/body/DocFragment[2]/body/p[9]/text()[1].0");  // recoverable
+  EXPECT_EQ(r.remoteTimestamp, 1791071700u);
+  EXPECT_EQ(r.local.timestamp, static_cast<uint64_t>(kNow));  // never restamped
+}
+
+TEST_F(BookOrbitClientProtocolTest, StockAcceptedRereadWithLaterXPathButLowerPercentageVerifies) {
+  // Same device, 30 s later origin, p[2].3 after p[2].0 even though the percentage is lower.
+  const auto sent = pushOf("/body/DocFragment[2]/body/p[2]/text()[1].3", 0.19f, kNow - 30);
+  Rig rig({{200, R"({"timestamp":1791071970})"},
+           {200, R"({"progress":"/body/DocFragment[2]/body/p[2]/text()[1].3","percentage":0.19,"timestamp":1791071970})"}});
+  BookOrbitProgress selected;
+  const auto e = rig.session.updateProgressAndVerify(sent, nullptr, &selected);
+  EXPECT_EQ(e, BookOrbitSyncClient::OK);
+  EXPECT_EQ(classify(sent, e, selected).state, BookOrbitSyncState::State::Verified);
+}
+
+TEST_F(BookOrbitClientProtocolTest, StockFirstReadbackFromTheWebRecordWithServerTimeVerifies) {
+  const auto sent = pushOf("/body/DocFragment[3]/body/div[1]/text()[1].12", 0.31f, kNow);
+  Rig rig({{200, R"({"timestamp":1791072000})"},
+           {200, R"({"progress":"/body/DocFragment[3]/body/div[1]/text()[1].12","percentage":0.31,"timestamp":1791072042,"device":"web","device_id":"bookorbit-web"})"}});
+  BookOrbitProgress selected;
+  const auto e = rig.session.updateProgressAndVerify(sent, nullptr, &selected);
+  EXPECT_EQ(e, BookOrbitSyncClient::OK);
+  EXPECT_EQ(classify(sent, e, selected).state, BookOrbitSyncState::State::Verified);
 }
