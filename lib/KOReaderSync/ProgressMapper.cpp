@@ -8,6 +8,7 @@
 #include <cstring>
 
 #include "ChapterXPathResolver.h"
+#include "XPointerHead.h"
 #include "Epub/Section.h"
 #include "Epub/htmlEntities.h"
 #include "Utf8.h"
@@ -801,7 +802,8 @@ std::optional<CrossPointPosition> ProgressMapper::fromRichPosition(const std::sh
   return result;
 }
 
-int ProgressMapper::targetSpine(const std::shared_ptr<Epub>& epub, const SavedProgressPosition& position) {
+int ProgressMapper::targetSpine(const std::shared_ptr<Epub>& epub, const SavedProgressPosition& raw) {
+  const SavedProgressPosition position{xpointerhead::interpret(raw.xpath), raw.percentage};
   const int fragment = parseIndex(position.xpath, "/body/DocFragment[");
   const int count = epub->getSpineItemsCount();
   if (fragment > 0 && fragment <= count) return fragment - 1;
@@ -812,7 +814,8 @@ int ProgressMapper::targetSpine(const std::shared_ptr<Epub>& epub, const SavedPr
   return std::max(0, count - 1);
 }
 
-bool ProgressMapper::isChapterStart(const std::shared_ptr<Epub>& epub, const SavedProgressPosition& position) {
+bool ProgressMapper::isChapterStart(const std::shared_ptr<Epub>& epub, const SavedProgressPosition& raw) {
+  const SavedProgressPosition position{xpointerhead::interpret(raw.xpath), raw.percentage};
   const int fragment = parseIndex(position.xpath, "/body/DocFragment[");
   if (fragment <= 0 || fragment > epub->getSpineItemsCount()) return false;
   switch (chapterStartShape(position.xpath)) {
@@ -826,10 +829,13 @@ bool ProgressMapper::isChapterStart(const std::shared_ptr<Epub>& epub, const Sav
   return false;
 }
 
-CrossPointPosition ProgressMapper::toCrossPoint(const std::shared_ptr<Epub>& epub, const SavedProgressPosition& koPos,
+CrossPointPosition ProgressMapper::toCrossPoint(const std::shared_ptr<Epub>& epub, const SavedProgressPosition& rawPos,
                                                 GfxRenderer& renderer, int currentSpineIndex,
                                                 int totalPagesInCurrentSpine, int fallbackTotalPages,
                                                 const ReaderRenderSpec* renderSpec) {
+  // Interpret the plain head of an indexed CREngine XPointer (XPointerHead.h); a malformed head
+  // maps by percentage. The caller's string (wire identity) is not modified.
+  const SavedProgressPosition koPos{xpointerhead::interpret(rawPos.xpath), rawPos.percentage};
   CrossPointPosition result{};
   const size_t bookSize = epub->getBookSize();
   if (bookSize == 0) return result;

@@ -4,6 +4,7 @@
 add_executable(ProgressMapperChapterSafeTest
   ProgressMapperChapterSafeTest.cpp
   VisibleAnchorRegressionTest.cpp
+  IndexedXPointerTest.cpp
   ${REPO_ROOT}/lib/KOReaderSync/ProgressMapper.cpp
   ${REPO_ROOT}/lib/KOReaderSync/ChapterXPathResolver.cpp
   ${REPO_ROOT}/lib/Utf8/Utf8.cpp
