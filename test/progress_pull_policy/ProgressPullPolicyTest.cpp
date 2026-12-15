@@ -70,6 +70,18 @@ TEST(ProgressPullPolicyTest, EqualTimestampUsesServerCanonicalPosition) {
   EXPECT_EQ(ProgressPullPolicy::decide(in), SyncAction::AlreadySynced);
 }
 
+TEST(ProgressPullPolicyTest, NewerServerEchoOfTheSamePositionIsNotPulledOrRestamped) {
+  DecisionInput in;
+  in.hasLocal = true;
+  in.localTimestamp = T1;
+  in.remoteState = RemoteState::Found;
+  in.remoteTimestamp = T3;  // shared web record carries server time
+  in.localSameAsRemote = true;
+  EXPECT_EQ(ProgressPullPolicy::decide(in), SyncAction::AlreadySynced);
+  in.localSameAsRemote = false;  // a genuinely different newer position still wins
+  EXPECT_EQ(ProgressPullPolicy::decide(in), SyncAction::PullRemote);
+}
+
 TEST(ProgressPullPolicyTest, DeferredNewestLowerPositionSuppressesStaleUpload) {
   DecisionInput in;
   in.hasLocal = true;

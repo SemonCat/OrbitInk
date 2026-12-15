@@ -461,7 +461,10 @@ TEST_F(BookOrbitClientProtocolTest, VerifiedPushRejectsReceiptOnlyAckWithDiffere
   // a concurrent newer reader; rejecting it must never force another PUT.
   Rig rig({{200, R"({"document":"0123456789abcdef0123456789abcdef","timestamp":1791072000})"},
            {200, R"({"progress":"/body/DocFragment[3]/body","percentage":0.3024,"timestamp":1791072001})"}});
-  EXPECT_EQ(rig.session.updateProgressAndVerify(local), BookOrbitSyncClient::PROGRESS_NOT_CONFIRMED);
+  BookOrbitProgress selected;
+  EXPECT_EQ(rig.session.updateProgressAndVerify(local, nullptr, &selected), BookOrbitSyncClient::PROGRESS_NOT_CONFIRMED);
+  EXPECT_EQ(selected.progress, "/body/DocFragment[3]/body");  // the fresh remote state, for classification
+  EXPECT_EQ(selected.timestamp, 1791072001);
   ASSERT_EQ(rig.fake->requests.size(), 2u);
   EXPECT_EQ(rig.fake->requests[0].method, "PUT");
   EXPECT_EQ(rig.fake->requests[1].method, "GET");
@@ -480,6 +483,10 @@ TEST_F(BookOrbitClientProtocolTest, VerifiedPushRequiresPositionPercentageAndOri
       {R"({"progress":"/body/DocFragment[2]/body/p[3]","percentage":0.25,"timestamp":1791071999})", BookOrbitSyncClient::PROGRESS_NOT_CONFIRMED},
       {R"({"progress":"/body/DocFragment[1]/body","percentage":0,"timestamp":1791072001,"device":"web","device_id":"bookorbit-web"})", BookOrbitSyncClient::PROGRESS_NOT_CONFIRMED},
       {"{}", BookOrbitSyncClient::PROGRESS_NOT_CONFIRMED},
+      // 3.11 can answer the first readback from the shared web record at server time.
+      {R"({"progress":"/body/DocFragment[2]/body/p[3]","percentage":0.25,"timestamp":1791072090,"device":"web","device_id":"bookorbit-web"})", BookOrbitSyncClient::OK},
+      {R"({"progress":"/body/DocFragment[2]/body/p[3]","percentage":0.25,"timestamp":1791071990,"device":"web","device_id":"bookorbit-web"})", BookOrbitSyncClient::PROGRESS_NOT_CONFIRMED},
+      {R"({"progress":"/body/DocFragment[2]/body/p[3]","percentage":0.25,"timestamp":1791072090,"device":"X4C","device_id":"other"})", BookOrbitSyncClient::PROGRESS_NOT_CONFIRMED},
   };
   for (const auto& [body, expected] : cases) {
     Rig rig({{200, "{}"}, {200, body}});
