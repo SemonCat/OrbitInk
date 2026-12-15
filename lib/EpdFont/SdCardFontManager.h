@@ -55,6 +55,20 @@ class SdCardFontManager {
   // Unload everything, unregister from renderer.
   void unloadAll(GfxRenderer& renderer);
 
+  // For a second manager sharing the renderer (the UI font, SdCardFontSystem): unload only the
+  // fonts THIS manager loaded. Unlike unloadAll() it leaves the renderer's fallback map and every
+  // other manager's SD-font registrations alone.
+  void unloadOwn(GfxRenderer& renderer);
+  // Re-register this manager's .cpfont objects with the renderer. Another manager's unloadAll()
+  // clears every SD-font registration (clearSdCardFonts), including these; the fonts themselves
+  // and their font-map entries survive, so registering them again is all that is needed.
+  void reregister(GfxRenderer& renderer) const;
+  // Unload every additively loaded size (loadFamilyExtraSize) and keep only the reader-size font.
+  // The caller re-points any fallback mapping that referred to them.
+  void unloadExtras(GfxRenderer& renderer);
+  // Every font id this manager has loaded, reader size first.
+  std::vector<int> fontIds() const;
+
   // Look up the font ID for the loaded family. Returns 0 if nothing loaded
   // or familyName doesn't match.
   int getFontId(const std::string& familyName) const;

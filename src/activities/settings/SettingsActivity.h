@@ -5,6 +5,7 @@
 #include <string>
 #include <vector>
 
+#include "ControlsGroups.h"
 #include "CrossPointSettings.h"
 #include "activities/Activity.h"
 #include "components/OptionPopup.h"
@@ -29,6 +30,12 @@ enum class SettingAction {
   RemapReaderFrontButtons,
   FileManager,
   BlePageTurner,
+  UiFont,
+  ControlsFront,
+  ControlsSide,
+  ControlsPower,
+  ControlsTouch,
+  About,
 };
 
 struct SettingInfo {
@@ -177,11 +184,20 @@ class SettingsActivity final : public Activity {
   void toggleCurrentSetting();
   void openSleepTimeoutPicker();
   void openDeviceNameEditor();
+  void openUiFontPicker();
+  void openControlsGroup(controls_groups::Group group);
   void rebuildSettingsLists();
+  // Root: the four tabs. Any other group: one Controls sub-page (CrossPoint 2.1 grouping), shown
+  // with the same geometry under a single tab naming it; Back returns to the Controls tab.
+  controls_groups::Group controlsGroup = controls_groups::Group::Root;
+  bool isGroupPage() const { return controlsGroup != controls_groups::Group::Root; }
+  const char* groupTitle() const;
 
  public:
-  explicit SettingsActivity(GfxRenderer& renderer, MappedInputManager& mappedInput)
-      : Activity("Settings", renderer, mappedInput) {}
+  explicit SettingsActivity(GfxRenderer& renderer, MappedInputManager& mappedInput,
+                            controls_groups::Group group = controls_groups::Group::Root)
+      : Activity(group == controls_groups::Group::Root ? "Settings" : "SettingsControls", renderer, mappedInput),
+        controlsGroup(group) {}
   void onEnter() override;
   void onExit() override;
   void loop() override;

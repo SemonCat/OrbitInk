@@ -273,6 +273,10 @@ class CrossPointSettings : public PersistableStore<CrossPointSettings> {
   uint8_t frontButtonLayout = BACK_CONFIRM_LEFT_RIGHT;
   uint8_t sideButtonLayout = PREV_NEXT;
   uint8_t frontButtonFollowOrientation = 0;
+  // CrossPoint 2.1: reverse the side page-turn buttons while the reader is rendered in a landscape
+  // orientation, so the button nearer the start of the line turns back. Opt-in (0) as upstream;
+  // portrait and inverted portrait are unchanged.
+  uint8_t sideButtonFollowOrientation = 0;
   // Front button remap (logical -> hardware)
   // Used by MappedInputManager to translate logical buttons into physical front buttons.
   uint8_t frontButtonBack = FRONT_HW_BACK;
@@ -354,6 +358,11 @@ class CrossPointSettings : public PersistableStore<CrossPointSettings> {
   uint8_t focusReadingEnabled = 0;
   // SD card font family name (empty = use built-in fontFamily)
   char sdFontFamilyName[32] = "";
+  // UI font family (CrossPoint 2.1 "UI font"): empty = default (the reader family's UI sizes when it
+  // covers CJK, else the embedded OrbitInk Kai on embedded images). A named family renders UI text the
+  // built-in UI fonts cannot draw (all zh-TW UI text). Kept when the family is absent so it comes back
+  // with the card; SdCardFontSystem::activeUiFontName() says what is actually in use.
+  char uiFontFamilyName[32] = "";
   // Dictionary folder name under /dictionaries (empty = no dictionary)
   char dictionaryName[32] = "";
   // User-settable device name shown to companion apps (currently: KOReader sync's "device"
