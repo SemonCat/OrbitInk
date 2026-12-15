@@ -264,8 +264,13 @@ only; dashboard rows are capped at six books.
   lists are allocated without exceptions. The library frees the job, ordinal lists and dashboard
   rows when they are idle.
 - **No silent loss of an unfinished batch.** Starting a new batch while one has work asks 取代未完成的
-  下載？ first, and the new job is staged beside the old one, so a failed creation keeps the old
-  job and its checkpoints.
+  下載？ first. Jobs live in two generation slots (`bulk/a/`, `bulk/b/`); a new job is written whole
+  into the slot the commit marker `bulk/active` does not name, and only then is the marker replaced
+  through AtomicFileReplace. That replacement is the single commit point, so a failure or power
+  loss at any step leaves the old or the new job complete, never neither and never a mix. An
+  unreadable marker blocks replacement until the batch is discarded explicitly. The flat layout of
+  earlier builds (files directly in `bulk/`, no marker) still loads, and a switch that the earlier
+  in-place scheme left half done (old cursor removed, `*.new` partly renamed) is finished on boot.
 - **Responsiveness.** A legacy migration or sidecar rebuild shows 正在更新本機書庫索引 (with a count)
   before it runs. Free space is read once per run while the margin lasts. A dashboard refresh
   aborted by a key press is retried on the next idle, up to 3 times per session.

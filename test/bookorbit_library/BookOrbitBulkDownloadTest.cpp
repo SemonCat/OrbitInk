@@ -418,10 +418,14 @@ TEST_F(BulkTest, AnotherAccountNeverSeesOrResumesTheJob) {
   EXPECT_FALSE(bob->exists());
   EXPECT_FALSE(bob->load());
   EXPECT_NE(bob->directory(), alice->directory());
-  // Even a job copied into bob's directory names alice as owner and does not load.
-  for (const auto& name : {"/job.bin", "/scope.bin", "/plan.cursor", "/progress.log"}) {
-    testStorage().files[bob->directory() + name] = testStorage().files[alice->directory() + name];
+  // Even a job (marker and slots) copied into bob's directory names alice as owner and does not load.
+  const std::string from = alice->directory() + "/", to = bob->directory() + "/";
+  std::vector<std::pair<std::string, std::vector<uint8_t>>> copies;
+  for (const auto& [path, bytes] : testStorage().files) {
+    if (path.rfind(from, 0) == 0) copies.emplace_back(to + path.substr(from.size()), bytes);
   }
+  ASSERT_FALSE(copies.empty());
+  for (auto& [path, bytes] : copies) testStorage().files[path] = bytes;
   EXPECT_FALSE(bob->load());
 }
 
@@ -532,17 +536,19 @@ TEST_F(BulkTest, AFailedCreateKeepsThePreviousJobAndItsCheckpoints) {
   Scope other;
   other.kind = ScopeKind::Collection;
   other.id = "3";
-  testStorage().failWritePaths.insert(j->jobPath() + ".new");
+  const std::string staging = j->slotDirectory(j->activeSlot() == 'a' ? 'b' : 'a');
+  testStorage().failWritePaths.insert(staging + "/job.bin");
   EXPECT_FALSE(job()->create(other, 2));
   testStorage().failWritePaths.clear();
   for (const auto& path : {j->jobPath(), j->logPath()}) EXPECT_EQ(testStorage().files[path], before.at(path)) << path;
   auto reloaded = job();
   ASSERT_TRUE(reloaded->load());
   EXPECT_EQ(reloaded->kind(), ScopeKind::Series);
+  ASSERT_EQ(reloaded->size(), 5u);
   EXPECT_EQ(reloaded->state(0), ItemState::Done);
   for (const auto& [path, unused] : testStorage().files) {
     (void)unused;
-    EXPECT_EQ(path.find(".new"), std::string::npos) << "staged files are cleaned up: " << path;
+    EXPECT_NE(path.rfind(staging + "/", 0), 0u) << "the abandoned staging slot is cleaned up: " << path;
   }
   ASSERT_TRUE(job()->create(other, 3)) << "an explicit replacement still works";
   auto replaced = job();
@@ -722,5 +728,308 @@ TEST_F(BulkTest, PlanningReleasesItsSeenSetAndAReplannedJobRebuildsIt) {
   EXPECT_EQ(j->size(), 0u);
   ASSERT_TRUE(j->load());
   EXPECT_EQ(j->size(), 25u);
+}
+// ---- Job switch: recoverable across failures and power loss (follow-up to aa0d06e) ----------
+
+// An unfinished Series job (5 books, book 0 Done) for alice, plus files the switch must never touch.
+class JobSwitchTest : public BulkTest {
+ protected:
+  void SetUp() override {
+    BulkTest::SetUp();
+    series(5);
+    auto j = job();
+    ASSERT_TRUE(j->create(seriesScope(), 1));
+    ASSERT_EQ(plan(*j, ports).status, PlanStatus::Complete);
+    ASSERT_TRUE(j->setState(0, ItemState::Done, 0));
+    other.kind = ScopeKind::Collection;
+    other.id = "3";
+    other.label = "Collection 3";
+    testStorage().files["/BookOrbit/unrelated.epub"] = bytesOf("user book");
+    testStorage().files[BookOrbitLocalState::cachePathFor("/BookOrbit/unrelated.epub") + "/progress.bin"] = bytesOf("p");
+    auto l = lib();
+    Entry e;
+    e.bookId = "777";
+    e.path = "/BookOrbit/unrelated.epub";
+    ASSERT_EQ(l->upsert(e), BookOrbitLibrary::Upsert::Ok);
+    unrelated = snapshotOutside(job()->directory());
+  }
+  // Every file outside `dir`: the library index, sidecars, EPUBs, reader caches, other accounts.
+  static std::map<std::string, std::vector<uint8_t>> snapshotOutside(const std::string& dir) {
+    std::map<std::string, std::vector<uint8_t>> out;
+    for (const auto& [path, bytes] : testStorage().files) {
+      if (path.rfind(dir + "/", 0) != 0) out[path] = bytes;
+    }
+    return out;
+  }
+  enum class Seen { Old, New, Missing, Mixed };
+  // A fresh boot: what does the card hold?
+  Seen reboot() {
+    auto j = job();
+    if (!j->exists() || !j->load()) return Seen::Missing;
+    if (j->kind() == ScopeKind::Series && j->size() == 5 && j->state(0) == ItemState::Done && j->planComplete())
+      return Seen::Old;
+    if (j->kind() == ScopeKind::Collection && j->size() == 0 && !j->planComplete() && j->label() == "Collection 3")
+      return Seen::New;
+    return Seen::Mixed;
+  }
+  void expectUnrelatedUntouched() {
+    EXPECT_EQ(snapshotOutside(job()->directory()), unrelated) << "the switch touched files outside the job";
+  }
+  size_t filesUnder(const std::string& dir) {
+    size_t n = 0;
+    for (const auto& [path, unused] : testStorage().files) n += path.rfind(dir + "/", 0) == 0 ? 1 : 0;
+    return n;
+  }
+  Scope other;
+  std::map<std::string, std::vector<uint8_t>> unrelated;
+};
+
+// Power loss before every single mutating operation of create(): every reboot finds a complete
+// job, the old one until the commit and the new one after it. Never missing, never mixed.
+TEST_F(JobSwitchTest, PowerLossAtEveryStepOfTheSwitchLeavesTheOldOrTheNewJob) {
+  const auto baseline = testStorage().files;
+  bool sawNew = false;
+  long step = 0;
+  for (;; ++step) {
+    testStorage().files = baseline;
+    testStorage().mutationsBeforePowerLoss = step;
+    bool finished = false;
+    try {
+      auto j = job();
+      finished = j->create(other, 2);
+    } catch (const SimulatedPowerLoss&) {
+    }
+    testStorage().mutationsBeforePowerLoss = -1;
+    const Seen seen = reboot();
+    ASSERT_NE(seen, Seen::Missing) << "power loss before mutation " << step;
+    ASSERT_NE(seen, Seen::Mixed) << "power loss before mutation " << step;
+    if (seen == Seen::New) sawNew = true;
+    if (sawNew) EXPECT_EQ(seen, Seen::New) << "once committed, never back to the old job (step " << step << ")";
+    expectUnrelatedUntouched();
+    // Restart and retry: a second create always completes and is the new job.
+    auto retry = job();
+    ASSERT_TRUE(retry->create(other, 3)) << step;
+    EXPECT_EQ(reboot(), Seen::New) << step;
+    if (finished) break;
+    ASSERT_LT(step, 400) << "create() never completed";
+  }
+  EXPECT_TRUE(sawNew);
+  EXPECT_GT(step, 10) << "the switch has many steps; each one was interrupted once";
+}
+
+// A failed rename at each point of the switch: create() reports failure and the old job is still
+// complete, or it reports success and the new job is. A retry without the fault then succeeds.
+TEST_F(JobSwitchTest, ARenameFailureAtEachPromotionBoundaryKeepsAWholeJobAndRetries) {
+  const auto baseline = testStorage().files;
+  int created = 0;
+  for (int at = 1; at <= 24; ++at) {
+    testStorage().files = baseline;
+    testStorage().renameCount = 0;
+    testStorage().failRenameAt = at;
+    const bool ok = job()->create(other, 2);
+    testStorage().failRenameAt = 0;
+    const Seen seen = reboot();
+    EXPECT_EQ(seen, ok ? Seen::New : Seen::Old) << "rename #" << at;
+    if (ok) created++;
+    ASSERT_TRUE(job()->create(other, 3)) << "retry after rename #" << at;
+    EXPECT_EQ(reboot(), Seen::New);
+    expectUnrelatedUntouched();
+  }
+  EXPECT_LT(created, 24) << "some rename failures must have been inside the switch";
+}
+
+TEST_F(JobSwitchTest, AMissingCursorInTheLiveSlotIsNeverReplacedByAGuess) {
+  auto j = job();
+  ASSERT_TRUE(j->load());
+  const std::string liveCursor = j->slotDirectory(j->activeSlot()) + "/plan.cursor";
+  testStorage().files.erase(liveCursor);
+  EXPECT_EQ(reboot(), Seen::Missing) << "a live slot without its cursor does not load";
+  // The marker still names that slot, so a new batch goes into the other one and commits.
+  ASSERT_TRUE(job()->create(other, 2));
+  EXPECT_EQ(reboot(), Seen::New);
+}
+
+TEST_F(JobSwitchTest, AnUnreadableMarkerBlocksReplacementUntilDiscard) {
+  auto j = job();
+  ASSERT_TRUE(j->load());
+  testStorage().files[j->markerPath()][10] ^= 0x5A;  // owner bytes no longer match / checksum fails
+  auto again = job();
+  EXPECT_TRUE(again->exists()) << "something is there: the UI asks before replacing";
+  EXPECT_FALSE(again->load());
+  EXPECT_FALSE(again->create(other, 2)) << "never replaced by guessing which slot is live";
+  EXPECT_EQ(filesUnder(again->slotDirectory('a')) + filesUnder(again->slotDirectory('b')), 4u)
+      << "the unreadable job's files are kept";
+  again->discard();  // explicit: the user chose to drop the batch
+  EXPECT_FALSE(job()->exists());
+  ASSERT_TRUE(job()->create(other, 3));
+  EXPECT_EQ(reboot(), Seen::New);
+  expectUnrelatedUntouched();
+}
+
+TEST_F(JobSwitchTest, AnInterruptedMarkerReplacementIsRecoveredOnBoot) {
+  auto k = job();
+  ASSERT_TRUE(k->load());
+  const std::string marker = k->markerPath();
+  const std::string oldSlot = k->slotDirectory(k->activeSlot());
+  const auto keep = testStorage().files;
+  ASSERT_TRUE(job()->create(other, 2));
+  const auto committed = testStorage().files[marker];
+  // Model power loss inside the marker's own replacement (live -> .bak done, tmp -> live not yet),
+  // before the old slot was cleaned: the old slot's files and the old marker as .bak are back.
+  for (const auto& [path, bytes] : keep) {
+    if (path.rfind(oldSlot + "/", 0) == 0) testStorage().files[path] = bytes;
+  }
+  testStorage().files.erase(marker);
+  testStorage().files[marker + ".bak"] = keep.at(marker);
+  testStorage().files[marker + ".tmp"] = committed;
+  EXPECT_EQ(reboot(), Seen::Old) << "a .bak with no live marker is the last committed one";
+  EXPECT_FALSE(testStorage().files.count(marker + ".tmp")) << "an unverified temp is never promoted";
+  ASSERT_TRUE(job()->create(other, 3)) << "and the switch can simply be retried";
+  EXPECT_EQ(reboot(), Seen::New);
+  expectUnrelatedUntouched();
+}
+
+// The flat layout of earlier builds (files directly in bulk/, no marker), made from the current job.
+void toFlatLayout(Job& probe) {
+  ASSERT_TRUE(probe.load());
+  const std::string slot = probe.slotDirectory(probe.activeSlot()) + "/";
+  const std::string flat = probe.directory() + "/";
+  std::vector<std::pair<std::string, std::vector<uint8_t>>> moved;
+  for (auto it = testStorage().files.begin(); it != testStorage().files.end();) {
+    if (it->first.rfind(slot, 0) == 0) {
+      moved.emplace_back(flat + it->first.substr(slot.size()), it->second);
+      it = testStorage().files.erase(it);
+    } else {
+      ++it;
+    }
+  }
+  testStorage().files.erase(probe.markerPath());
+  for (auto& [path, bytes] : moved) testStorage().files[path] = bytes;
+}
+
+TEST_F(JobSwitchTest, TheFlatLayoutOfEarlierBuildsStillLoadsAndMigratesSafely) {
+  {
+    auto probe = job();
+    toFlatLayout(*probe);
+  }
+  EXPECT_EQ(reboot(), Seen::Old) << "old format loadable";
+  auto loaded = job();
+  ASSERT_TRUE(loaded->load());
+  EXPECT_EQ(loaded->activeSlot(), 0);
+  ASSERT_TRUE(loaded->setState(1, ItemState::Done, 0)) << "and resumable in place";
+  ASSERT_TRUE(job()->load());
+  // Power loss at every step of the first switch away from the flat layout.
+  const auto baseline = testStorage().files;
+  bool done = false;
+  for (long step = 0; !done; ++step) {
+    testStorage().files = baseline;
+    testStorage().mutationsBeforePowerLoss = step;
+    try {
+      done = job()->create(other, 2);
+    } catch (const SimulatedPowerLoss&) {
+    }
+    testStorage().mutationsBeforePowerLoss = -1;
+    auto j = job();
+    ASSERT_TRUE(j->exists() && j->load()) << "step " << step;
+    const bool old = j->kind() == ScopeKind::Series && j->size() == 5 && j->state(1) == ItemState::Done;
+    const bool fresh = j->kind() == ScopeKind::Collection && j->size() == 0;
+    ASSERT_TRUE(old || fresh) << "step " << step;
+    if (done) EXPECT_TRUE(fresh);
+    ASSERT_LT(step, 400);
+  }
+  auto j = job();
+  ASSERT_TRUE(j->load());
+  EXPECT_NE(j->activeSlot(), 0) << "migrated to a slot";
+  EXPECT_FALSE(testStorage().files.count(j->directory() + "/job.bin")) << "the flat copy is cleaned";
+  expectUnrelatedUntouched();
+}
+
+// aa0d06e switched in place: old cursor removed, then each <name>.new renamed over its live file,
+// cursor last. Power lost in the middle left neither cursor; the staged job is the complete one.
+TEST_F(JobSwitchTest, ASwitchInterruptedByTheEarlierInPlaceSchemeIsFinishedOnBoot) {
+  // The new job, staged as aa0d06e did: <flat>/<name>.new.
+  ASSERT_TRUE(job()->create(other, 2));
+  std::map<std::string, std::vector<uint8_t>> staged;
+  {
+    auto j = job();
+    ASSERT_TRUE(j->load());
+    const std::string slot = j->slotDirectory(j->activeSlot()) + "/";
+    for (const auto& [path, bytes] : testStorage().files) {
+      if (path.rfind(slot, 0) == 0) staged[path.substr(slot.size())] = bytes;
+    }
+  }
+  SetUp();  // back to the old Series job
+  auto probe = job();
+  toFlatLayout(*probe);
+  const std::string flat = probe->directory() + "/";
+  // Interrupted after: cursor removed, job.bin renamed, progress.log removed (not yet renamed).
+  testStorage().files.erase(flat + "plan.cursor");
+  testStorage().files[flat + "job.bin"] = staged.at("job.bin");
+  testStorage().files.erase(flat + "progress.log");
+  testStorage().files[flat + "progress.log.new"] = staged.at("progress.log");
+  testStorage().files[flat + "scope.bin.new"] = staged.at("scope.bin");
+  testStorage().files[flat + "plan.cursor.new"] = staged.at("plan.cursor");
+  EXPECT_EQ(reboot(), Seen::New) << "the only complete job is the staged one: finished, not lost";
+  for (const char* name : {"job.bin.new", "progress.log.new", "scope.bin.new", "plan.cursor.new"}) {
+    EXPECT_FALSE(testStorage().files.count(flat + name)) << name;
+  }
+}
+
+TEST_F(JobSwitchTest, StagedFilesBesideALiveFlatCursorAreAnInterruptedStagingAndAreDropped) {
+  auto probe = job();
+  toFlatLayout(*probe);
+  const std::string flat = probe->directory() + "/";
+  testStorage().files[flat + "job.bin.new"] = bytesOf("partial");
+  testStorage().files[flat + "plan.cursor.new"] = bytesOf("partial");
+  EXPECT_EQ(reboot(), Seen::Old);
+  EXPECT_FALSE(testStorage().files.count(flat + "job.bin.new"));
+}
+
+TEST_F(JobSwitchTest, AnotherAccountsJobIsUntouchedByThisAccountsInterruptedSwitch) {
+  auto bob = job("bob");
+  Scope bobScope = seriesScope();
+  bobScope.label = "bob";
+  ASSERT_TRUE(bob->create(bobScope, 1));
+  const std::string bobDir = bob->directory() + "/";
+  std::map<std::string, std::vector<uint8_t>> bobFiles;
+  for (const auto& [path, bytes] : testStorage().files) {
+    if (path.rfind(bobDir, 0) == 0) bobFiles[path] = bytes;
+  }
+  const auto baseline = testStorage().files;
+  for (long step = 0; step < 40; ++step) {
+    testStorage().files = baseline;
+    testStorage().mutationsBeforePowerLoss = step;
+    try {
+      job()->create(other, 2);
+    } catch (const SimulatedPowerLoss&) {
+    }
+    testStorage().mutationsBeforePowerLoss = -1;
+    for (const auto& [path, bytes] : bobFiles) ASSERT_EQ(testStorage().files[path], bytes) << step << " " << path;
+  }
+  auto reloaded = job("bob");
+  ASSERT_TRUE(reloaded->load());
+  EXPECT_EQ(reloaded->label(), "bob");
+}
+
+TEST_F(JobSwitchTest, RepeatedFailedAndSuccessfulSwitchesStayWithinTwoGenerations) {
+  const std::string dir = job()->directory();
+  for (int round = 0; round < 12; ++round) {
+    testStorage().renameCount = 0;
+    testStorage().failRenameAt = round % 3 == 0 ? 2 : 0;  // every third switch fails mid-commit
+    Scope s = other;
+    s.label = "round " + std::to_string(round);
+    job()->create(s, static_cast<uint32_t>(round));
+    testStorage().failRenameAt = 0;
+    auto j = job();
+    ASSERT_TRUE(j->exists() && j->load()) << round;
+  }
+  // At most two slots of four files, the marker, and no staging or flat leftovers.
+  EXPECT_LE(filesUnder(dir), 9u);
+  for (const auto& [path, unused] : testStorage().files) {
+    if (path.rfind(dir + "/", 0) != 0) continue;
+    EXPECT_EQ(path.find(".new"), std::string::npos) << path;
+    EXPECT_EQ(path.find(".tmp"), std::string::npos) << path;
+  }
+  expectUnrelatedUntouched();
 }
 }  // namespace

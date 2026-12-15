@@ -118,17 +118,34 @@ class Job {
   Summary summary() const;
 
   const std::string& directory() const { return dir_; }
+  // Paths of the active job (after exists()/load()/create() resolved which one that is).
   const std::string& jobPath() const { return jobPath_; }
   const std::string& logPath() const { return logPath_; }
+  // Exposed for tests: the commit marker and the two generation slots ('a', 'b').
+  const std::string& markerPath() const { return markerPath_; }
+  std::string slotDirectory(char slot) const { return dir_ + "/" + slot; }
+  char activeSlot() const { return slot_; }  // 'a', 'b', or 0 for the legacy flat layout / no job
 
  private:
+  // Which job is live. A job is written whole into the slot directory the marker does NOT name;
+  // only then is the marker replaced (AtomicFileReplace), which is the single commit point. The
+  // flat layout of earlier builds (files directly in bulk/) is the job while no marker exists.
+  enum class Resolve : uint8_t { None, Legacy, Slot, Unreadable };
+  Resolve resolve();
+  void usePaths(const std::string& base);
+  bool writeMarker(char slot, uint32_t generation);
+  void removeJobFiles(const std::string& base);  // the four files and their .tmp/.bak/.new
+  void recoverLegacySwitch();                    // finishes an interrupted pre-slot switch
   bool saveCursor(const std::string& path);
   bool writeScopeFile(const std::string& path, const Scope& scope);
-  void removeStaged();
   bool trackSeen(const std::string& bookId);  // false on OOM
 
   BookOrbitOwnerId owner_;
-  std::string dir_, jobPath_, cursorPath_, logPath_, scopePath_;
+  std::string dir_, jobPath_, cursorPath_, logPath_, scopePath_, markerPath_;
+  char slot_ = 0;
+  uint32_t generation_ = 0;
+  Resolve resolved_ = Resolve::None;
+  bool resolvedOnce_ = false;
   std::string label_, cursor_;
   ScopeKind kind_ = ScopeKind::Selection;
   uint32_t createdAt_ = 0;

@@ -108,10 +108,117 @@ Client::ManifestQuery toQuery(const Scope& scope) {
 Job::Job(const BookOrbitOwnerId& owner, const BookOrbitSha256Fn sha256) : owner_(owner) {
   if (owner_.isZero()) return;
   dir_ = BookOrbitLibrary::ownerDirectory(owner_, sha256) + "/bulk";
-  jobPath_ = dir_ + "/job.bin";
-  cursorPath_ = dir_ + "/plan.cursor";
-  logPath_ = dir_ + "/progress.log";
-  scopePath_ = dir_ + "/scope.bin";
+  markerPath_ = dir_ + "/active";
+  usePaths(dir_);
+}
+
+void Job::usePaths(const std::string& base) {
+  jobPath_ = base + "/job.bin";
+  cursorPath_ = base + "/plan.cursor";
+  logPath_ = base + "/progress.log";
+  scopePath_ = base + "/scope.bin";
+}
+
+// ---- Generations and the commit marker ----------------------------------------------------------
+//
+// bulk/active   "BOBA", version 1, owner (16), slot 'a'|'b', generation (u32 LE), checksum: 27 bytes
+// bulk/a/, bulk/b/  one complete job each (job.bin, progress.log, scope.bin, plan.cursor)
+//
+// create() writes the new job whole into the slot the marker does not name, then replaces the
+// marker through AtomicFileReplace (tmp -> verify -> live->bak -> tmp->live -> drop bak, with
+// recovery before every read). That replacement is the only commit point: at every instant the
+// marker names a complete job, the old one or the new one, and nothing of the live job is touched
+// before it. Earlier builds kept the job directly in bulk/; with no marker that flat job is live.
+
+namespace {
+constexpr uint8_t MARKER_MAGIC[4] = {'B', 'O', 'B', 'A'};
+constexpr size_t MARKER_BYTES = 4 + 1 + BookOrbitOwnerId::BYTES + 1 + 4 + 1;
+const char* const JOB_FILES[] = {"/job.bin", "/progress.log", "/scope.bin", "/plan.cursor"};
+uint8_t markerCheck(const std::string& bytes, const size_t n) {
+  uint8_t sum = 0x6B;
+  for (size_t i = 0; i < n; ++i) sum = static_cast<uint8_t>((sum << 1 | sum >> 7) ^ static_cast<uint8_t>(bytes[i]));
+  return sum;
+}
+}  // namespace
+
+bool Job::writeMarker(const char slot, const uint32_t generation) {
+  std::string bytes = ownerPrefix(MARKER_MAGIC, owner_);
+  bytes.push_back(slot);
+  for (int i = 0; i < 4; i++) bytes.push_back(static_cast<char>((generation >> (8 * i)) & 0xFF));
+  bytes.push_back(static_cast<char>(markerCheck(bytes, bytes.size())));
+  return bytes.size() == MARKER_BYTES && writeAtomic(markerPath_, bytes);
+}
+
+void Job::removeJobFiles(const std::string& base) {
+  for (const char* name : JOB_FILES) {
+    const std::string path = base + name;
+    for (const std::string& p : {path, path + STAGED}) {
+      Storage.remove(p.c_str());
+      Storage.remove(AtomicFileReplace::tmpPath(p).c_str());
+      Storage.remove(AtomicFileReplace::bakPath(p).c_str());
+    }
+  }
+}
+
+// An earlier build (aa0d06e) switched jobs in place: it removed the old cursor, then renamed each
+// staged <name>.new over its live file, the cursor last. If that was interrupted after the old
+// cursor was gone, the staged job is the only complete one, so the switch is finished here.
+// Staged files beside a live cursor are an interrupted staging and are dropped (the old job wins).
+void Job::recoverLegacySwitch() {
+  const std::string cursor = dir_ + "/plan.cursor";
+  const std::string cursorNew = cursor + STAGED;
+  const bool haveCursor = Storage.exists(cursor.c_str());
+  if (!haveCursor && Storage.exists(cursorNew.c_str())) {
+    for (const char* name : {"/job.bin", "/progress.log", "/scope.bin"}) {
+      const std::string live = dir_ + name;
+      const std::string staged = live + STAGED;
+      if (!Storage.exists(staged.c_str())) continue;  // already renamed before the interruption
+      Storage.remove(live.c_str());
+      if (!Storage.rename(staged.c_str(), live.c_str())) return;  // retried on the next resolve
+    }
+    if (Storage.rename(cursorNew.c_str(), cursor.c_str())) LOG_INF(MODULE, "Finished an interrupted job switch");
+    return;
+  }
+  if (haveCursor) {
+    for (const char* name : JOB_FILES) {
+      const std::string staged = dir_ + name + STAGED;
+      Storage.remove(staged.c_str());
+      Storage.remove(AtomicFileReplace::tmpPath(staged).c_str());
+      Storage.remove(AtomicFileReplace::bakPath(staged).c_str());
+    }
+  }
+}
+
+Job::Resolve Job::resolve() {
+  slot_ = 0;
+  generation_ = 0;
+  usePaths(dir_);
+  if (!enabled()) return resolved_ = Resolve::None;
+  // A marker that cannot be recovered or read is never guessed around: nothing loads, and
+  // nothing is replaced, until the user discards the batch.
+  if (!AtomicFileReplace::recover(MODULE, markerPath_)) return resolved_ = Resolve::Unreadable;
+  const HalStorage::PathStatus status = Storage.probePath(markerPath_.c_str());
+  if (status == HalStorage::PathStatus::Error) return resolved_ = Resolve::Unreadable;
+  if (status == HalStorage::PathStatus::Present) {
+    std::string bytes;
+    const std::string prefix = ownerPrefix(MARKER_MAGIC, owner_);
+    if (!readAll(markerPath_, bytes, 64) || bytes.size() != MARKER_BYTES ||
+        bytes.compare(0, prefix.size(), prefix) != 0 ||
+        static_cast<uint8_t>(bytes[MARKER_BYTES - 1]) != markerCheck(bytes, MARKER_BYTES - 1)) {
+      return resolved_ = Resolve::Unreadable;
+    }
+    const char slot = bytes[prefix.size()];
+    if (slot != 'a' && slot != 'b') return resolved_ = Resolve::Unreadable;
+    slot_ = slot;
+    for (int i = 0; i < 4; i++) {
+      generation_ |= static_cast<uint32_t>(static_cast<uint8_t>(bytes[prefix.size() + 1 + i])) << (8 * i);
+    }
+    usePaths(slotDirectory(slot));
+    return resolved_ = Resolve::Slot;
+  }
+  recoverLegacySwitch();
+  const bool legacy = Storage.exists(cursorPath_.c_str()) && Storage.exists(jobPath_.c_str());
+  return resolved_ = legacy ? Resolve::Legacy : Resolve::None;
 }
 
 Client::ManifestQuery Job::query() const {
@@ -127,25 +234,24 @@ void Job::releaseMemory() {
   seen_.release();
 }
 
+// Explicit discard. The flat job goes first (so it can never come back as the live job once the
+// marker is gone), then the marker, then both slots.
 void Job::discard() {
-  for (const std::string* p : {&jobPath_, &cursorPath_, &logPath_, &scopePath_}) {
-    Storage.remove(p->c_str());
-    Storage.remove(AtomicFileReplace::tmpPath(*p).c_str());
-    Storage.remove(AtomicFileReplace::bakPath(*p).c_str());
+  if (enabled()) {
+    removeJobFiles(dir_);
+    Storage.remove(markerPath_.c_str());
+    Storage.remove(AtomicFileReplace::tmpPath(markerPath_).c_str());
+    Storage.remove(AtomicFileReplace::bakPath(markerPath_).c_str());
+    removeJobFiles(slotDirectory('a'));
+    removeJobFiles(slotDirectory('b'));
   }
-  removeStaged();
+  slot_ = 0;
+  generation_ = 0;
+  usePaths(dir_);
+  resolved_ = Resolve::None;
   releaseMemory();
   cursor_.clear();
   planComplete_ = planTruncated_ = false;
-}
-
-void Job::removeStaged() {
-  for (const std::string* p : {&jobPath_, &cursorPath_, &logPath_, &scopePath_}) {
-    const std::string staged = *p + STAGED;
-    Storage.remove(staged.c_str());
-    Storage.remove(AtomicFileReplace::tmpPath(staged).c_str());
-    Storage.remove(AtomicFileReplace::bakPath(staged).c_str());
-  }
 }
 
 bool Job::trackSeen(const std::string& bookId) {
@@ -190,13 +296,22 @@ bool Job::create(const Scope& scope, const uint32_t now) {
   if (!enabled() || (scope.kind == ScopeKind::Selection && (scope.ids.empty() || scope.ids.size() > Client::MAX_MANIFEST_IDS))) {
     return false;
   }
+  const Resolve current = resolve();
+  if (current == Resolve::Unreadable) {
+    LOG_ERR(MODULE, "The current bulk job cannot be read; not replacing it");
+    return false;
+  }
+  const char oldSlot = slot_;
+  const uint32_t oldGeneration = generation_;
+  const char target = oldSlot == 'a' ? 'b' : 'a';
+  const std::string base = slotDirectory(target);
   Storage.ensureDirectoryExists("/.crosspoint/bookorbit");
   Storage.ensureDirectoryExists(dir_.substr(0, dir_.rfind('/')).c_str());
   Storage.ensureDirectoryExists(dir_.c_str());
-  removeStaged();  // leftovers of an interrupted create
-  // 1. Stage every new file under <name>.new. Nothing of the current job is touched yet.
-  const std::string jobNew = jobPath_ + STAGED, logNew = logPath_ + STAGED;
-  const std::string scopeNew = scopePath_ + STAGED, cursorNew = cursorPath_ + STAGED;
+  Storage.ensureDirectoryExists(base.c_str());
+  // 1. The target slot is never the live job: clear what an abandoned attempt left there, then
+  //    write the whole new job into it. The live job (a slot or the flat layout) is not touched.
+  removeJobFiles(base);
   std::string label = scope.label;
   uint8_t header[JOB_HEADER_BYTES] = {};
   const std::string prefix = ownerPrefix(JOB_MAGIC, owner_);
@@ -214,44 +329,37 @@ bool Job::create(const Scope& scope, const uint32_t now) {
   bool ok = false;
   {
     HalFile out;
-    if (Storage.openFileForWrite(MODULE, jobNew, out)) {
+    if (Storage.openFileForWrite(MODULE, base + "/job.bin", out)) {
       ok = out.write(header, sizeof(header)) == sizeof(header);
       ok = out.close() && ok;
     }
   }
   if (ok) {
     HalFile log;
-    ok = Storage.openFileForWrite(MODULE, logNew, log) && log.close();
+    ok = Storage.openFileForWrite(MODULE, base + "/progress.log", log) && log.close();
   }
-  ok = ok && writeScopeFile(scopeNew, scope) && saveCursor(cursorNew);
+  ok = ok && writeScopeFile(base + "/scope.bin", scope) && saveCursor(base + "/plan.cursor");
+  // 2. Commit: the marker names the new slot. This is the only switch point.
+  if (ok && !writeMarker(target, oldGeneration + 1)) {
+    ok = false;
+    LOG_ERR(MODULE, "Could not commit the new bulk job; keeping the current one");
+  }
   if (!ok) {
-    removeStaged();
     cursor_ = savedCursor;
     planComplete_ = savedComplete;
     planTruncated_ = savedTruncated;
+    // Drop the staged slot only when the marker on the card really does not name it.
+    if (resolve() != Resolve::Slot || slot_ != target) removeJobFiles(base);
+    resolve();
     return false;
   }
-  // 2. Switch. The old job stops loading the moment its cursor file is gone; the new cursor is
-  // renamed in last, so an interruption leaves no job rather than a mixed one.
-  if (Storage.exists(cursorPath_.c_str()) && !Storage.remove(cursorPath_.c_str())) {
-    removeStaged();
-    cursor_ = savedCursor;
-    planComplete_ = savedComplete;
-    planTruncated_ = savedTruncated;
-    return false;
-  }
-  for (const auto& pair : {std::make_pair(&jobNew, &jobPath_), std::make_pair(&logNew, &logPath_),
-                           std::make_pair(&scopeNew, &scopePath_), std::make_pair(&cursorNew, &cursorPath_)}) {
-    const std::string& live = *pair.second;
-    Storage.remove(live.c_str());
-    Storage.remove(AtomicFileReplace::tmpPath(live).c_str());
-    Storage.remove(AtomicFileReplace::bakPath(live).c_str());
-    if (!Storage.rename(pair.first->c_str(), live.c_str())) {
-      LOG_ERR(MODULE, "Could not switch to the new bulk job");
-      removeStaged();
-      return false;
-    }
-  }
+  slot_ = target;
+  generation_ = oldGeneration + 1;
+  resolved_ = Resolve::Slot;
+  usePaths(base);
+  // 3. Best effort: the replaced generation is no longer reachable. An interruption here only
+  //    leaves files that the next create() into that slot clears first.
+  removeJobFiles(oldSlot == 0 ? dir_ : slotDirectory(oldSlot));
   scope_ = scope;
   kind_ = scope.kind;
   label_ = std::string(label, 0, n);
@@ -260,11 +368,18 @@ bool Job::create(const Scope& scope, const uint32_t now) {
   return true;
 }
 
-bool Job::exists() { return enabled() && Storage.exists(cursorPath_.c_str()) && Storage.exists(jobPath_.c_str()); }
+bool Job::exists() {
+  const Resolve r = resolve();
+  if (r == Resolve::Unreadable) return true;  // something is there: never treated as "no job"
+  if (r == Resolve::None) return false;
+  return Storage.exists(cursorPath_.c_str()) && Storage.exists(jobPath_.c_str());
+}
 
 bool Job::load() {
   releaseMemory();
   if (!enabled()) return false;
+  const Resolve r = resolve();
+  if (r == Resolve::None || r == Resolve::Unreadable) return false;
   // Scope and cursor first: both must name this owner, or the job is not ours to resume.
   std::string bytes;
   const std::string scopePrefix = ownerPrefix(SCOPE_MAGIC, owner_);

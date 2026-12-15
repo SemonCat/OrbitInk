@@ -34,11 +34,24 @@ class Print {
   virtual size_t write(const uint8_t*, size_t) { return 0; }
 };
 
+// Thrown by the stub when a test's power-loss budget runs out: the operation that would have
+// been next never happens, and the in-memory card keeps exactly what was written before it.
+struct SimulatedPowerLoss {};
+
 // The whole in-memory filesystem, plus injectable failure switches so error paths are testable.
 struct TestStorageState {
   std::map<std::string, std::vector<uint8_t>> files;
   bool failWrites = false;     // every write() reports a short write
   std::set<std::string> failWritePaths;  // write() to these exact paths reports a short write
+  // Power loss after this many more mutating operations (write, rename, remove, open-for-write);
+  // -1 = never. Each mutating call counts one.
+  long mutationsBeforePowerLoss = -1;
+  long mutations = 0;
+  void mutating() {
+    mutations++;
+    if (mutationsBeforePowerLoss == 0) throw SimulatedPowerLoss{};
+    if (mutationsBeforePowerLoss > 0) mutationsBeforePowerLoss--;
+  }
   bool failOpenWrite = false;  // openFileForWrite/open-for-write returns a closed handle
   bool failOpenRead = false;   // openFileForRead fails even though the file exists
   // Paths whose tri-state probe must report an I/O error rather than present/absent. This models
@@ -84,6 +97,8 @@ struct TestStorageState {
     files.clear();
     failWrites = false;
     failWritePaths.clear();
+    mutationsBeforePowerLoss = -1;
+    mutations = 0;
     failOpenWrite = false;
     failOpenRead = false;
     failPathProbes.clear();
@@ -192,6 +207,7 @@ class HalFile : public Print {
   }
 
   size_t write(const void* buf, size_t count) {
+    if (open_ && writable_) testStorage().mutating();
     if (!open_ || !writable_ || testStorage().failWrites || testStorage().failWritePaths.count(path_) != 0) return 0;
     auto& bytes = testStorage().files[path_];
     if (pos_ + count > bytes.size()) bytes.resize(pos_ + count);
@@ -262,12 +278,14 @@ class HalStorage {
   }
 
   bool remove(const char* path) {
+    testStorage().mutating();
     if (testStorage().failRemoves) return false;
     return testStorage().files.erase(path) != 0;
   }
 
   bool rename(const char* oldPath, const char* newPath) {
     auto& state = testStorage();
+    state.mutating();
     state.renameCount++;
     if (state.failRenames) return false;
     if (state.failRenameAt != 0 && state.renameCount == state.failRenameAt) return false;
@@ -281,6 +299,7 @@ class HalStorage {
 
   HalFile open(const char* path, oflag_t oflag) {
     const bool writable = (oflag & O_WRONLY) != 0;
+    if (writable) testStorage().mutating();
     if (writable && testStorage().failOpenWrite) return HalFile{};
     if (!writable && !exists(path)) return HalFile{};
     if (writable && !exists(path) && (oflag & O_CREAT) == 0) return HalFile{};
@@ -311,6 +330,7 @@ class HalStorage {
   }
 
   bool openFileForWrite(const char*, const std::string& path, HalFile& file) {
+    testStorage().mutating();
     if (testStorage().failOpenWrite) return false;
     file = HalFile{path, true, false};
     return true;
