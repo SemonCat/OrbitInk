@@ -112,8 +112,12 @@ void OtaUpdateActivity::onEnter() {
   // Turn on WiFi immediately
   LOG_DBG("OTA", "Turning on WiFi...");
   // Bluetooth page turner off first: the radio and Wi-Fi never run together.
-  if (!pageturner::prepareForWifi()) LOG_ERR("BLE", "Radio still stopping as Wi-Fi starts");
-  WiFi.mode(WIFI_STA);
+  // WifiSelection starts Wi-Fi only once the radio is off, and reports it if it is not.
+  if (!pageturner::prepareForWifi()) {
+    LOG_ERR("BLE", "Radio did not stop; Wi-Fi left to WifiSelection");
+  } else {
+    WiFi.mode(WIFI_STA);
+  }
 
   // Launch WiFi selection subactivity
   LOG_DBG("OTA", "Launching WifiSelectionActivity...");

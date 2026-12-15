@@ -14,6 +14,7 @@
 #include <activities/reader/EpubReaderUtils.h>
 
 #include <cstring>
+#include <filesystem>
 #include <fstream>
 #include <limits>
 #include <sstream>
@@ -1028,4 +1029,35 @@ TEST(SyncRepairSource, FirstOpenIsNotAnEventAndTheReturningRestartRunsTheOpenSyn
   EXPECT_NE(fn.find("if (!deepSleepInProgress)"), std::string::npos);
   const std::string am = read("/src/activities/ActivityManager.cpp");
   EXPECT_LT(am.find("if (!pendingReaderSyncPath.empty()) {"), am.find("currentActivity->onEnter();\n\n      // onEnter may request"));
+}
+
+// Review 4ed173d: every Wi-Fi start in the firmware sits behind a successful
+// pageturner::prepareForWifi(); a radio that did not stop never shares the antenna and heap.
+// Each WiFi.mode(STA/AP) / softAP / begin is preceded, in its own function, by
+// `if (!pageturner::prepareForWifi()) {` whose block returns, or it is in that if's `else`.
+TEST(SyncRepairSource, NoWifiStartFollowsABluetoothStopTimeout) {
+  namespace fs = std::filesystem;
+  size_t sites = 0;
+  for (const auto& entry : fs::recursive_directory_iterator(std::string(REPO_ROOT) + "/src")) {
+    if (!entry.is_regular_file() || entry.path().extension() != ".cpp") continue;
+    std::ifstream file(entry.path());
+    std::stringstream buffer;
+    buffer << file.rdbuf();
+    const std::string src = buffer.str();
+    EXPECT_EQ(src.find("Radio still stopping as Wi-Fi starts"), std::string::npos) << entry.path();
+    for (const char* start : {"WiFi.mode(WIFI_STA)", "WiFi.mode(WIFI_AP)"}) {
+      for (size_t at = src.find(start); at != std::string::npos; at = src.find(start, at + 1)) {
+        ++sites;
+        const size_t fn = src.rfind("\n}\n", at);
+        const size_t guard = src.rfind("if (!pageturner::prepareForWifi()) {", at);
+        ASSERT_NE(guard, std::string::npos) << entry.path() << " @" << at;
+        EXPECT_TRUE(fn == std::string::npos || guard > fn) << entry.path() << ": guard is in another function";
+        const std::string between = src.substr(guard, at - guard);
+        const bool returns = between.find("return") != std::string::npos;
+        const bool inElse = between.find("} else {") != std::string::npos;
+        EXPECT_TRUE(returns || inElse) << entry.path() << ": Wi-Fi starts after a failed BLE stop\n" << between;
+      }
+    }
+  }
+  EXPECT_GE(sites, 7u);
 }

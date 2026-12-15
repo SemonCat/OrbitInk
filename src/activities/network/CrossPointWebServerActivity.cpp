@@ -145,9 +145,13 @@ void CrossPointWebServerActivity::onNetworkModeSelected(const NetworkMode mode) 
   if (mode == NetworkMode::JOIN_NETWORK) {
     // STA mode - launch WiFi selection
     LOG_DBG("WEBACT", "Turning on WiFi (STA mode)...");
-    // Bluetooth page turner off first: the radio and Wi-Fi never run together.
-    if (!pageturner::prepareForWifi()) LOG_ERR("BLE", "Radio still stopping as Wi-Fi starts");
-    WiFi.mode(WIFI_STA);
+    // Bluetooth page turner off first: the radio and Wi-Fi never run together. WifiSelection
+    // starts Wi-Fi itself only after the radio is off, and reports it if it is not.
+    if (!pageturner::prepareForWifi()) {
+      LOG_ERR("BLE", "Radio did not stop; Wi-Fi left to WifiSelection");
+    } else {
+      WiFi.mode(WIFI_STA);
+    }
 
     state = WebServerActivityState::WIFI_SELECTION;
     LOG_DBG("WEBACT", "Launching WifiSelectionActivity...");
@@ -193,8 +197,14 @@ void CrossPointWebServerActivity::startAccessPoint() {
   LOG_DBG("WEBACT", "Free heap before AP start: %d bytes", ESP.getFreeHeap());
 
   // Configure and start the AP
-  // Bluetooth page turner off first: the radio and Wi-Fi never run together.
-  if (!pageturner::prepareForWifi()) LOG_ERR("BLE", "Radio still stopping as Wi-Fi starts");
+  // Bluetooth page turner off first: the radio and Wi-Fi never run together. Never start the
+  // access point beside a radio that has not stopped: back to the mode choice instead.
+  if (!pageturner::prepareForWifi()) {
+    LOG_ERR("BLE", "Radio did not stop; access point not started");
+    state = WebServerActivityState::MODE_SELECTION;
+    launchModeSelection();
+    return;
+  }
   WiFi.mode(WIFI_AP);
   delay(100);
 

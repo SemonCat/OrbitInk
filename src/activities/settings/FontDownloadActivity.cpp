@@ -27,8 +27,12 @@ FontDownloadActivity::FontDownloadActivity(GfxRenderer& renderer, MappedInputMan
 void FontDownloadActivity::onEnter() {
   Activity::onEnter();
   // Bluetooth page turner off first: the radio and Wi-Fi never run together.
-  if (!pageturner::prepareForWifi()) LOG_ERR("BLE", "Radio still stopping as Wi-Fi starts");
-  WiFi.mode(WIFI_STA);
+  // WifiSelection starts Wi-Fi only once the radio is off, and reports it if it is not.
+  if (!pageturner::prepareForWifi()) {
+    LOG_ERR("BLE", "Radio did not stop; Wi-Fi left to WifiSelection");
+  } else {
+    WiFi.mode(WIFI_STA);
+  }
   startActivityForResult(std::make_unique<WifiSelectionActivity>(renderer, mappedInput),
                          [this](const ActivityResult& result) { onWifiSelectionComplete(!result.isCancelled); });
 }
