@@ -94,6 +94,20 @@ under the MIT License:
 The seven-step line spacing, paragraph indent policy, table column plan and TTC face view are
 OrbitInk's own.
 
+The CrossPoint 2.1 UX selection ports or adapts the following from CrossPoint 2.1.0
+(https://github.com/crosspoint-reader/crosspoint-reader, tag 2.1.0, commit
+67cd59b8ee37008f0d766fd36ee4be4cebf0fb50), Copyright (c) 2025 CrossPoint Reader organization, licensed
+under the MIT License (docs/crosspoint-2.1-ux.md):
+  - the Display -> UI font picker ("Default" first, families carrying every UI size, a failed load
+    keeps the previous font) and its uiFontFamilyName setting, served here by OrbitInk's CJK UI
+    fallback (src/SdCardFontSystem.cpp, src/util/UiFontPolicy.h);
+  - the Controls grouping into Front buttons / Side buttons / Power button / Taps and gestures
+    (src/activities/settings/ControlsGroups.h) and the opt-in "Orient Side Buttons" landscape swap
+    (src/util/SideButtonOrientation.h);
+  - the "Go to %" numeric keypad layout and digit rules (src/activities/reader/PercentKeypad.h);
+  - the About screen's SD size/used/free rows and their byte formatting (src/util/SdSpaceText.h).
+Rendering, button handling, the zh-TW strings and the resource limits are OrbitInk's own.
+
 Third-party components linked into these builds keep their own terms (license texts ship with each
 component's sources and are collected into release bundles):
   - NimBLE-Arduino 2.5.1 (https://github.com/h2zero/NimBLE-Arduino), Apache License 2.0:
