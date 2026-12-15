@@ -595,3 +595,42 @@ TEST_F(SyncRepair, SyncStateRefusesUnsafeIdsAndForeignOrDamagedFiles) {
   ASSERT_TRUE(BookOrbitSyncStateStore::load("/cache", kOwnerA, kDoc1, out));
   EXPECT_EQ(out.state, State::Verified);
 }
+
+TEST_F(SyncRepair, PreviousAccountsLocalEventIsForeignToTheNewAccountAcrossABA) {
+  using BookOrbitSyncState::ClaimDecision;
+  const auto pending = eventAt(1800000000);  // read under A, push failed offline
+  EXPECT_EQ(BookOrbitSyncStateStore::claimLocal("/cache", kOwnerA, pending), ClaimDecision::Take);
+  EXPECT_EQ(BookOrbitSyncStateStore::claimLocal("/cache", kOwnerA, pending), ClaimDecision::Own);
+  // Switch to B: the automatic retry sees A's event and must not upload it.
+  EXPECT_EQ(BookOrbitSyncStateStore::claimLocal("/cache", kOwnerB, pending), ClaimDecision::Foreign);
+  EXPECT_EQ(BookOrbitSyncStateStore::claimLocal("/cache", kOwnerB, pending), ClaimDecision::Foreign);  // not stolen
+  // Back to A: still A's.
+  EXPECT_EQ(BookOrbitSyncStateStore::claimLocal("/cache", kOwnerA, pending), ClaimDecision::Own);
+  // B reads on: a new event, B's own; A now sees it as foreign.
+  const auto readOn = eventAt(1800000300);
+  EXPECT_EQ(BookOrbitSyncStateStore::claimLocal("/cache", kOwnerB, readOn), ClaimDecision::Take);
+  EXPECT_EQ(BookOrbitSyncStateStore::claimLocal("/cache", kOwnerA, readOn), ClaimDecision::Foreign);
+  // No account configured or unsafe owner: never claims, never blocks.
+  EXPECT_EQ(BookOrbitSyncStateStore::claimLocal("/cache", "", readOn), ClaimDecision::Own);
+  EXPECT_EQ(BookOrbitSyncStateStore::claimLocal("/cache", "../x", readOn), ClaimDecision::Own);
+  // A damaged claim file counts as absent (the current account takes the event).
+  HalStorage::registerTestFile("/cache/bosync_claim.json", {'{', 'x'});
+  EXPECT_EQ(BookOrbitSyncStateStore::claimLocal("/cache", kOwnerA, readOn), ClaimDecision::Take);
+}
+
+TEST(SyncReaderContract, ForeignLocalEventsAreHeldBeforeEveryBookOrbitUpload) {
+  std::ifstream file(std::string(REPO_ROOT) + "/src/util/BookOrbitAutoSync.cpp");
+  const std::string src((std::istreambuf_iterator<char>(file)), {});
+  for (const char* fn : {"ProgressSyncRetry::Outcome synchronizeProgress(", "SyncNowResult syncNow("}) {
+    const size_t start = src.find(fn);
+    ASSERT_NE(start, std::string::npos) << fn;
+    const std::string body = src.substr(start, src.find("\n}\n", start) - start);
+    const size_t gate = body.find("note.foreign");
+    const size_t push = body.find("updateProgressAndVerify(toPush");
+    ASSERT_NE(gate, std::string::npos) << fn;
+    ASSERT_NE(push, std::string::npos) << fn;
+    EXPECT_LT(gate, push) << fn;
+    EXPECT_NE(body.find("!note.foreign"), std::string::npos) << fn;  // reset-advance push gated too
+    EXPECT_NE(body.find("remoteCandidate.owner = note.owner"), std::string::npos) << fn;
+  }
+}

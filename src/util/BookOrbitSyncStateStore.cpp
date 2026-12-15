@@ -27,27 +27,19 @@ std::string pathFor(const std::string& cachePath, const std::string& owner, cons
 }
 }  // namespace
 
-bool load(const std::string& cachePath, const std::string& owner, const std::string& document,
-          BookOrbitSyncState::Record& out) {
-  const std::string path = pathFor(cachePath, owner, document);
+namespace {
+bool readRecord(const std::string& path, BookOrbitSyncState::Record& out) {
   if (path.empty() || !AtomicFileReplace::recover("BOState", path)) return false;
   HalFile file;
   if (!Storage.openFileForRead("BOState", path, file) || file.size() > 4096) return false;
   std::string json(file.size(), '\0');
-  const int read = file.read(json.data(), json.size());
-  if (read != static_cast<int>(json.size())) return false;
-  // A record is only ever valid in its own partition (a copied or damaged file is ignored).
-  return BookOrbitSyncState::decode(json, out) && out.owner == owner && out.document == document;
+  if (file.read(json.data(), json.size()) != static_cast<int>(json.size())) return false;
+  return BookOrbitSyncState::decode(json, out);
 }
 
-bool save(const std::string& cachePath, const BookOrbitSyncState::Record& record) {
-  const std::string path = pathFor(cachePath, record.owner, record.document);
-  if (path.empty()) return false;  // no configured account or no valid document identity
-  BookOrbitSyncState::Record existing;
-  const bool hasExisting = load(cachePath, record.owner, record.document, existing);
-  if (!BookOrbitSyncState::shouldReplace(hasExisting ? &existing : nullptr, record)) return true;
+bool writeRecord(const std::string& path, const BookOrbitSyncState::Record& record) {
   const std::string json = BookOrbitSyncState::encode(record);
-  if (!AtomicFileReplace::recover("BOState", path)) return false;
+  if (path.empty() || !AtomicFileReplace::recover("BOState", path)) return false;
   HalFile file;
   if (!Storage.openFileForWrite("BOState", AtomicFileReplace::tmpPath(path), file)) return false;
   const bool written = file.write(reinterpret_cast<const uint8_t*>(json.data()), json.size()) == json.size();
@@ -57,6 +49,39 @@ bool save(const std::string& cachePath, const BookOrbitSyncState::Record& record
     return false;
   }
   return AtomicFileReplace::promote("BOState", path);
+}
+}  // namespace
+
+BookOrbitSyncState::ClaimDecision claimLocal(const std::string& cachePath, const std::string& owner,
+                                             const BookOrbitSyncState::LocalSnapshot& local) {
+  using BookOrbitSyncState::ClaimDecision;
+  if (!local.has || !isHexId(owner, 32) || cachePath.empty()) return ClaimDecision::Own;
+  const std::string path = cachePath + "/bosync_claim.json";
+  BookOrbitSyncState::Record claim;
+  const bool has = readRecord(path, claim) && isHexId(claim.owner, 32);
+  const ClaimDecision decision = BookOrbitSyncState::claimFor(has ? &claim : nullptr, owner, local);
+  if (decision == ClaimDecision::Take) {
+    BookOrbitSyncState::Record next;
+    next.owner = owner;
+    next.local = BookOrbitSyncState::eventIdentity(local);
+    writeRecord(path, next);  // best effort: an unpersisted claim only weakens a later check
+  }
+  return decision;
+}
+
+bool load(const std::string& cachePath, const std::string& owner, const std::string& document,
+          BookOrbitSyncState::Record& out) {
+  // A record is only ever valid in its own partition (a copied or damaged file is ignored).
+  return readRecord(pathFor(cachePath, owner, document), out) && out.owner == owner && out.document == document;
+}
+
+bool save(const std::string& cachePath, const BookOrbitSyncState::Record& record) {
+  const std::string path = pathFor(cachePath, record.owner, record.document);
+  if (path.empty()) return false;  // no configured account or no valid document identity
+  BookOrbitSyncState::Record existing;
+  const bool hasExisting = load(cachePath, record.owner, record.document, existing);
+  if (!BookOrbitSyncState::shouldReplace(hasExisting ? &existing : nullptr, record)) return true;
+  return writeRecord(path, record);
 }
 
 BookOrbitSyncState::LocalSnapshot readLocal(const std::string& cachePath) {

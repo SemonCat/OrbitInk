@@ -22,6 +22,7 @@ enum class Reason : uint8_t {
   ServerKeptOther = 4,      // PUT accepted but readback selected an older/other position
   ReadbackUnavailable = 5,  // PUT sent, readback failed: unknown, retried
   ChronologyUnknown = 6,    // local or remote time not trustworthy: held, never guessed
+  AccountChanged = 7,       // local event was first synced under another account: never pushed here
 };
 
 // The saved local reading record (progress.bin + its resolved XPointer).
@@ -120,6 +121,23 @@ inline bool shouldReplace(const Record* existing, const Record& next) {
     return existing->state != State::Verified && existing->state != State::Conflict;
   }
   return true;
+}
+
+// Which account a local reading event belongs to. The first account whose transaction sees an
+// event claims it (stored per book, event identity only); another account later sees the same
+// event as Foreign and must not upload it with its own credentials -- not even on an automatic
+// retry of a push that failed under the first account. A new reading event is claimed afresh.
+enum class ClaimDecision : uint8_t { Take, Own, Foreign };
+
+inline LocalSnapshot eventIdentity(const LocalSnapshot& local) {
+  LocalSnapshot id = local;
+  id.xpath.clear();  // the anchor is derived and may be recomputed; the event is time + page
+  return id;
+}
+
+inline ClaimDecision claimFor(const Record* claim, const std::string& owner, const LocalSnapshot& local) {
+  if (!claim || !sameLocal(claim->local, eventIdentity(local))) return ClaimDecision::Take;
+  return claim->owner == owner ? ClaimDecision::Own : ClaimDecision::Foreign;
 }
 
 const char* stateName(State state);

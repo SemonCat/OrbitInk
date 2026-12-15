@@ -57,7 +57,7 @@ bool decode(const std::string& json, Record& out) {
   if (json.size() > 4096 || deserializeJson(doc, json) || doc["v"] != RECORD_VERSION) return false;
   const uint8_t state = doc["state"] | 0xFF;
   const uint8_t reason = doc["reason"] | 0xFF;
-  if (state > static_cast<uint8_t>(State::Conflict) || reason > static_cast<uint8_t>(Reason::ChronologyUnknown)) {
+  if (state > static_cast<uint8_t>(State::Conflict) || reason > static_cast<uint8_t>(Reason::AccountChanged)) {
     return false;
   }
   out.owner = doc["owner"] | "";

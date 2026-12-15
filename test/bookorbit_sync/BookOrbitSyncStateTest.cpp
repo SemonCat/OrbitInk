@@ -98,3 +98,40 @@ TEST(BookOrbitSyncState, CodecRoundTripsAndRejectsDamage) {
   EXPECT_FALSE(decode(R"({"v":1,"owner":"a","doc":"x","state":9,"reason":0})", back));
   EXPECT_FALSE(decode(R"({"v":2,"owner":"a","doc":"x","state":0,"reason":0})", back));
 }
+
+TEST(BookOrbitSyncState, LocalEventBelongsToTheFirstAccountThatSawIt) {
+  const std::string ownerB(32, 'b');
+  const auto event = local(T, "/body/DocFragment[2]/body/p[2]/text()[1].3");
+  EXPECT_EQ(claimFor(nullptr, kOwner, event), ClaimDecision::Take);
+  Record claim;
+  claim.owner = kOwner;
+  claim.local = eventIdentity(event);
+  EXPECT_EQ(claimFor(&claim, kOwner, event), ClaimDecision::Own);
+  // A recomputed anchor (cache rebuilt) is the same event.
+  EXPECT_EQ(claimFor(&claim, kOwner, local(T, "/body/DocFragment[2]/body/p[2]")), ClaimDecision::Own);
+  // Another account sees A's pending event: never uploaded with B's credentials.
+  EXPECT_EQ(claimFor(&claim, ownerB, event), ClaimDecision::Foreign);
+  // A deliberate reread or any new reading event under B is B's own.
+  EXPECT_EQ(claimFor(&claim, ownerB, local(T + 30, event.xpath, 1)), ClaimDecision::Take);
+  // Untimed (legacy) events are distinguished by page.
+  auto legacy = local(0, "", 4);
+  legacy.legacy = true;
+  claim.local = eventIdentity(legacy);
+  EXPECT_EQ(claimFor(&claim, ownerB, legacy), ClaimDecision::Foreign);
+  auto moved = legacy;
+  moved.page = 5;
+  EXPECT_EQ(claimFor(&claim, ownerB, moved), ClaimDecision::Take);
+}
+
+TEST(BookOrbitSyncState, AccountChangedReasonRoundTrips) {
+  Record r;
+  r.owner = kOwner;
+  r.document = kDoc;
+  r.state = State::Conflict;
+  r.reason = Reason::AccountChanged;
+  r.local = local(T, "/x");
+  Record back;
+  ASSERT_TRUE(decode(encode(r), back));
+  EXPECT_EQ(back.reason, Reason::AccountChanged);
+  EXPECT_EQ(effective(&back, kOwner, kDoc, r.local), State::Conflict);
+}

@@ -51,6 +51,7 @@ enum class SyncNowResult {
   PUSHED,           // Local was further ahead; remote was updated from it.
   CHRONOLOGY_UNAVAILABLE,  // No safe timestamp comparison was possible; progress was preserved.
   CONFLICT,         // Server kept a different position for this local event; both were preserved.
+  ACCOUNT_HELD,     // Local position was first synced under another BookOrbit account; not uploaded.
   LOCAL_LOAD_FAILED  // Could not load/build the EPUB cache needed to compare positions.
 };
 

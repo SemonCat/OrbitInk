@@ -72,6 +72,10 @@ void BookOrbitManualSyncActivity::render(RenderLock&&) {
         renderer.drawCenteredText(UI_10_FONT_ID, top, tr(STR_BOOKORBIT_SYNC_CONFLICT), true, EpdFontFamily::BOLD);
         renderer.drawCenteredText(UI_10_FONT_ID, top + height + 10, tr(STR_BOOKORBIT_SYNC_CONFLICT_DETAIL));
         break;
+      case Result::ACCOUNT_HELD:
+        renderer.drawCenteredText(UI_10_FONT_ID, top, tr(STR_BOOKORBIT_STATE_CONFLICT), true, EpdFontFamily::BOLD);
+        renderer.drawCenteredText(UI_10_FONT_ID, top + height + 10, tr(STR_BOOKORBIT_SYNC_ACCOUNT_HELD));
+        break;
       case Result::CHRONOLOGY_UNAVAILABLE:
         renderer.drawCenteredText(UI_10_FONT_ID, top, tr(STR_SYNC_FAILED_MSG), true, EpdFontFamily::BOLD);
         renderer.drawCenteredText(UI_10_FONT_ID, top + height + 10, errorDetail.c_str());

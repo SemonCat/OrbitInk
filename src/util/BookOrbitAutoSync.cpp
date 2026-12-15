@@ -107,6 +107,9 @@ struct SyncStateNote {
   std::string owner;
   std::string document;
   BookOrbitSyncState::LocalSnapshot local;
+  // The local event was claimed by another account (BookOrbitSyncState::claimFor): it is never
+  // uploaded under this account, on any trigger. Pulls of this account's newer remote still run.
+  bool foreign = false;
 
   bool usable() const { return !cachePath.empty() && !owner.empty() && local.has; }
   void save(const BookOrbitSyncState::Record& record) const {
@@ -160,10 +163,16 @@ SyncStateNote makeNote(const Epub& epub, const std::string& document, bool hasLo
   note.local.page = static_cast<uint16_t>(page);
   note.local.pages = static_cast<uint16_t>(pages);
   note.local.xpath = xpath;
+  if (note.usable()) {
+    note.foreign = BookOrbitSyncStateStore::claimLocal(note.cachePath, note.owner, note.local) ==
+                   BookOrbitSyncState::ClaimDecision::Foreign;
+    // Recorded before any network so an offline attempt cannot later show it as merely pending.
+    if (note.foreign) note.state(BookOrbitSyncState::State::Conflict, BookOrbitSyncState::Reason::AccountChanged);
+  }
   return note;
 }
 
-enum class StandingResetResult { NotApplicable, Completed, HoldUnknown, RequestFailed, PersistenceFailed };
+enum class StandingResetResult { NotApplicable, Completed, HoldUnknown, AccountHeld, RequestFailed, PersistenceFailed };
 
 // BookOrbit represents one outstanding web reset as a fresh-timestamp start record on every GET.
 // Once we have durably applied that start, handle the server's two-step convergence handshake
@@ -171,7 +180,8 @@ enum class StandingResetResult { NotApplicable, Completed, HoldUnknown, RequestF
 StandingResetResult handleStandingReset(BookOrbitSyncClient::Session& session, const BookOrbitProgress& remote,
                                         const std::string& path, const std::string& document, bool hasLocal,
                                         uint64_t localTimestamp, const SavedProgressPosition& local,
-                                        BookOrbitSyncClient::Error& error, bool& pushedLocal) {
+                                        BookOrbitSyncClient::Error& error, bool& pushedLocal,
+                                        bool mayPushLocal) {
   error = BookOrbitSyncClient::OK;
   pushedLocal = false;
   const bool marked = resetMarkerMatches(path, document);
@@ -204,6 +214,7 @@ StandingResetResult handleStandingReset(BookOrbitSyncClient::Session& session, c
 
   if (decision.holdUnknown || local.xpath.empty()) return StandingResetResult::HoldUnknown;
   if (!decision.pushAdvance) return StandingResetResult::Completed;
+  if (!mayPushLocal) return StandingResetResult::AccountHeld;  // another account's reading event
 
   BookOrbitProgress advance = makeProgress(local.xpath, local.percentage, localTimestamp);
   error = session.updateProgressAndVerify(advance, userRequestedAbort);
@@ -379,7 +390,8 @@ ProgressSyncRetry::Outcome synchronizeProgress(const std::string& epubPath, GfxR
     BookOrbitSyncClient::Error resetError = BookOrbitSyncClient::OK;
     bool pushedAfterReset = false;
     const StandingResetResult resetResult = handleStandingReset(session, remote, epubPath, hash, hasLocal,
-                                                                localTimestamp, saved, resetError, pushedAfterReset);
+                                                                localTimestamp, saved, resetError, pushedAfterReset,
+                                                                !note.foreign);
     if (resetResult != StandingResetResult::NotApplicable) {
       drainStats(session, epubPath, after);
       disconnectWifi();
@@ -391,6 +403,7 @@ ProgressSyncRetry::Outcome synchronizeProgress(const std::string& epubPath, GfxR
         note.state(State::Conflict, Reason::ChronologyUnknown, &remote);
         return finish(Outcome::NoRetry);
       }
+      if (resetResult == StandingResetResult::AccountHeld) return finish(Outcome::NoRetry);
       if (resetResult == StandingResetResult::RequestFailed) {
         return finish(ProgressSyncRetry::classify<BookOrbitSyncClient>(resetError, session.lastHttpCode()));
       }
@@ -409,6 +422,7 @@ ProgressSyncRetry::Outcome synchronizeProgress(const std::string& epubPath, GfxR
     remoteCandidate.percentage = remote.percentage;
     remoteCandidate.timestamp = static_cast<uint64_t>(remote.timestamp);
     remoteCandidate.bookOrbitReset = remote.isWebReset();
+    remoteCandidate.owner = note.owner;
   }
   const bool localSameRemote = hasLocal && validRemote && saved.xpath == remote.progress;
   const bool localSameDeferred = hasLocal && hasDeferred && !deferred.xpath.empty() && saved.xpath == deferred.xpath;
@@ -449,6 +463,15 @@ ProgressSyncRetry::Outcome synchronizeProgress(const std::string& epubPath, GfxR
     drainStats(session, epubPath, after);
     disconnectWifi();
     return finish(Outcome::Confirmed);
+  }
+
+  // Never upload another account's reading event with these credentials, and never re-arm a
+  // retry for it: only a new reading event (claimed by this account) is pushed.
+  if (note.foreign) {
+    LOG_INF("BOAuto", "Sync: local position belongs to a previous BookOrbit account; not uploading");
+    drainStats(session, epubPath, after);
+    disconnectWifi();
+    return finish(Outcome::NoRetry);
   }
 
   // Fresh remote state was just fetched: if it is the very record the server kept against this
@@ -591,7 +614,8 @@ SyncNowResult syncNow(const std::string& epubPath, GfxRenderer& renderer, std::s
       BookOrbitSyncClient::Error resetError = BookOrbitSyncClient::OK;
       bool pushedAfterReset = false;
       const StandingResetResult resetResult = handleStandingReset(session, remote, epubPath, hash, hasLocal,
-                                                                  localTimestamp, saved, resetError, pushedAfterReset);
+                                                                  localTimestamp, saved, resetError, pushedAfterReset,
+                                                                !note.foreign);
       if (resetResult != StandingResetResult::NotApplicable) {
         if (resetResult == StandingResetResult::RequestFailed) {
           disconnectWifi();
@@ -607,6 +631,10 @@ SyncNowResult syncNow(const std::string& epubPath, GfxRenderer& renderer, std::s
           disconnectWifi();
           errorDetail = "Progress timestamp unavailable; local position was preserved";
           return SyncNowResult::CHRONOLOGY_UNAVAILABLE;
+        }
+        if (resetResult == StandingResetResult::AccountHeld) {
+          disconnectWifi();
+          return SyncNowResult::ACCOUNT_HELD;
         }
         if (pushedAfterReset) note.state(State::Verified);
         ProgressSyncRetry::confirm(ProgressSyncRetry::Provider::BookOrbit, epubPath);
@@ -630,6 +658,7 @@ SyncNowResult syncNow(const std::string& epubPath, GfxRenderer& renderer, std::s
       remoteCandidate.percentage = remote.percentage;
       remoteCandidate.timestamp = static_cast<uint64_t>(remote.timestamp);
       remoteCandidate.bookOrbitReset = remote.isWebReset();
+      remoteCandidate.owner = note.owner;
     }
     const auto action =
         hasLocal && localLegacy
@@ -649,6 +678,10 @@ SyncNowResult syncNow(const std::string& epubPath, GfxRenderer& renderer, std::s
       note.state(State::Pending, Reason::RemoteNewerStaged, &remote);
       result = SyncNowResult::PULLED;
       applyDeferred = true;
+    } else if (action == ProgressPullPolicy::SyncAction::PushLocal && note.foreign) {
+      drainStats(session, epubPath, AfterProgress::Full);
+      disconnectWifi();
+      return SyncNowResult::ACCOUNT_HELD;
     } else if (action == ProgressPullPolicy::SyncAction::PushLocal && validRemote && note.repeatSuppressed(remote)) {
       // Fresh remote is the same record the server kept against this local event last time.
       drainStats(session, epubPath, AfterProgress::Full);

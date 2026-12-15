@@ -17,6 +17,12 @@ bool load(const std::string& cachePath, const std::string& owner, const std::str
 bool save(const std::string& cachePath, const BookOrbitSyncState::Record& record);
 // progress.bin as a snapshot (xpath left empty: sameLocal() then compares the event only).
 BookOrbitSyncState::LocalSnapshot readLocal(const std::string& cachePath);
+// Claim the book's current local reading event for `owner` (see BookOrbitSyncState::claimFor).
+// Persisted at <epub cache>/bosync_claim.json; written only when the event changes. Foreign means
+// the event belongs to another account and must not be pushed with this account's credentials.
+// An unreadable claim file counts as absent; an invalid owner never claims (returns Own).
+BookOrbitSyncState::ClaimDecision claimLocal(const std::string& cachePath, const std::string& owner,
+                                             const BookOrbitSyncState::LocalSnapshot& local);
 // State to display for this book now.
 BookOrbitSyncState::State current(const std::string& cachePath, const std::string& document);
 }  // namespace BookOrbitSyncStateStore
