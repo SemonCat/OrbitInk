@@ -19,7 +19,9 @@ namespace {
 // v5: v4 could hold a ratio fallback cached for a page of an incomplete chapter (stock 3.11 S1:
 //     0.207 -> .../p[9]/text()[1].119 instead of the page start); such anchors are no longer
 //     cached, and v4 entries are recomputed.
-constexpr int POSITION_CACHE_VERSION = 5;
+// v6: v5 could hold a ratio cached for an image-only page of a partial section (or a finished
+//     one whose paragraph LUT had no entry); recomputed.
+constexpr int POSITION_CACHE_VERSION = 6;
 
 constexpr char PAGE_START_MAGIC[4] = {'P', 'G', 'S', '1'};
 constexpr size_t PAGE_START_BYTES = 4 + 2 + 2 + 2 + 8 + 4 + 1;
@@ -205,36 +207,30 @@ SavedProgressPosition resolve(const std::shared_ptr<Epub>& epub, CrossPointPosit
     pageStartKnown = true;
   } else if (sectionFile && position.pageNumber > 0) {
     const auto cachedPages = sectionmetadata::pageCount(sectionFile);
-    if (!cachedPages) {
-      // (3) A suspended build (PARTIAL_VERSION): its LUT is exact for every watermark page; its page
-      // count is the watermark, so the saved (estimated) count is not compared with it.
-      if (const auto entry =
-              sectionmetadata::visibleTextEntryForPage(sectionFile, static_cast<uint16_t>(position.pageNumber))) {
-        pageStartKnown = true;
-        if ((*entry & visibletext::NO_TEXT_FLAG) == 0) {
-          position.visibleTextOffset = *entry;
-          position.hasVisibleTextOffset = true;
-        }
-      } else {
-        cacheable = false;
-      }
-    } else if (*cachedPages == position.totalPages) {
-      pageStartKnown = true;
-      // Same layout as the saved page: its LUT start offset is exact. Text-less (image-only)
-      // pages fall back to the paragraph anchor below.
+    // (2) a finished section with the saved count, or (3) a suspended build (PARTIAL_VERSION),
+    // whose LUT is exact for its watermark pages and whose count is never compared with the
+    // saved estimate. Both read the same way: the page's text start, or for a page without text
+    // (a full-page image) the paragraph that page follows. Only one of those is a known page
+    // start; without either the anchor is an estimate and is not cached.
+    const bool partial = !cachedPages && sectionmetadata::currentLayout(sectionFile, /*allowPartial=*/true);
+    if (partial || (cachedPages && *cachedPages == position.totalPages)) {
       const auto entry = sectionmetadata::visibleTextEntryForPage(sectionFile, static_cast<uint16_t>(position.pageNumber));
       if (entry && (*entry & visibletext::NO_TEXT_FLAG) == 0) {
         position.visibleTextOffset = *entry;
         position.hasVisibleTextOffset = true;
+        pageStartKnown = true;
       } else if (!entry) {
-        cacheable = false;  // I/O failure or truncated LUT: retry rather than persist a coarse anchor
+        cacheable = false;  // I/O failure, truncated LUT or past a partial's watermark: retry later
       }
       if (const auto paragraph = sectionmetadata::paragraphIndexForPage(sectionFile, position.pageNumber - 1)) {
         position.paragraphIndex = *paragraph;
         position.hasParagraphIndex = *paragraph > 0;
+        if (*paragraph > 0 && entry) pageStartKnown = true;  // an image page's own paragraph anchor
       } else {
         cacheable = false;  // Retry incomplete/transient LUT reads rather than persisting a coarse anchor.
       }
+    } else if (!cachedPages) {
+      cacheable = false;  // neither a finished nor a current partial layout
     }
   }
   // A ratio/paragraph estimate for a page whose start is unknown is never cached: the next resolve,

@@ -591,6 +591,31 @@ TEST_F(SyncRepair, AnIncompleteChapterUploadsTheActualPageStartNotARatio) {
   EXPECT_NE(ratio.xpath, actual.xpath) << "the fixture must tell the ratio fallback apart";
 }
 
+// Review b759168: page 1 of a PARTIAL section is a full-page image (no text of its own). Its
+// anchor is the paragraph it follows (paragraphIndexForPage(page - 1)), cached as exact; with no
+// paragraph there either, the estimate is not cached.
+TEST_F(SyncRepair, AnImagePageOfAPartialSectionAnchorsAtItsParagraphNotARatio) {
+  auto book = std::make_shared<Epub>("/book.epub", "/cache");
+  partialSection(0, 3 | visibletext::NO_TEXT_FLAG);
+  const auto first = ProgressSyncPosition::resolve(book, {0, 1, 59}, std::string(32, 'a'), 1800000000);
+  EXPECT_EQ(first.xpath, "/body/DocFragment[1]/body/p[1]");
+  const int streams = book->streamCalls();
+  EXPECT_EQ(ProgressSyncPosition::resolve(book, {0, 1, 59}, std::string(32, 'a'), 1800000000).xpath, first.xpath);
+  EXPECT_EQ(book->streamCalls(), streams) << "the paragraph anchor is exact and cached";
+
+  HalStorage::resetTestFiles();
+  partialSection(0, 3 | visibletext::NO_TEXT_FLAG);
+  auto bytes = HalStorage::readTestFile("/cache/sections/0.bin");
+  const uint16_t zero = 0;
+  std::memcpy(bytes.data() + 128 + 2, &zero, sizeof(zero));  // page 0's paragraph entry
+  HalStorage::registerTestFile("/cache/sections/0.bin", bytes);
+  const auto ratio = ProgressMapper::toSavedProgress(book, CrossPointPosition{0, 1, 59});
+  EXPECT_EQ(ProgressSyncPosition::resolve(book, {0, 1, 59}, std::string(32, 'a'), 1800000000).xpath, ratio.xpath);
+  const int before = book->streamCalls();
+  ProgressSyncPosition::resolve(book, {0, 1, 59}, std::string(32, 'a'), 1800000000);
+  EXPECT_GT(book->streamCalls(), before) << "no usable page text or paragraph: the estimate is never cached";
+}
+
 // The reader's recorded page start for the saved event wins even when no section file is left
 // (cache cleared, or the build never reached SD); it binds to that event only.
 TEST_F(SyncRepair, TheRecordedPageStartBindsToItsEventAndFallbacksAreNotCached) {
