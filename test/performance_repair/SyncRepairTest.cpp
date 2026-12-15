@@ -861,3 +861,22 @@ TEST(SyncReaderContract, StandingResetIsMatchedByAccountBeforeAnyAck) {
   EXPECT_NE(body.find("persistResetMarkerAcknowledged(owner)"), std::string::npos);
   EXPECT_NE(src.find("BookOrbitResetPolicy::markerBelongsTo(APP_STATE.bookOrbitResetOwner"), std::string::npos);
 }
+
+// Review 810e8e7 #4. The real Section is not host-built (SD, fonts, ZIP), so this pins the source:
+// a page turn reads only the page itself; the visible-offset LUT is read on demand by the
+// position queries, never per loadPage().
+TEST(SyncRepairSource, PageTurnsDoNotReadTheVisibleOffsetLut) {
+  std::ifstream file(std::string(REPO_ROOT) + "/lib/Epub/Epub/Section.cpp");
+  std::stringstream buffer;
+  buffer << file.rdbuf();
+  const std::string src = buffer.str();
+  const size_t begin = src.find("std::unique_ptr<Page> Section::loadPage(const int page) {");
+  ASSERT_NE(begin, std::string::npos);
+  const size_t end = src.find("\n}\n", begin);
+  ASSERT_NE(end, std::string::npos);
+  const std::string body = src.substr(begin, end - begin);
+  EXPECT_EQ(body.find("visibleEntryForPage"), std::string::npos);
+  EXPECT_EQ(body.find("visibleTextEntryForPage"), std::string::npos);
+  EXPECT_EQ(body.find("openFileForRead"), std::string::npos);
+  EXPECT_NE(body.find("return loadPageAt(page);"), std::string::npos);
+}

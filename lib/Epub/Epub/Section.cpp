@@ -751,13 +751,11 @@ std::unique_ptr<Page> Section::loadPage(const int page) {
   if (page < 0) {
     return nullptr;
   }
+  // Page::visibleTextOffset is not filled in here: nothing reads it from a loaded page, and the
+  // LUT lookup would cost an extra SD open and three seek/read pairs on every page turn (review
+  // 810e8e7 #4). Callers that need it ask getVisibleTextOffsetForPage() / getPageForVisibleTextOffset().
   if (build_ && page < static_cast<int>(build_->lut.size())) {
-    auto p = loadPageDuringBuild(page);
-    if (p) {
-      const uint32_t entry = build_->lut[page].visibleEntry;
-      p->visibleTextOffset = (entry & visibletext::NO_TEXT_FLAG) ? visibletext::UNKNOWN_OFFSET : entry;
-    }
-    return p;
+    return loadPageDuringBuild(page);
   }
   // Not (yet) in the active build: serve from the file on disk -- a finalized section,
   // or a partial from a previous session whose pages the rebuild hasn't reached again.
@@ -765,12 +763,7 @@ std::unique_ptr<Page> Section::loadPage(const int page) {
   if (page >= onDisk) {
     return nullptr;
   }
-  auto p = loadPageAt(page);
-  if (p) {
-    const auto entry = visibleEntryForPage(static_cast<uint16_t>(page));
-    p->visibleTextOffset = (!entry || (*entry & visibletext::NO_TEXT_FLAG)) ? visibletext::UNKNOWN_OFFSET : *entry;
-  }
-  return p;
+  return loadPageAt(page);
 }
 
 std::string Section::getTextFromSectionFile() {
