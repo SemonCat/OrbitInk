@@ -358,6 +358,17 @@ class EpubReaderActivity final : public Activity {
   int8_t pendingManualTurn = 0;
   int8_t applyQueuedTurns(int8_t pending);
   bool isAtEndOfBook() const;
+  // X4C vector (TTF/OTF) reader fonts: rasterize the next page's glyphs into the font's PSRAM cache
+  // while the reader is idle, a few milliseconds per loop, so the next turn draws without FreeType
+  // work (after CrossPoint 2.1.0's idle-prewarmed TTF glyphs). Not the scan-mode prewarm above,
+  // which the zh-TW builds keep off because it blocks input for a whole page.
+  void vectorGlyphPrefetchTick();
+  int vectorPrefetchSpine = -1;
+  int vectorPrefetchPage = -1;
+  std::shared_ptr<Page> vectorPrefetchPageData;
+  size_t vectorPrefetchElement = 0;
+  uint16_t vectorPrefetchWord = 0;
+  bool vectorPrefetchDone = false;
   void loadCachedBookmarks();
   void addBookmark();
   void updateBookmarkFlag();

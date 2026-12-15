@@ -68,3 +68,13 @@ TEST(ReaderDisplayScope, TheHalOnlyTalksToTheX4cSdkOnX4c) {
     EXPECT_EQ(text.find("calibrateVcom"), std::string::npos) << path;
   }
 }
+
+TEST(ReaderVectorPrefetch, OnlyX4cTtfFacesAreRasterizedAheadInShortSlicesUnderTheLock) {
+  const auto tick = between(kReader, "void EpubReaderActivity::vectorGlyphPrefetchTick()", "\n}\n");
+  ASSERT_FALSE(tick.empty());
+  EXPECT_NE(tick.find("#if defined(ORBITINK_TARGET_X4C) && ORBITINK_TARGET_X4C"), std::string::npos);
+  EXPECT_NE(tick.find("!regular->vectorBitmapHandler || !regular->is2Bit"), std::string::npos);
+  EXPECT_NE(tick.find("RenderLock lock(true, true);"), std::string::npos);
+  EXPECT_NE(tick.find("PREFETCH_SLICE_MS = 15"), std::string::npos);
+  EXPECT_NE(tick.find("pendingManualTurn != 0"), std::string::npos) << "queued turns go first";
+}

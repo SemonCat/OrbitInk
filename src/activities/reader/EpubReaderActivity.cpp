@@ -14,6 +14,7 @@
 #include <Memory.h>
 #include <PerfTrace.h>
 #include <SdCardFont.h>
+#include <Utf8.h>
 #include <esp_system.h>
 #if defined(ORBITINK_TARGET_X4C) && ORBITINK_TARGET_X4C
 #include <esp_heap_caps.h>
@@ -565,6 +566,8 @@ void EpubReaderActivity::loop() {
     }
   }
 
+  vectorGlyphPrefetchTick();
+
   // Lazily resume a partial's extension build once the reader nears its watermark. Far from
   // it the rebuild is all cost (whole-chapter re-layout from page 0) and no benefit this
   // session, so reopening a partial deliberately does NOT start it (see the deferral in
@@ -987,6 +990,72 @@ void EpubReaderActivity::loop() {
   }
 
   pageTurn(!prevTriggered);
+}
+
+void EpubReaderActivity::vectorGlyphPrefetchTick() {
+#if defined(ORBITINK_TARGET_X4C) && ORBITINK_TARGET_X4C
+  constexpr unsigned long PREFETCH_DEBOUNCE_MS = 400;
+  constexpr unsigned long PREFETCH_SLICE_MS = 15;
+  if (!section || section->isBuilding() || pendingManualTurn != 0 || RenderLock::peek() || lastRenderCompleteMs == 0 ||
+      millis() - lastRenderCompleteMs <= PREFETCH_DEBOUNCE_MS) {
+    return;
+  }
+  if (vectorPrefetchDone && vectorPrefetchSpine == currentSpineIndex && vectorPrefetchPage == section->currentPage) {
+    return;
+  }
+  const int fontId = SETTINGS.getReaderFontId();
+  const auto& fonts = renderer.getFontMap();
+  const auto it = fonts.find(fontId);
+  if (it == fonts.end()) return;
+  const EpdFontFamily& family = it->second;
+  const EpdFontData* regular = family.getData(EpdFontFamily::REGULAR);
+  // Only FreeType faces gain: TtfEpdFont caches a chapter's glyphs (PSRAM, 1 MB). The embedded
+  // OrbitInk Kai (1-bit, also vectorBitmapHandler) keeps a small FIFO that prefetching would churn.
+  if (!regular || !regular->vectorBitmapHandler || !regular->is2Bit) return;
+
+  RenderLock lock(true, true);  // the font caches and the section are the render task's too
+  if (!section || section->isBuilding()) return;
+  if (vectorPrefetchSpine != currentSpineIndex || vectorPrefetchPage != section->currentPage) {
+    vectorPrefetchSpine = currentSpineIndex;
+    vectorPrefetchPage = section->currentPage;
+    vectorPrefetchElement = 0;
+    vectorPrefetchWord = 0;
+    vectorPrefetchDone = false;
+    const int nextPage = section->currentPage + 1;
+    vectorPrefetchPageData =
+        nextPage < static_cast<int>(section->pageCount) ? std::shared_ptr<Page>(section->loadPage(nextPage)) : nullptr;
+    if (!vectorPrefetchPageData) {
+      vectorPrefetchDone = true;
+      return;
+    }
+  }
+  if (!vectorPrefetchPageData) {
+    vectorPrefetchDone = true;
+    return;
+  }
+  const unsigned long start = millis();
+  auto& elements = vectorPrefetchPageData->elements;
+  while (vectorPrefetchElement < elements.size()) {
+    const auto& element = elements[vectorPrefetchElement];
+    const auto* line = element && element->getTag() == TAG_PageLine ? static_cast<const PageLine*>(element.get()) : nullptr;
+    const TextBlock* block = line ? line->getBlock().get() : nullptr;
+    if (!block || vectorPrefetchWord >= block->wordCount()) {
+      ++vectorPrefetchElement;
+      vectorPrefetchWord = 0;
+      continue;
+    }
+    const auto style = block->wordStyle(vectorPrefetchWord);
+    const auto* text = reinterpret_cast<const unsigned char*>(block->wordText(vectorPrefetchWord));
+    while (*text) {
+      const uint32_t cp = utf8NextCodepoint(&text);
+      if (cp) family.getGlyph(cp, style);  // faults into the font's resident PSRAM cache
+    }
+    ++vectorPrefetchWord;
+    if (millis() - start >= PREFETCH_SLICE_MS) return;  // resume on the next loop
+  }
+  vectorPrefetchPageData.reset();
+  vectorPrefetchDone = true;
+#endif
 }
 
 bool EpubReaderActivity::isAtEndOfBook() const {
