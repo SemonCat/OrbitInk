@@ -84,18 +84,18 @@ uint32_t fromXPath(const std::string& xhtml, const std::string& xpath) {
   return r.offset();
 }
 
-// Section's lookup rule: last page whose start <= offset, first of equal starts; text-less pages
-// carry the previous start (see Section::getPageForVisibleTextOffset).
+// Section's lookup rule (visibletext::PagePicker, used by Section::getPageForVisibleTextOffset):
+// last page whose start <= offset; text-less pages carry the previous start, flagged.
 int pageFor(const Layout& l, uint32_t offset) {
-  int found = 0;
+  visibletext::PagePicker picker(offset);
   uint32_t prev = 0;
   for (size_t i = 0; i < l.pages.size(); ++i) {
-    const uint32_t start = l.pages[i]->visibleTextOffset == UINT32_MAX ? prev : l.pages[i]->visibleTextOffset;
-    if (start > offset) break;
-    if (i == 0 || start > prev) found = static_cast<int>(i);
+    const bool text = l.pages[i]->visibleTextOffset != UINT32_MAX;
+    const uint32_t start = text ? std::max(prev, l.pages[i]->visibleTextOffset) : prev;
+    if (picker.feed(text ? start : (start | visibletext::NO_TEXT_FLAG), static_cast<uint16_t>(i))) break;
     prev = start;
   }
-  return found;
+  return picker.found ? picker.best : 0;
 }
 }  // namespace
 
@@ -184,4 +184,28 @@ TEST(VisibleTextLayout, OffsetsIgnoreLayoutOnlyDifferences) {
   EXPECT_LT(pageStart(a, a.pages.size() - 1), c.totalVisibleChars());
   EXPECT_LT(pageStart(b, b.pages.size() - 1), c.totalVisibleChars());
   EXPECT_EQ(a.pages.front()->visibleTextOffset, b.pages.front()->visibleTextOffset);
+}
+
+// Review 810e8e7 (below threshold): a chapter opening with a full-page image has its first text on
+// page 1, at offset 0 like the image page's carried start. The text page wins the tie; a mid-
+// chapter image page still loses to the text page before it.
+TEST(VisibleTextPagePicker, EqualStartsPreferTheFirstPageWithText) {
+  using visibletext::NO_TEXT_FLAG;
+  const auto pick = [](const std::vector<uint32_t>& entries, uint32_t target) {
+    visibletext::PagePicker picker(target);
+    for (size_t i = 0; i < entries.size(); ++i)
+      if (picker.feed(entries[i], static_cast<uint16_t>(i))) break;
+    return picker.found ? static_cast<int>(picker.best) : -1;
+  };
+  const std::vector<uint32_t> leadingImage{0 | NO_TEXT_FLAG, 0, 40, 90};
+  EXPECT_EQ(pick(leadingImage, 0), 1);
+  EXPECT_EQ(pick(leadingImage, 39), 1);
+  EXPECT_EQ(pick(leadingImage, 40), 2);
+  const std::vector<uint32_t> midImage{0, 40, 40 | NO_TEXT_FLAG, 90};
+  EXPECT_EQ(pick(midImage, 40), 1);
+  EXPECT_EQ(pick(midImage, 89), 1);
+  EXPECT_EQ(pick(midImage, 95), 3);
+  const std::vector<uint32_t> onlyImages{0 | NO_TEXT_FLAG, 0 | NO_TEXT_FLAG};
+  EXPECT_EQ(pick(onlyImages, 0), 0);
+  EXPECT_EQ(pick({}, 5), -1);
 }

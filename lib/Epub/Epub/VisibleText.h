@@ -113,4 +113,29 @@ inline uint32_t countCodepoints(const char* data, size_t len) {
   return n;
 }
 
+// Section's LUT lookup rule, fed one page entry at a time in page order: the last page whose start
+// is <= target. Among equal starts the first page that has text wins (a leading full-page image
+// carries start 0 flagged; the text at offset 0 is on the next page), else the first of them.
+// feed() returns true once an entry starts past the target (the answer is final).
+struct PagePicker {
+  explicit PagePicker(const uint32_t target) : target(target) {}
+  bool feed(const uint32_t entry, const uint16_t page) {
+    const uint32_t start = entry & OFFSET_MASK;
+    if (start > target) return true;
+    const bool hasText = (entry & NO_TEXT_FLAG) == 0;
+    if (!found || start > bestStart || (start == bestStart && hasText && !bestHasText)) {
+      found = true;
+      best = page;
+      bestStart = start;
+      bestHasText = hasText;
+    }
+    return false;
+  }
+  uint32_t target;
+  bool found = false;
+  uint16_t best = 0;
+  uint32_t bestStart = 0;
+  bool bestHasText = false;
+};
+
 }  // namespace visibletext

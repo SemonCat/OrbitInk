@@ -944,22 +944,18 @@ std::optional<bool> Section::pageHasText(const uint16_t page) const {
 }
 
 std::optional<uint16_t> Section::getPageForVisibleTextOffset(const uint32_t offset) const {
-  // Entries are monotone; the answer is the last page whose start <= offset, preferring the
-  // first of equal starts. Ties come from text-less pages carrying the previous start.
-  const auto pick = [offset](const uint32_t* entries, const size_t n, const size_t base, std::optional<uint16_t>& best,
-                             uint32_t& bestStart) {
+  // Entries are monotone; visibletext::PagePicker holds the rule (last page whose start <= offset;
+  // among equal starts, from text-less pages carrying the previous start, the first with text).
+  visibletext::PagePicker picker(offset);
+  const auto pick = [&picker](const uint32_t* entries, const size_t n, const size_t base) {
     for (size_t i = 0; i < n; ++i) {
-      const uint32_t start = entries[i] & visibletext::OFFSET_MASK;
-      if (start > offset) return true;  // past the target: done
-      if (!best || start > bestStart) {
-        best = static_cast<uint16_t>(base + i);
-        bestStart = start;
-      }
+      if (picker.feed(entries[i], static_cast<uint16_t>(base + i))) return true;  // past the target: done
     }
     return false;
   };
-  std::optional<uint16_t> best;
-  uint32_t bestStart = 0;
+  const auto best = [&picker]() -> std::optional<uint16_t> {
+    return picker.found ? std::optional<uint16_t>(picker.best) : std::nullopt;
+  };
   if (build_) {
     constexpr size_t BATCH = 64;
     uint32_t batch[BATCH];
@@ -967,10 +963,10 @@ std::optional<uint16_t> Section::getPageForVisibleTextOffset(const uint32_t offs
     for (size_t base = 0; base < total; base += BATCH) {
       const size_t n = std::min(BATCH, total - base);
       for (size_t i = 0; i < n; ++i) batch[i] = build_->lut[base + i].visibleEntry;
-      if (pick(batch, n, base, best, bestStart)) return best;
+      if (pick(batch, n, base)) return best();
     }
     // Every built page starts at or before the target: the answer may still be ahead.
-    return buildComplete_ ? best : std::nullopt;
+    return buildComplete_ ? best() : std::nullopt;
   }
   HalFile f;
   if (!Storage.openFileForRead("SCT", filePath, f)) return std::nullopt;
@@ -994,9 +990,9 @@ std::optional<uint16_t> Section::getPageForVisibleTextOffset(const uint32_t offs
         f.read(batch, n * sizeof(uint32_t)) != static_cast<int>(n * sizeof(uint32_t))) {
       return std::nullopt;
     }
-    if (pick(batch, n, base, best, bestStart)) return best;
+    if (pick(batch, n, base)) return best();
   }
   // A partial file covers only its watermark: a target past its last start may be further on.
   if (partial_) return std::nullopt;
-  return best;
+  return best();
 }

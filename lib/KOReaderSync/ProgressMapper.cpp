@@ -912,11 +912,6 @@ CrossPointPosition ProgressMapper::toCrossPoint(const std::shared_ptr<Epub>& epu
             ChapterXPathResolver::findVisibleTextOffsetForXPath(epub, result.spineIndex, koPos.xpath)) {
       result.visibleTextOffset = *offset;
       result.hasVisibleTextOffset = true;
-      // The chapter's first character, in any shape: page 0 on every layout, no section needed.
-      if (*offset == 0) {
-        result.pageNumber = 0;
-        return result;
-      }
       Section tempSection(epub, result.spineIndex, renderer);
       const auto cachedCount = tempSection.getCachedPageCount();
       if (cachedCount && *cachedCount > 0) {
@@ -927,6 +922,12 @@ CrossPointPosition ProgressMapper::toCrossPoint(const std::shared_ptr<Epub>& epu
                   result.totalPages);
           return result;
         }
+      }
+      // The chapter's first character without a local layout: page 0, no section needed. With
+      // one, the LUT above decides (text after a leading full-page image is on page 1).
+      if (*offset == 0) {
+        result.pageNumber = 0;
+        return result;
       }
     }
   }
