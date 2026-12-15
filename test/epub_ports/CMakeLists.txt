@@ -29,7 +29,8 @@ add_executable(EpubPortsTest
 target_include_directories(EpubPortsTest PRIVATE host_stubs
   ${REPO_ROOT}/lib/Epub ${REPO_ROOT}/lib/EpdFont ${REPO_ROOT}/lib/Utf8
   ${REPO_ROOT}/lib/MiniBidi ${REPO_ROOT}/lib/XmlParserUtils ${REPO_ROOT}/lib/expat
-  ${REPO_ROOT}/lib/Memory ${REPO_ROOT}/lib/Serialization ${REPO_ROOT}/src/util)
+  ${REPO_ROOT}/lib/Memory ${REPO_ROOT}/lib/Serialization ${REPO_ROOT}/src/util
+  ${REPO_ROOT}/lib/ImageOps/include)
 target_compile_options(EpubPortsTest PRIVATE "$<$<COMPILE_LANGUAGE:CXX>:-include;${CMAKE_CURRENT_SOURCE_DIR}/host_stubs/Arduino.h>" -ffunction-sections -fdata-sections)
 if(APPLE)
  target_link_options(EpubPortsTest PRIVATE -Wl,-dead_strip)
