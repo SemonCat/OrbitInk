@@ -461,3 +461,49 @@ TEST_F(ReaderTurns, AHeldEventWithoutAProvenStartRestoresWithoutBorrowingOne) {
   EXPECT_EQ(syncStartAs(kA), BookOrbitSyncStateStore::RestoreResult::Restored);
   EXPECT_EQ(BookOrbitSyncStateStore::readLocal(kCache).page, 12);
 }
+
+// Review cc4751f P2-1 (real v34 upgrade replay): the remembered equivalence of the shared echo was
+// erased by the very next state save of the same event (note.state(Verified) after recordEquivalent),
+// so the close sync pulled the echo again. It survives every later save of THIS event -- also once
+// the reader re-saved it with a changed page-count estimate (73 -> 60) -- and only of this event.
+TEST_F(HeldEvents, TheRememberedEchoSurvivesLaterSavesOfTheSameEventOnly) {
+  const std::string echoXpath = "/body/DocFragment[2]/body/p[14]";
+  BookOrbitSyncState::LocalSnapshot event;
+  event.has = true;
+  event.timestamp = 1797323298;
+  event.spine = 1;
+  event.page = 8;
+  event.pages = 73;
+  ASSERT_TRUE(BookOrbitSyncStateStore::recordEquivalent(kCache, kA, kDoc, event, echoXpath, 1797329602));
+  BookOrbitSyncState::Record verified;
+  verified.owner = kA;
+  verified.document = kDoc;
+  verified.state = BookOrbitSyncState::State::Verified;
+  verified.local = event;
+  verified.local.xpath = "/body/DocFragment[2]/body/p[14]/text()[1].88";
+  ASSERT_TRUE(BookOrbitSyncStateStore::save(kCache, verified));  // the note.state(Verified) that erased it
+  auto reopened = event;
+  reopened.pages = 60;  // the reader replaced v34 and re-saved the same event with a new estimate
+  BookOrbitSyncState::Record stored;
+  ASSERT_TRUE(BookOrbitSyncStateStore::load(kCache, kA, kDoc, stored));
+  EXPECT_TRUE(BookOrbitSyncState::remoteKnownEquivalent(&stored, kA, kDoc, reopened, echoXpath, 1797329602));
+  verified.local = reopened;
+  verified.state = BookOrbitSyncState::State::Pending;
+  verified.reason = BookOrbitSyncState::Reason::Offline;
+  ASSERT_TRUE(BookOrbitSyncStateStore::save(kCache, verified));
+  ASSERT_TRUE(BookOrbitSyncStateStore::load(kCache, kA, kDoc, stored));
+  EXPECT_TRUE(BookOrbitSyncState::remoteKnownEquivalent(&stored, kA, kDoc, reopened, echoXpath, 1797329602));
+
+  // A new reading event (a deliberate reread) replaces the record and drops the old equivalence.
+  auto reread = event;
+  reread.timestamp = 1797330000;
+  verified.local = reread;
+  verified.state = BookOrbitSyncState::State::Pending;
+  verified.reason = BookOrbitSyncState::Reason::LocalChanged;
+  ASSERT_TRUE(BookOrbitSyncStateStore::save(kCache, verified));
+  ASSERT_TRUE(BookOrbitSyncStateStore::load(kCache, kA, kDoc, stored));
+  EXPECT_TRUE(stored.equivalentXpath.empty());
+  EXPECT_FALSE(BookOrbitSyncState::remoteKnownEquivalent(&stored, kA, kDoc, reread, echoXpath, 1797329602));
+  // And another account's partition never sees it.
+  EXPECT_FALSE(BookOrbitSyncStateStore::load(kCache, kB, kDoc, stored));
+}

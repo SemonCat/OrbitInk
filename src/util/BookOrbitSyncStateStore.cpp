@@ -100,9 +100,19 @@ bool save(const std::string& cachePath, const BookOrbitSyncState::Record& record
   BookOrbitSyncState::Record existing;
   const bool hasExisting = load(cachePath, record.owner, record.document, existing);
   if (!BookOrbitSyncState::shouldReplace(hasExisting ? &existing : nullptr, record)) return true;
+  // A remembered equivalent remote belongs to the reading EVENT, not to one state record: a later
+  // save of the same event (Verified after recordEquivalent, Pending/Offline, a re-save with a new
+  // page-count estimate) keeps it; a new event (another origin time) does not (review cc4751f).
+  BookOrbitSyncState::Record next = record;
+  if (hasExisting && next.equivalentXpath.empty() && !existing.equivalentXpath.empty() &&
+      BookOrbitSyncState::sameLocal(BookOrbitSyncState::eventIdentity(existing.local),
+                                    BookOrbitSyncState::eventIdentity(next.local))) {
+    next.equivalentXpath = existing.equivalentXpath;
+    next.equivalentTimestamp = existing.equivalentTimestamp;
+  }
   // The same record again (every failed attempt notes Pending/Offline): no SD write.
-  if (hasExisting && BookOrbitSyncState::encode(existing) == BookOrbitSyncState::encode(record)) return true;
-  return writeRecord(path, record);
+  if (hasExisting && BookOrbitSyncState::encode(existing) == BookOrbitSyncState::encode(next)) return true;
+  return writeRecord(path, next);
 }
 
 bool recordEquivalent(const std::string& cachePath, const std::string& owner, const std::string& document,
