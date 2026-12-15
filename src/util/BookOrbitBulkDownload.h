@@ -7,6 +7,7 @@
 #include <string>
 #include <vector>
 
+#include "BookOrbitBounded.h"
 #include "BookOrbitCatalogSnapshot.h"
 #include "BookOrbitLibraryStore.h"
 
@@ -40,6 +41,10 @@ constexpr uint64_t SYNC_RESERVE_BYTES = 16ull * 1024 * 1024;
 // Planning estimate for a file whose size the server did not report.
 constexpr uint64_t UNKNOWN_SIZE_ESTIMATE = 8ull * 1024 * 1024;
 constexpr uint8_t MAX_ATTEMPTS = 3;
+// Manifest requests per plan() call: enough for MAX_JOB_ITEMS in 20-book pages plus a restart.
+constexpr uint32_t MAX_PLAN_PAGES = 2 * (MAX_JOB_ITEMS / 20) + 8;
+// Free space is re-read from the card only when the tracked margin drops below this.
+constexpr uint64_t REQUERY_MARGIN_BYTES = 64ull * 1024 * 1024;
 
 enum class ItemState : uint8_t {
   Pending = 0,
@@ -49,7 +54,9 @@ enum class ItemState : uint8_t {
   Conflict = 4,      // a file at the destination that may not be replaced without evidence
   Forbidden = 5,     // 403/404 for this account
   NoFile = 6,        // the book lists no EPUB
+  LocalState = 7,    // a different file would land where this device keeps reading state: not replaced
 };
+constexpr uint8_t ITEM_STATE_MAX = static_cast<uint8_t>(ItemState::LocalState);
 
 enum class ScopeKind : uint8_t { Selection, Series, Collection, SmartScope, Library, Author, Search };
 
@@ -65,7 +72,8 @@ Client::ManifestQuery toQuery(const Scope& scope);
 
 struct Summary {
   size_t total = 0;
-  size_t pending = 0, done = 0, alreadyLocal = 0, failed = 0, conflict = 0, forbidden = 0, noFile = 0;
+  size_t pending = 0, done = 0, alreadyLocal = 0, failed = 0, conflict = 0, forbidden = 0, noFile = 0, localState = 0;
+  size_t attention() const { return failed + conflict + forbidden + localState; }
   uint64_t pendingKnownBytes = 0;
   size_t pendingUnknownSizes = 0;
 };
@@ -75,7 +83,12 @@ class Job {
   Job(const BookOrbitOwnerId& owner, BookOrbitSha256Fn sha256);
   bool enabled() const { return !owner_.isZero(); }
 
-  bool create(const Scope& scope, uint32_t now);  // replaces any previous job of this account
+  // Stages the new job beside the old one and switches only when every new file is written, so a
+  // failure leaves any previous job exactly as it was (review finding #4). Callers ask the user
+  // before replacing a job that still has work (resumable()).
+  bool create(const Scope& scope, uint32_t now);
+  // Pending books, an unfinished plan, or books needing attention.
+  bool resumable() const;
   bool load();                                    // header + items + progress replay
   bool exists();
   void discard();  // app-owned job files only
@@ -88,7 +101,12 @@ class Job {
   const std::string& cursor() const { return cursor_; }
   Client::ManifestQuery query() const;  // the stored scope, for the next manifest page
 
-  bool appendPlanPage(const Client::ManifestPage& page);
+  // OK, FILE_ERROR (card) or LOW_MEMORY (RAM for the per-book state); the page is then not
+  // recorded and the cursor does not move.
+  Client::Error appendPlanPage(const Client::ManifestPage& page);
+  // Frees the per-book arrays (summary(), state() and friends then read as an empty job until
+  // load() runs again).
+  void releaseMemory();
   bool restartPlan();  // cursor reset; already planned books are kept and not duplicated
 
   size_t size() const { return states_.size(); }
@@ -104,8 +122,10 @@ class Job {
   const std::string& logPath() const { return logPath_; }
 
  private:
-  bool saveCursor();
-  bool writeScopeFile(const Scope& scope);
+  bool saveCursor(const std::string& path);
+  bool writeScopeFile(const std::string& path, const Scope& scope);
+  void removeStaged();
+  bool trackSeen(const std::string& bookId);  // false on OOM
 
   BookOrbitOwnerId owner_;
   std::string dir_, jobPath_, cursorPath_, logPath_, scopePath_;
@@ -115,10 +135,12 @@ class Job {
   bool planComplete_ = false;
   bool planTruncated_ = false;
   Scope scope_;
-  std::vector<uint8_t> states_;
-  std::vector<uint8_t> attempts_;
-  std::vector<uint64_t> seen_;  // sorted bookId hashes of planned books
-  std::vector<uint64_t> sizes_;  // planned size per book, UINT64_MAX when unknown
+  // Per planned book, nothrow-allocated and capped at MAX_JOB_ITEMS (6 KiB at the cap).
+  BookOrbitBounded::Array<uint8_t> states_;
+  BookOrbitBounded::Array<uint8_t> attempts_;
+  BookOrbitBounded::Array<uint32_t> sizes_;  // planned size, UINT32_MAX when unknown
+  // Sorted bookId hashes, held only while planning is incomplete (8 KiB at the cap).
+  BookOrbitBounded::Array<uint64_t> seen_;
   uint8_t record_[BookOrbitCatalogSnapshot::RECORD_BYTES] = {};
 };
 
@@ -129,8 +151,13 @@ class Ports {
   virtual Client::Error fetchManifest(const Client::ManifestQuery& query, Client::ManifestPage& page) = 0;
   // Downloads to `dest` through BookOrbitCatalogClient::Session::downloadFile's temp transaction,
   // running `verify` on the temp before anything at `dest` is moved.
+  // `clearReaderCache`: after a successful download, clear the reader cache for `dest` (only ever
+  // requested when localStateAt(dest) was false, or the bytes are proved identical and it is not).
   virtual Client::Error download(const std::string& fileId, const std::string& dest, Client::TempVerifier verify,
-                                 void* verifyContext) = 0;
+                                 void* verifyContext, bool clearReaderCache) = 0;
+  // True when progress, stats, sync position, bookmarks or a pending progress upload are tied to
+  // `path` on this device, or when that cannot be determined (BookOrbitLocalState::probe).
+  virtual bool localStateAt(const std::string& path) = 0;
   virtual bool freeBytes(uint64_t& out) = 0;                      // false: unknown
   virtual std::string partialMd5(const std::string& path) = 0;    // "" when unreadable
   virtual bool fileSize(const std::string& path, uint64_t& out) = 0;
@@ -151,6 +178,9 @@ struct Preflight {
   Summary summary;
   size_t toDownload = 0;        // pending books that need a transfer
   size_t newIndexEntries = 0;   // ... that are not in the library index yet
+  size_t localMatches = 0;      // pending books whose indexed copy already matches
+  size_t replacements = 0;      // ... of toDownload: indexed copies of an older server version
+  size_t keptForState = 0;      // older copies NOT replaced because local reading state is tied to them
   uint64_t neededBytes = 0;     // known sizes + estimates for unknown ones + SYNC_RESERVE_BYTES
   bool freeKnown = false;
   uint64_t freeBytes = 0;
@@ -181,11 +211,14 @@ class Runner {
       : job_(job), library_(library), ports_(ports), owner_(owner), sha256_(sha256) {}
   StepResult step();
   size_t nextPending() const;
+  uint32_t freeQueries() const { return freeQueries_; }
 
  private:
+  enum class Transfer : uint8_t { None, Fresh, Replace, KeepState };
   bool spaceFor(uint64_t bytes);
-  StepResult resolveWithoutTransfer(size_t index, const BookOrbitCatalogSnapshot::Item& item,
-                                    const std::string& dest, bool& needsTransfer, bool& mayReplace);
+  bool mark(StepResult& r, ItemState state, uint8_t attempts, StepStatus onSuccess);
+  StepResult resolveWithoutTransfer(size_t index, const BookOrbitCatalogSnapshot::Item& item, const std::string& dest,
+                                    Transfer& transfer);
 
   Job& job_;
   BookOrbitLibrary::Store& library_;
@@ -195,6 +228,8 @@ class Runner {
   bool haveFree_ = false;
   uint64_t lastFree_ = 0;
   uint64_t consumedSinceFree_ = 0;
+  bool freeUnknown_ = false;
+  uint32_t freeQueries_ = 0;
 };
 
 }  // namespace BookOrbitBulk

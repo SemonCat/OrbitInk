@@ -11,6 +11,8 @@
 #include <vector>
 
 #include "BookOrbitBulkDownload.h"
+#include "BookOrbitLocalState.h"
+#include "BookmarkUtil.h"
 #include "BookOrbitRankSort.h"
 #include "HalStorage.h"
 
@@ -53,6 +55,10 @@ class FakePorts : public Ports {
   int pageSize = 20;
   std::vector<std::string> cursors;
   std::vector<std::string> downloads;
+  std::vector<std::string> clears;
+  int freeCalls = 0;
+  int serverErrorsFor = -1;  // index into books: that book answers 500
+  bool repeatCursor = false;  // a broken server: the same nextCursor forever
   bool rejectCursorOnce = false;
   int authFailOn = -1;
   bool freeKnown = true;
@@ -84,18 +90,19 @@ class FakePorts : public Ports {
       mb.files.push_back(f);
       page.items.push_back(mb);
     }
-    page.hasNext = start + pageSize < books.size();
-    if (page.hasNext) page.nextCursor = "c" + std::to_string(start + pageSize);
+    page.hasNext = repeatCursor || start + pageSize < books.size();
+    if (page.hasNext) page.nextCursor = repeatCursor ? (q.cursor.empty() ? "c0" : q.cursor) : "c" + std::to_string(start + pageSize);
     return Client::OK;
   }
   Client::Error download(const std::string& fileId, const std::string& dest, Client::TempVerifier verify,
-                         void* ctx) override {
+                         void* ctx, const bool clearReaderCache) override {
     downloads.push_back(fileId);
     if (authFailOn >= 0 && static_cast<int>(downloads.size()) - 1 == authFailOn) return Client::AUTH_FAILED;
     const ServerBook* b = nullptr;
     for (const auto& c : books) if (c.fileId == fileId) b = &c;
     if (!b) return Client::UNSUPPORTED;
     if (b->status == 403) return Client::FORBIDDEN;
+    if (b->status == 500) return Client::SERVER_ERROR;
     const std::string tmp = dest + ".tmp";
     testStorage().files[tmp] = bytesOf(b->content);
     if (verify && !verify(ctx, tmp)) {
@@ -104,9 +111,19 @@ class FakePorts : public Ports {
     }
     testStorage().files[dest] = testStorage().files[tmp];
     testStorage().files.erase(tmp);
+    if (clearReaderCache) {
+      // Like clearBookCache(): the whole cache directory of `dest` goes.
+      clears.push_back(dest);
+      const std::string prefix = BookOrbitLocalState::cachePathFor(dest) + "/";
+      for (auto it = testStorage().files.begin(); it != testStorage().files.end();) {
+        it = it->first.compare(0, prefix.size(), prefix) == 0 ? testStorage().files.erase(it) : std::next(it);
+      }
+    }
     return Client::OK;
   }
+  bool localStateAt(const std::string& path) override { return BookOrbitLocalState::probe(path, false).any(); }
   bool freeBytes(uint64_t& out) override {
+    freeCalls++;
     out = free;
     return freeKnown;
   }
@@ -446,4 +463,264 @@ TEST_F(BulkTest, ASelectionPlansOnlyTheChosenBooksAndNothingIsEverDeleted) {
   EXPECT_FALSE(job()->create(empty, 1)) << "an empty selection is not a job";
 }
 
+// ---- Review fixes (independent review of 5cca9e2) ------------------------------------------
+
+Entry indexed(const ServerBook& b, const std::string& path, const std::string& bytes, const std::string& version) {
+  Entry e;
+  e.bookId = b.id;
+  e.fileId = b.fileId;
+  e.fileHash = fakeMd5(bytesOf(bytes));
+  e.contentVersion = version;
+  e.path = path;
+  e.title = b.title;
+  return e;
+}
+
+// Finding #1: a checkpoint that cannot be written pauses the run; nothing is fetched twice.
+TEST_F(BulkTest, AFailedCheckpointWritePausesInsteadOfRefetchingTheSameBook) {
+  series(3);
+  auto j = job();
+  ASSERT_TRUE(j->create(seriesScope(), 1));
+  ASSERT_EQ(plan(*j, ports).status, PlanStatus::Complete);
+  auto l = lib();
+  testStorage().failWritePaths.insert(j->logPath());
+  Runner runner(*j, *l, ports, owner("alice"), &digest);
+  const auto r = runner.step();
+  EXPECT_EQ(r.status, StepStatus::Paused);
+  EXPECT_EQ(r.error, Client::FILE_ERROR);
+  EXPECT_EQ(ports.downloads.size(), 1u);
+  // Resuming without fixing the card: the verified file is linked by hash, never fetched again.
+  const auto again = runner.step();
+  EXPECT_EQ(again.status, StepStatus::Paused);
+  EXPECT_EQ(ports.downloads.size(), 1u) << "no download loop";
+  testStorage().failWritePaths.clear();
+  EXPECT_EQ(runAll(*j, *l), StepStatus::Finished);
+  EXPECT_EQ(ports.downloads.size(), 3u);
+  EXPECT_EQ(j->summary().done + j->summary().alreadyLocal, 3u);
+}
+
+TEST_F(BulkTest, NoFileForbiddenAndUnreadableRecordsNeverSpinWhenTheLogFails) {
+  series(2);
+  ports.books[0].status = 403;
+  auto j = job();
+  ASSERT_TRUE(j->create(seriesScope(), 1));
+  ASSERT_EQ(plan(*j, ports).status, PlanStatus::Complete);
+  auto l = lib();
+  testStorage().failWritePaths.insert(j->logPath());
+  Runner runner(*j, *l, ports, owner("alice"), &digest);
+  EXPECT_EQ(runner.step().status, StepStatus::Paused);
+  EXPECT_EQ(runner.step().status, StepStatus::Paused);
+  EXPECT_EQ(ports.downloads.size(), 2u) << "one attempt per step, never a tight loop";
+  // A malformed planned record: Failed, checkpointed, and the run moves on.
+  testStorage().failWritePaths.clear();
+  auto& bytes = testStorage().files[j->jobPath()];
+  bytes[128 + 10] ^= 0x55;  // record #0 checksum
+  auto reloaded = job();
+  ASSERT_TRUE(reloaded->load());
+  EXPECT_EQ(reloaded->state(0), ItemState::Failed);
+}
+
+// Finding #4: a new batch never destroys an unfinished one by accident.
+TEST_F(BulkTest, AFailedCreateKeepsThePreviousJobAndItsCheckpoints) {
+  series(5);
+  auto j = job();
+  ASSERT_TRUE(j->create(seriesScope(), 1));
+  ASSERT_EQ(plan(*j, ports).status, PlanStatus::Complete);
+  ASSERT_TRUE(j->setState(0, ItemState::Done, 0));
+  EXPECT_TRUE(j->resumable());
+  const auto before = testStorage().files;
+  Scope other;
+  other.kind = ScopeKind::Collection;
+  other.id = "3";
+  testStorage().failWritePaths.insert(j->jobPath() + ".new");
+  EXPECT_FALSE(job()->create(other, 2));
+  testStorage().failWritePaths.clear();
+  for (const auto& path : {j->jobPath(), j->logPath()}) EXPECT_EQ(testStorage().files[path], before.at(path)) << path;
+  auto reloaded = job();
+  ASSERT_TRUE(reloaded->load());
+  EXPECT_EQ(reloaded->kind(), ScopeKind::Series);
+  EXPECT_EQ(reloaded->state(0), ItemState::Done);
+  for (const auto& [path, unused] : testStorage().files) {
+    (void)unused;
+    EXPECT_EQ(path.find(".new"), std::string::npos) << "staged files are cleaned up: " << path;
+  }
+  ASSERT_TRUE(job()->create(other, 3)) << "an explicit replacement still works";
+  auto replaced = job();
+  ASSERT_TRUE(replaced->load());
+  EXPECT_EQ(replaced->kind(), ScopeKind::Collection);
+  EXPECT_EQ(replaced->size(), 0u);
+}
+
+// Finding #8: an implicit replacement never touches a book with local reading state.
+class ReplaceStateTest : public BulkTest,
+                         public ::testing::WithParamInterface<const char*> {};
+
+TEST_P(ReplaceStateTest, AnOlderCopyWithReadingStateIsKeptWithItsStateAndReported) {
+  series(1);
+  auto& b = ports.books[0];
+  const std::string path = dest(b);
+  auto l = lib();
+  testStorage().files[path] = bytesOf("old edition");
+  ASSERT_EQ(l->upsert(indexed(b, path, "old edition", "v-old")), BookOrbitLibrary::Upsert::Ok);
+  const std::string statePath = std::string(GetParam()) == "bookmarks"
+                                    ? BookmarkUtil::getBookmarkPath(path)
+                                    : BookOrbitLocalState::cachePathFor(path) + GetParam();
+  testStorage().files[statePath] = bytesOf("state");
+  testStorage().files[BookOrbitLocalState::cachePathFor(path) + "/book.bin"] = bytesOf("meta");
+  auto j = job();
+  ASSERT_TRUE(j->create(seriesScope(), 1));
+  ASSERT_EQ(plan(*j, ports).status, PlanStatus::Complete);
+  const auto p = preflight(*j, *l, ports);
+  EXPECT_EQ(p.keptForState, 1u);
+  EXPECT_EQ(p.replacements, 0u);
+  EXPECT_EQ(runAll(*j, *l), StepStatus::Finished);
+  EXPECT_EQ(j->state(0), ItemState::LocalState);
+  EXPECT_EQ(j->summary().attention(), 1u);
+  EXPECT_TRUE(ports.downloads.empty()) << "decided before any transfer or file move";
+  EXPECT_EQ(testStorage().files[path], bytesOf("old edition"));
+  EXPECT_EQ(testStorage().files[statePath], bytesOf("state"));
+  EXPECT_TRUE(testStorage().files.count(BookOrbitLocalState::cachePathFor(path) + "/book.bin"));
+  Entry e;
+  ASSERT_TRUE(l->find(b.id, e));
+  EXPECT_EQ(e.contentVersion, "v-old") << "the index still describes the kept copy";
+}
+
+INSTANTIATE_TEST_SUITE_P(EveryKindOfState, ReplaceStateTest,
+                         ::testing::Values("/progress.bin", "/stats.bin", "/sync_position.json", "bookmarks",
+                                           "/progress.bin.bak",
+                                           "/bosync_0123456789abcdef0123456789abcdef_fedcba9876543210fedcba9876543210.json",
+                                           "/bosync_claim.json", "/bosync_claim.json.tmp"));
+
+TEST_F(BulkTest, AnOlderCopyWithoutReadingStateIsReplacedAndOnlyItsRebuildableCacheCleared) {
+  series(1);
+  auto& b = ports.books[0];
+  const std::string path = dest(b);
+  auto l = lib();
+  testStorage().files[path] = bytesOf("old edition");
+  ASSERT_EQ(l->upsert(indexed(b, path, "old edition", "v-old")), BookOrbitLibrary::Upsert::Ok);
+  testStorage().files[BookOrbitLocalState::cachePathFor(path) + "/book.bin"] = bytesOf("old meta");
+  auto j = job();
+  ASSERT_TRUE(j->create(seriesScope(), 1));
+  ASSERT_EQ(plan(*j, ports).status, PlanStatus::Complete);
+  EXPECT_EQ(preflight(*j, *l, ports).replacements, 1u);
+  EXPECT_EQ(runAll(*j, *l), StepStatus::Finished);
+  EXPECT_EQ(j->state(0), ItemState::Done);
+  EXPECT_EQ(testStorage().files[path], bytesOf(b.content));
+  EXPECT_EQ(ports.clears, std::vector<std::string>{path});
+  EXPECT_FALSE(testStorage().files.count(BookOrbitLocalState::cachePathFor(path) + "/book.bin"));
+}
+
+TEST_F(BulkTest, StateWhoseFileIsGoneIsInheritedOnlyByProvedIdenticalBytes) {
+  series(2);
+  auto l = lib();
+  // Book 0: our index says the same hash the server now reports; the file was removed by the user.
+  const std::string path0 = dest(ports.books[0]);
+  ASSERT_EQ(l->upsert(indexed(ports.books[0], path0, ports.books[0].content, "v")), BookOrbitLibrary::Upsert::Ok);
+  testStorage().files[BookOrbitLocalState::cachePathFor(path0) + "/progress.bin"] = bytesOf("p0");
+  // Book 1: state at the path, but no proof the new bytes are the ones it was made from.
+  const std::string path1 = dest(ports.books[1]);
+  testStorage().files[BookOrbitLocalState::cachePathFor(path1) + "/bosync_claim.json"] = bytesOf("claim");
+  auto j = job();
+  ASSERT_TRUE(j->create(seriesScope(), 1));
+  ASSERT_EQ(plan(*j, ports).status, PlanStatus::Complete);
+  EXPECT_EQ(runAll(*j, *l), StepStatus::Finished);
+  EXPECT_EQ(j->state(0), ItemState::Done);
+  EXPECT_EQ(testStorage().files[path0], bytesOf(ports.books[0].content));
+  EXPECT_EQ(testStorage().files[BookOrbitLocalState::cachePathFor(path0) + "/progress.bin"], bytesOf("p0"))
+      << "same verified bytes: the reading position still applies and is kept";
+  EXPECT_TRUE(ports.clears.empty());
+  EXPECT_EQ(j->state(1), ItemState::LocalState);
+  EXPECT_FALSE(testStorage().files.count(path1));
+  EXPECT_EQ(testStorage().files[BookOrbitLocalState::cachePathFor(path1) + "/bosync_claim.json"], bytesOf("claim"));
+}
+
+TEST_F(BulkTest, OneServerErrorDoesNotStopTheRunAndTheBookIsRetriedAfterTheOthers) {
+  series(3);
+  ports.books[0].status = 500;
+  auto j = job();
+  ASSERT_TRUE(j->create(seriesScope(), 1));
+  ASSERT_EQ(plan(*j, ports).status, PlanStatus::Complete);
+  auto l = lib();
+  EXPECT_EQ(runAll(*j, *l), StepStatus::Finished);
+  EXPECT_EQ(ports.downloads, (std::vector<std::string>{"9000", "9001", "9002", "9000", "9000"}))
+      << "the failing book goes behind the others, then gives up after MAX_ATTEMPTS";
+  EXPECT_EQ(j->state(0), ItemState::Failed);
+  EXPECT_EQ(j->summary().done, 2u);
+}
+
+TEST_F(BulkTest, AVariantWithoutHashIsAlreadyLocalWhenOurCopyOfThatFileIsThere) {
+  series(1);
+  auto& b = ports.books[0];
+  b.hash = false;
+  b.size = false;
+  const std::string path = dest(b);
+  auto l = lib();
+  Entry e = indexed(b, path, b.content, "");  // a single download recorded no version
+  e.fileHash.clear();
+  testStorage().files[path] = bytesOf(b.content);
+  ASSERT_EQ(l->upsert(e), BookOrbitLibrary::Upsert::Ok);
+  auto j = job();
+  ASSERT_TRUE(j->create(seriesScope(), 1));
+  ASSERT_EQ(plan(*j, ports).status, PlanStatus::Complete);
+  EXPECT_EQ(preflight(*j, *l, ports).localMatches, 1u);
+  EXPECT_EQ(runAll(*j, *l), StepStatus::Finished);
+  EXPECT_EQ(j->state(0), ItemState::AlreadyLocal);
+  EXPECT_TRUE(ports.downloads.empty());
+}
+
+// Finding #7: free space is read once while the margin is comfortable, never once per book.
+TEST_F(BulkTest, FreeSpaceIsQueriedOnceWhileTheMarginLasts) {
+  series(40);
+  auto j = job();
+  ASSERT_TRUE(j->create(seriesScope(), 1));
+  ASSERT_EQ(plan(*j, ports).status, PlanStatus::Complete);
+  auto l = lib();
+  ports.freeCalls = 0;
+  Runner runner(*j, *l, ports, owner("alice"), &digest);
+  while (runner.step().status == StepStatus::Downloaded) {}
+  EXPECT_EQ(j->summary().done, 40u);
+  EXPECT_EQ(ports.freeCalls, 1);
+  EXPECT_EQ(runner.freeQueries(), 1u);
+}
+
+TEST_F(BulkTest, TheReserveStillHoldsWhenTheMarginIsTight) {
+  series(3);
+  ports.books[0].content = std::string(300, 'a');
+  ports.books[1].content = std::string(300, 'b');
+  ports.books[2].content = std::string(300, 'c');
+  auto j = job();
+  ASSERT_TRUE(j->create(seriesScope(), 1));
+  ASSERT_EQ(plan(*j, ports).status, PlanStatus::Complete);
+  auto l = lib();
+  ports.free = SYNC_RESERVE_BYTES + 700;  // room for two 300-byte books, not three
+  EXPECT_EQ(runAll(*j, *l), StepStatus::NoSpace) << "the card's count is cached; this run's writes are subtracted";
+  EXPECT_EQ(j->summary().done, 2u);
+}
+
+TEST_F(BulkTest, APlannerFacingAServerThatNeverEndsStops) {
+  series(5);
+  ports.repeatCursor = true;
+  auto j = job();
+  ASSERT_TRUE(j->create(seriesScope(), 1));
+  const auto r = plan(*j, ports);
+  EXPECT_EQ(r.status, PlanStatus::Error);
+  EXPECT_EQ(r.error, Client::SERVER_ERROR);
+  EXPECT_LE(ports.cursors.size(), 3u) << "a repeated cursor ends planning at once";
+  EXPECT_LE(MAX_PLAN_PAGES, 200u);
+}
+
+TEST_F(BulkTest, PlanningReleasesItsSeenSetAndAReplannedJobRebuildsIt) {
+  series(25);
+  auto j = job();
+  ASSERT_TRUE(j->create(seriesScope(), 1));
+  ASSERT_EQ(plan(*j, ports).status, PlanStatus::Complete);
+  EXPECT_EQ(j->size(), 25u);
+  ASSERT_TRUE(j->restartPlan());  // e.g. the server asked for a restart after planning
+  ASSERT_EQ(plan(*j, ports).status, PlanStatus::Complete);
+  EXPECT_EQ(j->size(), 25u) << "books planned before are not added twice";
+  j->releaseMemory();
+  EXPECT_EQ(j->size(), 0u);
+  ASSERT_TRUE(j->load());
+  EXPECT_EQ(j->size(), 25u);
+}
 }  // namespace

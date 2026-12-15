@@ -38,6 +38,7 @@ class Print {
 struct TestStorageState {
   std::map<std::string, std::vector<uint8_t>> files;
   bool failWrites = false;     // every write() reports a short write
+  std::set<std::string> failWritePaths;  // write() to these exact paths reports a short write
   bool failOpenWrite = false;  // openFileForWrite/open-for-write returns a closed handle
   bool failOpenRead = false;   // openFileForRead fails even though the file exists
   // Paths whose tri-state probe must report an I/O error rather than present/absent. This models
@@ -82,6 +83,7 @@ struct TestStorageState {
   void reset() {
     files.clear();
     failWrites = false;
+    failWritePaths.clear();
     failOpenWrite = false;
     failOpenRead = false;
     failPathProbes.clear();
@@ -190,7 +192,7 @@ class HalFile : public Print {
   }
 
   size_t write(const void* buf, size_t count) {
-    if (!open_ || !writable_ || testStorage().failWrites) return 0;
+    if (!open_ || !writable_ || testStorage().failWrites || testStorage().failWritePaths.count(path_) != 0) return 0;
     auto& bytes = testStorage().files[path_];
     if (pos_ + count > bytes.size()) bytes.resize(pos_ + count);
     memcpy(bytes.data() + pos_, buf, count);

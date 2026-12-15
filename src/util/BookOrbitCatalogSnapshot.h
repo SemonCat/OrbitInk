@@ -4,6 +4,8 @@
 #include <BookOrbitOwnerId.h>
 #include <HalStorage.h>
 
+#include "BookOrbitBounded.h"
+
 #include <cstdint>
 #include <string>
 #include <vector>
@@ -28,6 +30,10 @@ namespace BookOrbitCatalogSnapshot {
 constexpr size_t MAX_ITEMS = 4096;
 constexpr size_t RECORD_BYTES = 384;
 constexpr size_t HEADER_BYTES = 128;
+constexpr size_t DEDUPE_WINDOW = 256;  // >= the manifest DTO's 200-book page maximum
+// Manifest requests per refresh() call, whatever maxPages says: a full catalog in 20-book pages,
+// plus a restart.
+constexpr uint32_t MAX_REFRESH_PAGES = 2 * (MAX_ITEMS / 20) + 8;
 
 struct Item {
   std::string bookId;
@@ -76,7 +82,8 @@ class Store {
 
   // Browsing (snapshot.bin only): title-ordered ordinals, optionally filtered (ASCII
   // case-insensitive over title/authors/series), and single records.
-  bool ordered(const std::string& search, std::vector<uint16_t>& out);
+  // False also when the ordinal list (2 bytes per book) cannot be allocated.
+  bool ordered(const std::string& search, BookOrbitBounded::OrdinalList& out);
   bool readAt(uint16_t ordinal, Item& out);
 
   const std::string& livePath() const { return livePath_; }

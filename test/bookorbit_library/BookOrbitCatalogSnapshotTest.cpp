@@ -93,7 +93,7 @@ TEST_F(SnapshotTest, AFullRefreshOf513PlusBooksIsCompleteSortedAndSearchable) {
   EXPECT_FALSE(st.partial);
   EXPECT_EQ(st.count, 530u);
   EXPECT_EQ(st.savedAt, 1765800000u);
-  std::vector<uint16_t> order;
+  BookOrbitBounded::OrdinalList order;
   ASSERT_TRUE(s->ordered("", order));
   ASSERT_EQ(order.size(), 530u);
   BookOrbitCatalogSnapshot::Item a, b;
@@ -143,7 +143,7 @@ TEST_F(SnapshotTest, AStoppedRefreshWithNoPriorSnapshotHasNothingCompleteToShow)
   EXPECT_FALSE(st.available);
   EXPECT_FALSE(st.complete);
   EXPECT_TRUE(st.partial);
-  std::vector<uint16_t> order;
+  BookOrbitBounded::OrdinalList order;
   EXPECT_FALSE(s->ordered("", order)) << "a part is never browsed as a snapshot";
 }
 
@@ -210,6 +210,61 @@ TEST_F(SnapshotTest, AnotherAccountNeverSeesOrResumesTheSnapshot) {
   auto& files = testStorage().files;
   files[bob->livePath()] = files[store("alice")->livePath()];  // copied across accounts
   EXPECT_FALSE(bob->status().available) << "the header names the owner";
+}
+
+// ---- Review fixes (independent review of 5cca9e2) ------------------------------------------
+
+class EndlessSource : public BookOrbitCatalogSnapshot::ManifestSource {
+ public:
+  bool sameCursor = false;
+  int calls = 0;
+  Client::Error fetch(const Client::ManifestQuery& q, Client::ManifestPage& page) override {
+    calls++;
+    page.items.push_back(book(calls, "Endless " + std::to_string(calls)));
+    page.hasNext = true;
+    page.nextCursor = sameCursor ? (q.cursor.empty() ? "c" : q.cursor) : "c" + std::to_string(calls);
+    return Client::OK;
+  }
+};
+
+TEST_F(SnapshotTest, AServerThatNeverEndsTheEnumerationIsCapped) {
+  auto s = store();
+  EndlessSource endless;
+  auto r = BookOrbitCatalogSnapshot::refresh(*s, endless, "dev", 100);
+  EXPECT_EQ(r.error, Client::SERVER_ERROR);
+  EXPECT_FALSE(r.complete);
+  EXPECT_LE(static_cast<uint32_t>(endless.calls), BookOrbitCatalogSnapshot::MAX_REFRESH_PAGES + 1);
+  EXPECT_FALSE(s->status().complete) << "a capped enumeration is never complete";
+  EndlessSource stuck;
+  stuck.sameCursor = true;
+  auto fresh = store("bob");
+  r = BookOrbitCatalogSnapshot::refresh(*fresh, stuck, "dev", 100);
+  EXPECT_EQ(r.error, Client::SERVER_ERROR);
+  EXPECT_LE(stuck.calls, 2) << "the same cursor twice ends it at once";
+}
+
+// Finding #2: duplicates are dropped with a bounded window, and every distinct book is kept even
+// when the catalog is much larger than the window.
+TEST_F(SnapshotTest, ARepeatedPageIsDroppedWithABoundedWindowOverALargeCatalog) {
+  auto s = store();
+  ASSERT_TRUE(s->begin(100));
+  FakeSource source(1200, 20);
+  std::string cursor;
+  for (int page = 0; page < 60; ++page) {
+    Client::ManifestQuery q;
+    q.cursor = cursor;
+    Client::ManifestPage p;
+    ASSERT_EQ(source.fetch(q, p), Client::OK);
+    ASSERT_TRUE(s->appendPage(p));
+    if (page % 7 == 3) ASSERT_TRUE(s->appendPage(p));  // checkpoint lost: the same page again
+    cursor = p.nextCursor;
+  }
+  ASSERT_TRUE(s->finish(200, true));
+  EXPECT_EQ(s->status().count, 1200u);
+  EXPECT_TRUE(s->status().complete);
+  BookOrbitBounded::OrdinalList order;
+  ASSERT_TRUE(s->ordered("", order));
+  EXPECT_EQ(order.size(), 1200u);
 }
 
 }  // namespace

@@ -21,7 +21,8 @@ constexpr size_t JOB_HEADER_BYTES = 128;
 constexpr size_t LABEL_BYTES = 96;
 constexpr size_t LOG_ENTRY_BYTES = 8;
 constexpr size_t REC = BookOrbitCatalogSnapshot::RECORD_BYTES;
-constexpr uint64_t UNKNOWN = UINT64_MAX;
+constexpr uint32_t UNKNOWN = UINT32_MAX;
+constexpr char STAGED[] = ".new";
 
 void putU32(uint8_t* p, const uint32_t v) {
   for (int i = 0; i < 4; i++) p[i] = static_cast<uint8_t>(v >> (8 * i));
@@ -80,13 +81,6 @@ std::string ownerPrefix(const uint8_t (&magic)[4], const BookOrbitOwnerId& owner
   s.append(reinterpret_cast<const char*>(owner.bytes), BookOrbitOwnerId::BYTES);
   return s;
 }
-bool insertSeen(std::vector<uint64_t>& seen, const std::string& bookId) {
-  const uint64_t h = BookOrbitRank::fnv64(bookId);
-  const auto it = std::lower_bound(seen.begin(), seen.end(), h);
-  if (it != seen.end() && *it == h) return false;
-  seen.insert(it, h);
-  return true;
-}
 // Prefers the original EPUB with a hash (full verification), then any original, then the first.
 const Client::ManifestFile* chooseFile(const Client::ManifestBook& book) {
   for (const auto& f : book.files) if (f.original && !f.fileHash.empty()) return &f;
@@ -126,21 +120,53 @@ Client::ManifestQuery Job::query() const {
   return q;
 }
 
+void Job::releaseMemory() {
+  states_.release();
+  attempts_.release();
+  sizes_.release();
+  seen_.release();
+}
+
 void Job::discard() {
   for (const std::string* p : {&jobPath_, &cursorPath_, &logPath_, &scopePath_}) {
     Storage.remove(p->c_str());
     Storage.remove(AtomicFileReplace::tmpPath(*p).c_str());
     Storage.remove(AtomicFileReplace::bakPath(*p).c_str());
   }
-  states_.clear();
-  attempts_.clear();
-  seen_.clear();
-  sizes_.clear();
+  removeStaged();
+  releaseMemory();
   cursor_.clear();
   planComplete_ = planTruncated_ = false;
 }
 
-bool Job::writeScopeFile(const Scope& scope) {
+void Job::removeStaged() {
+  for (const std::string* p : {&jobPath_, &cursorPath_, &logPath_, &scopePath_}) {
+    const std::string staged = *p + STAGED;
+    Storage.remove(staged.c_str());
+    Storage.remove(AtomicFileReplace::tmpPath(staged).c_str());
+    Storage.remove(AtomicFileReplace::bakPath(staged).c_str());
+  }
+}
+
+bool Job::trackSeen(const std::string& bookId) {
+  const uint64_t h = BookOrbitRank::fnv64(bookId);
+  uint64_t* begin = seen_.begin();
+  uint64_t* end = seen_.end();
+  uint64_t* at = std::lower_bound(begin, end, h);
+  if (at != end && *at == h) return true;
+  const size_t pos = static_cast<size_t>(at - begin);
+  if (!seen_.push(h, MAX_JOB_ITEMS)) return false;
+  // push() may have moved the buffer; rotate the new value into its sorted slot.
+  std::rotate(seen_.begin() + pos, seen_.end() - 1, seen_.end());
+  return true;
+}
+
+bool Job::resumable() const {
+  const Summary s = summary();
+  return !planComplete_ || s.pending > 0 || s.attention() > 0;
+}
+
+bool Job::writeScopeFile(const std::string& path, const Scope& scope) {
   std::string bytes = ownerPrefix(SCOPE_MAGIC, owner_);
   bytes.push_back(static_cast<char>(scope.kind));
   appendFramed(bytes, scope.id);
@@ -149,69 +175,95 @@ bool Job::writeScopeFile(const Scope& scope) {
   std::string ids;
   for (const auto& id : scope.ids) ids += (ids.empty() ? "" : ",") + id;
   appendFramed(bytes, ids);
-  return writeAtomic(scopePath_, bytes);
+  return writeAtomic(path, bytes);
 }
 
-bool Job::saveCursor() {
+bool Job::saveCursor(const std::string& path) {
   std::string bytes = ownerPrefix(CURSOR_MAGIC, owner_);
   bytes.push_back(planComplete_ ? 1 : 0);
   bytes.push_back(planTruncated_ ? 1 : 0);
   appendFramed(bytes, cursor_);
-  return writeAtomic(cursorPath_, bytes);
+  return writeAtomic(path, bytes);
 }
 
 bool Job::create(const Scope& scope, const uint32_t now) {
   if (!enabled() || (scope.kind == ScopeKind::Selection && (scope.ids.empty() || scope.ids.size() > Client::MAX_MANIFEST_IDS))) {
     return false;
   }
-  discard();
   Storage.ensureDirectoryExists("/.crosspoint/bookorbit");
   Storage.ensureDirectoryExists(dir_.substr(0, dir_.rfind('/')).c_str());
   Storage.ensureDirectoryExists(dir_.c_str());
-  scope_ = scope;
-  kind_ = scope.kind;
-  label_ = scope.label;
-  createdAt_ = now;
+  removeStaged();  // leftovers of an interrupted create
+  // 1. Stage every new file under <name>.new. Nothing of the current job is touched yet.
+  const std::string jobNew = jobPath_ + STAGED, logNew = logPath_ + STAGED;
+  const std::string scopeNew = scopePath_ + STAGED, cursorNew = cursorPath_ + STAGED;
+  std::string label = scope.label;
   uint8_t header[JOB_HEADER_BYTES] = {};
   const std::string prefix = ownerPrefix(JOB_MAGIC, owner_);
   memcpy(header, prefix.data(), prefix.size());
   header[21] = static_cast<uint8_t>(scope.kind);
   putU32(header + 22, now);
-  const size_t n = label_.size() < LABEL_BYTES
-                       ? label_.size()
-                       : static_cast<size_t>(utf8SafeTruncateBuffer(label_.data(), static_cast<int>(LABEL_BYTES - 1)));
-  memcpy(header + 26, label_.data(), n);
+  const size_t n = label.size() < LABEL_BYTES
+                       ? label.size()
+                       : static_cast<size_t>(utf8SafeTruncateBuffer(label.data(), static_cast<int>(LABEL_BYTES - 1)));
+  memcpy(header + 26, label.data(), n);
+  const std::string savedCursor = cursor_;
+  const bool savedComplete = planComplete_, savedTruncated = planTruncated_;
+  cursor_.clear();
+  planComplete_ = planTruncated_ = false;
+  bool ok = false;
   {
     HalFile out;
-    if (!Storage.openFileForWrite(MODULE, jobPath_, out)) return false;
-    const bool ok = out.write(header, sizeof(header)) == sizeof(header);
-    if (!out.close() || !ok) {
-      discard();
-      return false;
+    if (Storage.openFileForWrite(MODULE, jobNew, out)) {
+      ok = out.write(header, sizeof(header)) == sizeof(header);
+      ok = out.close() && ok;
     }
   }
-  {
+  if (ok) {
     HalFile log;
-    if (!Storage.openFileForWrite(MODULE, logPath_, log) || !log.close()) {
-      discard();
-      return false;
-    }
+    ok = Storage.openFileForWrite(MODULE, logNew, log) && log.close();
   }
-  // The cursor file is written last: a job without one never loads (and is simply re-created).
-  if (!writeScopeFile(scope) || !saveCursor()) {
-    discard();
+  ok = ok && writeScopeFile(scopeNew, scope) && saveCursor(cursorNew);
+  if (!ok) {
+    removeStaged();
+    cursor_ = savedCursor;
+    planComplete_ = savedComplete;
+    planTruncated_ = savedTruncated;
     return false;
   }
+  // 2. Switch. The old job stops loading the moment its cursor file is gone; the new cursor is
+  // renamed in last, so an interruption leaves no job rather than a mixed one.
+  if (Storage.exists(cursorPath_.c_str()) && !Storage.remove(cursorPath_.c_str())) {
+    removeStaged();
+    cursor_ = savedCursor;
+    planComplete_ = savedComplete;
+    planTruncated_ = savedTruncated;
+    return false;
+  }
+  for (const auto& pair : {std::make_pair(&jobNew, &jobPath_), std::make_pair(&logNew, &logPath_),
+                           std::make_pair(&scopeNew, &scopePath_), std::make_pair(&cursorNew, &cursorPath_)}) {
+    const std::string& live = *pair.second;
+    Storage.remove(live.c_str());
+    Storage.remove(AtomicFileReplace::tmpPath(live).c_str());
+    Storage.remove(AtomicFileReplace::bakPath(live).c_str());
+    if (!Storage.rename(pair.first->c_str(), live.c_str())) {
+      LOG_ERR(MODULE, "Could not switch to the new bulk job");
+      removeStaged();
+      return false;
+    }
+  }
+  scope_ = scope;
+  kind_ = scope.kind;
+  label_ = std::string(label, 0, n);
+  createdAt_ = now;
+  releaseMemory();
   return true;
 }
 
 bool Job::exists() { return enabled() && Storage.exists(cursorPath_.c_str()) && Storage.exists(jobPath_.c_str()); }
 
 bool Job::load() {
-  states_.clear();
-  attempts_.clear();
-  seen_.clear();
-  sizes_.clear();
+  releaseMemory();
   if (!enabled()) return false;
   // Scope and cursor first: both must name this owner, or the job is not ours to resume.
   std::string bytes;
@@ -280,15 +332,23 @@ bool Job::load() {
       return false;
     }
   }
+  // Sized once from the record count, without exceptions: no memory means "cannot load", never an
+  // abort, and the job stays on the card (review finding #2).
+  if (!states_.reserve(records) || !attempts_.reserve(records) || !sizes_.reserve(records) ||
+      (!planComplete_ && !seen_.reserve(records))) {
+    LOG_ERR(MODULE, "No memory for a %u-book job", static_cast<unsigned>(records));
+    releaseMemory();
+    return false;
+  }
   BookOrbitCatalogSnapshot::Item item;
   for (size_t i = 0; i < records; ++i) {
     bool ok = f.read(record_, REC) == static_cast<int>(REC) && BookOrbitCatalogSnapshot::decode(record_, item);
     // A torn or corrupt planned record keeps its slot (so log indexes stay aligned) but fails.
-    states_.push_back(static_cast<uint8_t>(ok ? ItemState::Pending : ItemState::Failed));
-    attempts_.push_back(0);
-    sizes_.push_back(ok && item.sizeKnown ? item.sizeBytes : UNKNOWN);
-    if (ok) insertSeen(seen_, item.bookId);
-    if (ok && item.fileId.empty()) states_.back() = static_cast<uint8_t>(ItemState::NoFile);
+    ItemState state = ok ? (item.fileId.empty() ? ItemState::NoFile : ItemState::Pending) : ItemState::Failed;
+    states_.push(static_cast<uint8_t>(state), MAX_JOB_ITEMS);
+    attempts_.push(0, MAX_JOB_ITEMS);
+    sizes_.push(ok && item.sizeKnown ? item.sizeBytes : UNKNOWN, MAX_JOB_ITEMS);
+    if (ok && !planComplete_) trackSeen(item.bookId);  // reserved above: cannot fail
   }
   f.close();
   bool torn = false;
@@ -299,7 +359,7 @@ bool Job::load() {
       uint8_t e[LOG_ENTRY_BYTES];
       while (log.read(e, sizeof(e)) == static_cast<int>(sizeof(e))) {
         const size_t index = static_cast<size_t>(e[0]) | static_cast<size_t>(e[1]) << 8;
-        if (logCheck(e) != e[7] || index >= states_.size() || e[2] > static_cast<uint8_t>(ItemState::NoFile)) continue;
+        if (logCheck(e) != e[7] || index >= states_.size() || e[2] > ITEM_STATE_MAX) continue;
         states_[index] = e[2];
         attempts_[index] = e[3];
       }
@@ -350,12 +410,11 @@ bool Job::setState(const size_t index, const ItemState state, const uint8_t atte
   return true;
 }
 
-bool Job::appendPlanPage(const Client::ManifestPage& page) {
-  std::vector<size_t> noFile;
-  bool ok = true;
+Client::Error Job::appendPlanPage(const Client::ManifestPage& page) {
+  Client::Error result = Client::OK;
   {
     HalFile out = Storage.open(jobPath_.c_str(), O_WRONLY | O_CREAT | O_APPEND);
-    if (!out) return false;
+    if (!out) return Client::FILE_ERROR;
     for (const auto& book : page.items) {
       if (states_.size() >= MAX_JOB_ITEMS) {
         planTruncated_ = true;
@@ -367,44 +426,61 @@ bool Job::appendPlanPage(const Client::ManifestPage& page) {
         item.fileId = f->id;
         item.fileHash = f->fileHash;
         item.contentVersion = f->contentVersion;
-        item.sizeKnown = f->sizeKnown && f->sizeBytes <= 0xFFFFFFFFull;
+        item.sizeKnown = f->sizeKnown && f->sizeBytes < UNKNOWN;
         item.sizeBytes = item.sizeKnown ? static_cast<uint32_t>(f->sizeBytes) : 0;
       }
       if (!BookOrbitCatalogSnapshot::encode(item, record_)) continue;
-      ok = out.write(record_, REC) == REC;
-      if (!ok) break;
-      insertSeen(seen_, item.bookId);
-      states_.push_back(static_cast<uint8_t>(item.fileId.empty() ? ItemState::NoFile : ItemState::Pending));
-      attempts_.push_back(0);
-      sizes_.push_back(item.sizeKnown ? item.sizeBytes : UNKNOWN);
-      if (item.fileId.empty()) noFile.push_back(states_.size() - 1);
+      // RAM first, so a book is never on the card without its slot.
+      const ItemState state = item.fileId.empty() ? ItemState::NoFile : ItemState::Pending;
+      if (!states_.push(static_cast<uint8_t>(state), MAX_JOB_ITEMS) || !attempts_.push(0, MAX_JOB_ITEMS) ||
+          !sizes_.push(item.sizeKnown ? item.sizeBytes : UNKNOWN, MAX_JOB_ITEMS) || !trackSeen(item.bookId)) {
+        result = Client::LOW_MEMORY;
+        break;
+      }
+      if (out.write(record_, REC) != REC) {
+        result = Client::FILE_ERROR;
+        break;
+      }
     }
-    ok = out.close() && ok;
+    if (!out.close() && result == Client::OK) result = Client::FILE_ERROR;
   }
-  if (!ok) return false;
-  for (const size_t i : noFile) setState(i, ItemState::NoFile, 0);
+  if (result != Client::OK) {
+    // The cursor stays where it was; load() realigns a torn append and the page is fetched again.
+    releaseMemory();
+    return result;
+  }
+  // NoFile is decided from the planned record itself on every load, so it needs no checkpoint.
   // The cursor moves only after its page's books are on the card (a crash refetches the page;
   // books already planned are skipped by bookId).
   cursor_ = page.hasNext ? page.nextCursor : std::string();
   planComplete_ = !page.hasNext || planTruncated_;
-  return saveCursor();
+  if (!saveCursor(cursorPath_)) return Client::FILE_ERROR;
+  if (planComplete_) seen_.release();  // only planning needs it
+  return Client::OK;
 }
 
 bool Job::restartPlan() {
   cursor_.clear();
   planComplete_ = false;
-  return saveCursor();
+  if (seen_.empty() && states_.size() > 0) {
+    // Planning was complete, so seen_ was dropped: rebuild it from the planned records.
+    if (!seen_.reserve(states_.size())) return false;
+    BookOrbitCatalogSnapshot::Item item;
+    for (size_t i = 0; i < states_.size(); ++i) {
+      if (this->item(i, item)) trackSeen(item.bookId);
+    }
+  }
+  return saveCursor(cursorPath_);
 }
 
 bool Job::retryFailed() {
-  bool ok = true;
   for (size_t i = 0; i < states_.size(); ++i) {
     const auto s = static_cast<ItemState>(states_[i]);
-    if (s == ItemState::Failed || s == ItemState::Conflict || s == ItemState::Forbidden) {
-      ok = setState(i, ItemState::Pending, 0) && ok;
+    if (s == ItemState::Failed || s == ItemState::Conflict || s == ItemState::Forbidden || s == ItemState::LocalState) {
+      if (!setState(i, ItemState::Pending, 0)) return false;  // stop at the first failed write
     }
   }
-  return ok;
+  return true;
 }
 
 Summary Job::summary() const {
@@ -423,6 +499,7 @@ Summary Job::summary() const {
       case ItemState::Conflict: s.conflict++; break;
       case ItemState::Forbidden: s.forbidden++; break;
       case ItemState::NoFile: s.noFile++; break;
+      case ItemState::LocalState: s.localState++; break;
     }
   }
   return s;
@@ -430,11 +507,19 @@ Summary Job::summary() const {
 
 PlanResult plan(Job& job, Ports& ports) {
   PlanResult r;
+  // A server that keeps saying hasNext (or hands back the same cursor) cannot hold the planner:
+  // at most MAX_PLAN_PAGES requests per call, and a repeated cursor is an error.
+  uint32_t pages = 0;
   while (!job.planComplete()) {
     if (ports.shouldStop()) {
       r.status = PlanStatus::Stopped;
       return r;
     }
+    if (pages++ >= MAX_PLAN_PAGES) {
+      r.error = Client::SERVER_ERROR;
+      return r;
+    }
+    const std::string cursorBefore = job.cursor();
     Client::ManifestPage page;
     const Client::Error e = ports.fetchManifest(job.query(), page);
     // The cursor no longer fits (400) or its contract changed: enumerate again from the start.
@@ -453,8 +538,13 @@ PlanResult plan(Job& job, Ports& ports) {
       r.status = transient ? PlanStatus::Stopped : PlanStatus::Error;
       return r;
     }
-    if (!job.appendPlanPage(page)) {
-      r.error = Client::FILE_ERROR;
+    if (page.hasNext && page.nextCursor == cursorBefore) {
+      r.error = Client::SERVER_ERROR;  // no progress: never ask for the same page forever
+      return r;
+    }
+    const Client::Error appended = job.appendPlanPage(page);
+    if (appended != Client::OK) {
+      r.error = appended;  // the card or RAM; the job stays resumable from its saved cursor
       return r;
     }
   }
@@ -466,7 +556,8 @@ namespace {
 bool sameEvidence(const BookOrbitLibrary::Entry& local, const BookOrbitCatalogSnapshot::Item& item) {
   if (local.fileId != item.fileId) return false;
   if (!item.fileHash.empty()) return local.fileHash == item.fileHash;
-  return !item.contentVersion.empty() && local.contentVersion == item.contentVersion;
+  // No hash (a server-built variant): the same file id with no conflicting version is kept.
+  return local.contentVersion.empty() || item.contentVersion.empty() || local.contentVersion == item.contentVersion;
 }
 }  // namespace
 
@@ -483,7 +574,19 @@ Preflight preflight(Job& job, BookOrbitLibrary::Store& library, Ports& ports) {
     library.findMany(ids.data(), ids.size(), found.data(), hit);
     for (size_t k = 0; k < ids.size(); ++k) {
       // Estimate only: the run itself re-checks the file on the card before deciding.
-      if (hit[k] && sameEvidence(found[k], items[k])) continue;
+      if (hit[k] && sameEvidence(found[k], items[k])) {
+        p.localMatches++;
+        continue;
+      }
+      if (hit[k] && found[k].fileId == items[k].fileId) {
+        // An indexed copy of an older server version: replaced only when no reading state is tied
+        // to it (otherwise the run reports it and keeps the original).
+        if (ports.localStateAt(found[k].path)) {
+          p.keptForState++;
+          continue;
+        }
+        p.replacements++;
+      }
       p.toDownload++;
       if (!hit[k]) p.newIndexEntries++;
       p.neededBytes += items[k].sizeKnown ? items[k].sizeBytes : UNKNOWN_SIZE_ESTIMATE;
@@ -552,35 +655,66 @@ BookOrbitLibrary::Entry entryFor(const BookOrbitCatalogSnapshot::Item& item, con
 }
 }  // namespace
 
-size_t Runner::nextPending() const {
-  for (size_t i = 0; i < job_.size(); ++i) {
-    if (job_.state(i) == ItemState::Pending) return i;
-  }
-  return SIZE_MAX;
-}
-
 bool Runner::spaceFor(const uint64_t bytes) {
+  // One free-cluster count per run, then this run's own writes are subtracted. The card is asked
+  // again only when the remaining margin is down to a few books' worth (review finding #7); the
+  // SDK caches its count for 20 seconds anyway. The sync reserve is never part of the margin.
+  const uint64_t need = bytes + SYNC_RESERVE_BYTES;
+  const auto effective = [this]() { return lastFree_ > consumedSinceFree_ ? lastFree_ - consumedSinceFree_ : 0; };
+  if (haveFree_ && effective() >= need + REQUERY_MARGIN_BYTES) return true;
   uint64_t free = 0;
-  if (!ports_.freeBytes(free)) return true;  // unknown: a failed write pauses the run instead
-  // The card's free count is cached for a while; count what this run wrote since it last changed.
+  if (!ports_.freeBytes(free)) {
+    freeUnknown_ = true;
+    return true;  // unknown: a failed write pauses the run instead
+  }
+  freeQueries_++;
   if (!haveFree_ || free != lastFree_) {
     haveFree_ = true;
     lastFree_ = free;
-    consumedSinceFree_ = 0;
+    consumedSinceFree_ = 0;  // a fresh count already includes what this run wrote
   }
-  const uint64_t effective = free > consumedSinceFree_ ? free - consumedSinceFree_ : 0;
-  return effective >= bytes + SYNC_RESERVE_BYTES;
+  return effective() >= need;
+}
+
+namespace {
+// True when `local` is this account's copy of the same server file, as far as the evidence goes.
+// With a hash, the hash decides. Without one (a server-built variant), the same file id and a size
+// that is unknown or equal, with no conflicting recorded version, keeps the copy: this never
+// replaces anything, so the worst case is keeping an older variant (review: below-threshold item).
+bool sameWithoutHash(const BookOrbitLibrary::Entry& local, const BookOrbitCatalogSnapshot::Item& item,
+                     const uint64_t size) {
+  if (local.fileId != item.fileId) return false;
+  if (item.sizeKnown && size != item.sizeBytes) return false;
+  return local.contentVersion.empty() || item.contentVersion.empty() || local.contentVersion == item.contentVersion;
+}
+}  // namespace
+
+// Records `state` for book `index`; a checkpoint that cannot be written pauses the run instead of
+// leaving the book Pending in RAM to be fetched again on the next step (review finding #1).
+bool Runner::mark(StepResult& r, const ItemState state, const uint8_t attempts, const StepStatus onSuccess) {
+  if (!job_.setState(r.index, state, attempts)) {
+    r.status = StepStatus::Paused;
+    r.error = Client::FILE_ERROR;
+    return false;
+  }
+  r.status = onSuccess;
+  return true;
 }
 
 StepResult Runner::resolveWithoutTransfer(const size_t index, const BookOrbitCatalogSnapshot::Item& item,
-                                          const std::string& dest, bool& needsTransfer, bool& mayReplace) {
+                                          const std::string& dest, Transfer& transfer) {
   StepResult r;
   r.index = index;
-  r.status = StepStatus::Skipped;
-  needsTransfer = false;
-  mayReplace = false;
+  transfer = Transfer::None;
+  const uint8_t attempts = job_.attempts(index);
   BookOrbitLibrary::Entry local;
-  const bool inIndex = library_.find(item.bookId, local);
+  const BookOrbitLibrary::Lookup lookup = library_.lookup(item.bookId, local);
+  if (lookup == BookOrbitLibrary::Lookup::IoError) {
+    r.status = StepStatus::Paused;
+    r.error = Client::FILE_ERROR;
+    return r;
+  }
+  const bool inIndex = lookup == BookOrbitLibrary::Lookup::Found;
   uint64_t size = 0;
   // 1. This account's indexed copy of the same file, with matching evidence: nothing to fetch.
   if (inIndex && local.fileId == item.fileId && ports_.fileSize(local.path, size) &&
@@ -590,17 +724,27 @@ StepResult Runner::resolveWithoutTransfer(const size_t index, const BookOrbitCat
       same = local.fileHash == item.fileHash && local.hashVerified;
       if (!same) same = ports_.partialMd5(local.path) == item.fileHash;
     } else {
-      same = !item.contentVersion.empty() && local.contentVersion == item.contentVersion;
+      same = sameWithoutHash(local, item, size);
     }
     if (same) {
-      job_.setState(index, ItemState::AlreadyLocal, job_.attempts(index));
+      mark(r, ItemState::AlreadyLocal, attempts, StepStatus::Skipped);
       return r;
     }
   }
-  // 2. Nothing at the destination: a plain download.
+  const bool state = ports_.localStateAt(dest);
+  // 2. Nothing at the destination.
   uint64_t destSize = 0;
   if (!ports_.fileSize(dest, destSize)) {
-    needsTransfer = true;
+    if (!state) {
+      transfer = Transfer::Fresh;
+      return r;
+    }
+    // Reading state outlived its file. Only the same bytes (proved by hash) may inherit it.
+    if (inIndex && local.path == dest && !item.fileHash.empty() && local.fileHash == item.fileHash) {
+      transfer = Transfer::KeepState;
+      return r;
+    }
+    mark(r, ItemState::LocalState, attempts, StepStatus::Skipped);
     return r;
   }
   // 3. Something is there. The right bytes (e.g. the index was lost) are linked, never refetched.
@@ -612,22 +756,40 @@ StepResult Runner::resolveWithoutTransfer(const size_t index, const BookOrbitCat
       r.error = Client::FILE_ERROR;
       return r;
     }
-    job_.setState(index, ItemState::AlreadyLocal, job_.attempts(index));
+    mark(r, ItemState::AlreadyLocal, attempts, StepStatus::Skipped);
     return r;
   }
-  // 4. Our own copy of an OLDER server version may be replaced, and only by a download that can be
-  // verified by hash. A copy whose recorded identity already matches but whose bytes differ was
-  // changed on the card; it is left alone and reported.
+  // 4. Our own copy of an OLDER server version may be replaced, only by a download verified by
+  // hash, and never over local reading state (review finding #8): replacing would clear the
+  // book's cache (progress, stats, sync position) or leave bookmarks pointing into other text.
   const bool serverChanged = local.fileHash != item.fileHash &&
                              (local.contentVersion.empty() || local.contentVersion != item.contentVersion);
   if (inIndex && local.path == dest && !item.fileHash.empty() && serverChanged) {
-    needsTransfer = true;
-    mayReplace = true;
+    if (state) {
+      mark(r, ItemState::LocalState, attempts, StepStatus::Skipped);
+      return r;
+    }
+    transfer = Transfer::Replace;
     return r;
   }
   // 5. Anything else stays exactly as it is.
-  job_.setState(index, ItemState::Conflict, job_.attempts(index));
+  mark(r, ItemState::Conflict, attempts, StepStatus::Skipped);
   return r;
+}
+
+size_t Runner::nextPending() const {
+  // Fewest attempts first, so a book that just hit a server error waits behind the others.
+  size_t best = SIZE_MAX;
+  uint8_t bestAttempts = 0xFF;
+  for (size_t i = 0; i < job_.size(); ++i) {
+    if (job_.state(i) != ItemState::Pending) continue;
+    if (best == SIZE_MAX || job_.attempts(i) < bestAttempts) {
+      best = i;
+      bestAttempts = job_.attempts(i);
+      if (bestAttempts == 0) break;
+    }
+  }
+  return best;
 }
 
 StepResult Runner::step() {
@@ -643,22 +805,25 @@ StepResult Runner::step() {
   const uint8_t attempts = job_.attempts(i);
   BookOrbitCatalogSnapshot::Item item;
   if (!job_.item(i, item)) {
-    job_.setState(i, ItemState::Failed, attempts);
-    r.status = StepStatus::Skipped;
+    mark(r, ItemState::Failed, attempts, StepStatus::Skipped);  // unreadable planned record
     return r;
   }
   if (item.fileId.empty()) {
-    job_.setState(i, ItemState::NoFile, attempts);
-    r.status = StepStatus::Skipped;
+    mark(r, ItemState::NoFile, attempts, StepStatus::Skipped);
     return r;
   }
   const std::string dest = BookOrbitLibrary::downloadPath(owner_, item.bookId, item.fileId, item.title, sha256_);
-  bool needsTransfer = false;
-  bool mayReplace = false;
-  const StepResult resolved = resolveWithoutTransfer(i, item, dest, needsTransfer, mayReplace);
-  if (!needsTransfer) return resolved;
+  Transfer transfer = Transfer::None;
+  const StepResult resolved = resolveWithoutTransfer(i, item, dest, transfer);
+  if (transfer == Transfer::None) return resolved;
   BookOrbitLibrary::Entry local;
-  if (!library_.find(item.bookId, local) && library_.full()) {
+  const BookOrbitLibrary::Lookup lookup = library_.lookup(item.bookId, local);
+  if (lookup == BookOrbitLibrary::Lookup::IoError) {
+    r.status = StepStatus::Paused;
+    r.error = Client::FILE_ERROR;
+    return r;
+  }
+  if (lookup == BookOrbitLibrary::Lookup::NotFound && library_.full()) {
     r.status = StepStatus::IndexFull;
     return r;
   }
@@ -667,41 +832,32 @@ StepResult Runner::step() {
     return r;
   }
   VerifyContext verify{&ports_, &item};
-  const Client::Error e = ports_.download(item.fileId, dest, &verifyTemp, &verify);
+  // The reader cache is cleared only where no reading state exists (fresh/replace without state);
+  // KeepState keeps it because the verified bytes are the ones it was built from.
+  const Client::Error e =
+      ports_.download(item.fileId, dest, &verifyTemp, &verify, /*clearReaderCache=*/transfer != Transfer::KeepState);
   r.error = e;
-  const auto retryLater = [&]() {
-    const uint8_t next = static_cast<uint8_t>(attempts + 1);
-    if (next >= MAX_ATTEMPTS) {
-      job_.setState(i, ItemState::Failed, next);
-      r.status = StepStatus::Skipped;
-    } else {
-      job_.setState(i, ItemState::Pending, next);
-      r.status = StepStatus::Paused;
-    }
-  };
+  const uint8_t nextAttempts = static_cast<uint8_t>(attempts + 1);
   switch (e) {
     case Client::OK: {
       consumedSinceFree_ += verify.size;
       const auto entry = entryFor(item, dest, ports_.now(), !item.fileHash.empty(), item.sizeKnown);
       if (library_.upsert(entry) != BookOrbitLibrary::Upsert::Ok) {
-        // The verified file is on the card; the next step links it by hash (or reports it).
+        // The verified file is on the card; the next run links it by hash (or reports it).
         r.status = StepStatus::Paused;
         r.error = Client::FILE_ERROR;
         return r;
       }
-      job_.setState(i, ItemState::Done, attempts);
-      r.status = StepStatus::Downloaded;
+      mark(r, ItemState::Done, attempts, StepStatus::Downloaded);
       return r;
     }
     case Client::VERIFY_FAILED:
     case Client::BAD_REQUEST:
-      job_.setState(i, ItemState::Failed, static_cast<uint8_t>(attempts + 1));
-      r.status = StepStatus::Skipped;
+      mark(r, ItemState::Failed, nextAttempts, StepStatus::Skipped);
       return r;
     case Client::FORBIDDEN:
     case Client::UNSUPPORTED:
-      job_.setState(i, ItemState::Forbidden, attempts);
-      r.status = StepStatus::Skipped;
+      mark(r, ItemState::Forbidden, attempts, StepStatus::Skipped);
       return r;
     case Client::AUTH_FAILED:
     case Client::NO_CREDENTIALS:
@@ -710,16 +866,18 @@ StepResult Runner::step() {
     case Client::NETWORK_ERROR:
     case Client::LOW_MEMORY:
     case Client::ABORTED:
+    case Client::FILE_ERROR:  // the card, not the book: pause with nothing counted against it
       r.status = StepStatus::Paused;
       return r;
-    case Client::FILE_ERROR:
     case Client::SERVER_ERROR:
     case Client::JSON_ERROR:
-      retryLater();
+      // One server error does not stop the run: the book goes behind the others and is retried,
+      // up to MAX_ATTEMPTS, after them.
+      mark(r, nextAttempts >= MAX_ATTEMPTS ? ItemState::Failed : ItemState::Pending, nextAttempts,
+           StepStatus::Skipped);
       return r;
   }
-  retryLater();
-  (void)mayReplace;  // the replacement itself is downloadFile's verified temp transaction
+  r.status = StepStatus::Paused;
   return r;
 }
 

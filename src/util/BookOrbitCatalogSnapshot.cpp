@@ -299,7 +299,13 @@ bool Store::finish(const uint32_t now, const bool lastPage) {
   if (!AtomicFileReplace::recover(MODULE, livePath_)) return false;
   const std::string tmp = AtomicFileReplace::tmpPath(livePath_);
   Storage.remove(tmp.c_str());
-  std::vector<uint64_t> seen;
+  // Duplicates come only from a page appended again after its cursor checkpoint was lost, and that
+  // copy always lands right after the first one. A ring of the last DEDUPE_WINDOW kept ids (2 KiB,
+  // at least one maximum-size manifest page) therefore finds every duplicate without a RAM set
+  // that grows with the catalog (review finding #2).
+  std::unique_ptr<uint64_t[]> window(new (std::nothrow) uint64_t[DEDUPE_WINDOW]);
+  if (!window) return false;
+  size_t windowCount = 0, windowNext = 0;
   size_t kept = 0;
   {
     HalFile in, out;
@@ -313,9 +319,12 @@ bool Store::finish(const uint32_t now, const bool lastPage) {
         continue;
       }
       const uint64_t h = BookOrbitRank::fnv64(item.bookId);
-      const auto it = std::lower_bound(seen.begin(), seen.end(), h);
-      if (it != seen.end() && *it == h) continue;  // a page fetched twice across an interruption
-      seen.insert(it, h);
+      bool dup = false;
+      for (size_t k = 0; k < windowCount && !dup; ++k) dup = window[k] == h;
+      if (dup) continue;  // a page fetched twice across an interruption
+      window[windowNext] = h;
+      windowNext = (windowNext + 1) % DEDUPE_WINDOW;
+      if (windowCount < DEDUPE_WINDOW) windowCount++;
       ok = out.write(record_, RECORD_BYTES) == RECORD_BYTES;
       kept++;
     }
@@ -344,8 +353,8 @@ bool Store::readAt(const uint16_t ordinal, Item& out) {
   return f.read(record_, RECORD_BYTES) == static_cast<int>(RECORD_BYTES) && decode(record_, out);
 }
 
-bool Store::ordered(const std::string& search, std::vector<uint16_t>& out) {
-  out.clear();
+bool Store::ordered(const std::string& search, BookOrbitBounded::OrdinalList& out) {
+  out.release();
   uint8_t flags = 0;
   uint32_t savedAt = 0, startedAt = 0;
   size_t records = 0;
@@ -357,7 +366,7 @@ bool Store::ordered(const std::string& search, std::vector<uint16_t>& out) {
     if (Storage.exists(viewPath_.c_str()) && Storage.openFileForRead(MODULE, viewPath_, v) &&
         v.read(head, sizeof(head)) == static_cast<int>(sizeof(head)) && memcmp(head, VIEW_MAGIC, 4) == 0 &&
         getU32(head + 8) == savedAt && getU32(head + 12) == records && v.fileSize() == sizeof(head) + 2 * records) {
-      out.resize(records);
+      if (!out.assign(records, 0)) return false;
       haveView = true;
       for (size_t i = 0; haveView && i < records; ++i) {
         uint8_t b[2];
@@ -365,7 +374,7 @@ bool Store::ordered(const std::string& search, std::vector<uint16_t>& out) {
         out[i] = static_cast<uint16_t>(b[0] | b[1] << 8);
         haveView = haveView && out[i] < records;
       }
-      if (!haveView) out.clear();
+      if (!haveView) out.release();
     }
   }
   if (!haveView) {
@@ -383,15 +392,21 @@ bool Store::ordered(const std::string& search, std::vector<uint16_t>& out) {
         BookOrbitRank::textKey(item.title, keys[n]);
         keys[n].ordinal = static_cast<uint16_t>(i);
       } else {
-        out.push_back(static_cast<uint16_t>(i));  // no sort memory: server (book id) order
+        // No sort memory: server (book id) order, in a list sized once for every record.
+        if (out.capacity() == 0 && !out.reserve(records)) return false;
+        out.push(static_cast<uint16_t>(i), records);
       }
       n++;
     }
     if (keys) {
       BookOrbitRank::sortKeys(keys.get(), n);
-      out.resize(n);
-      for (size_t i = 0; i < n; ++i) out[i] = keys[i].ordinal;
-      keys.reset();
+      std::unique_ptr<uint16_t[]> sorted(new (std::nothrow) uint16_t[n ? n : 1]);
+      if (!sorted) return false;
+      for (size_t i = 0; i < n; ++i) sorted[i] = keys[i].ordinal;
+      keys.reset();  // before the list is allocated: peak use stays at the keys
+      if (!out.assign(n, 0)) return false;
+      for (size_t i = 0; i < n; ++i) out[i] = sorted[i];
+      sorted.reset();
       HalFile v;
       if (n == records && Storage.openFileForWrite(MODULE, viewPath_, v)) {
         uint8_t head[16] = {};
@@ -422,7 +437,7 @@ bool Store::ordered(const std::string& search, std::vector<uint16_t>& out) {
       out[kept++] = o;
     }
   }
-  out.resize(kept);
+  out.truncate(kept);
   return true;
 }
 
@@ -445,9 +460,14 @@ RefreshResult refresh(Store& store, ManifestSource& source, const std::string& d
     r.restarted = true;
     return true;
   };
+  uint32_t requests = 0;
   for (;;) {
     if (source.shouldStop() || r.pages >= maxPages) {
       r.stopped = true;
+      return r;
+    }
+    if (requests++ >= MAX_REFRESH_PAGES) {
+      r.error = Client::SERVER_ERROR;  // a server that never ends the enumeration cannot hold us
       return r;
     }
     Client::ManifestQuery query;
@@ -465,6 +485,10 @@ RefreshResult refresh(Store& store, ManifestSource& source, const std::string& d
     if (page.restartRequired) {
       if (restart()) continue;
       r.error = Client::SERVER_ERROR;
+      return r;
+    }
+    if (page.hasNext && page.nextCursor == cursor) {
+      r.error = Client::SERVER_ERROR;  // the same page again: no progress is possible
       return r;
     }
     if (!store.appendPage(page)) {

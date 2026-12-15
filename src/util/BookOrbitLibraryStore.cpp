@@ -293,9 +293,13 @@ bool Store::openIndex(HalFile& f, size_t& records) {
 }
 
 bool Store::readRecord(HalFile& f, const size_t index, Entry& out) {
-  if (!f.seekSet(HEADER_BYTES + index * RECORD_BYTES)) return false;
-  if (f.read(record_, RECORD_BYTES) != static_cast<int>(RECORD_BYTES)) return false;
-  return decode(record_, out);
+  return readRecordStatus(f, index, out) == RecordRead::Ok;
+}
+
+Store::RecordRead Store::readRecordStatus(HalFile& f, const size_t index, Entry& out) {
+  if (!f.seekSet(HEADER_BYTES + index * RECORD_BYTES)) return RecordRead::IoError;
+  if (f.read(record_, RECORD_BYTES) != static_cast<int>(RECORD_BYTES)) return RecordRead::IoError;
+  return decode(record_, out) ? RecordRead::Ok : RecordRead::Corrupt;
 }
 
 namespace {
@@ -315,6 +319,23 @@ uint32_t Store::nextGeneration() {
   g = std::max(g, derivedGeneration(keysPath_, KEYS_MAGIC));
   for (size_t s = 0; s < SORT_COUNT; ++s) g = std::max(g, derivedGeneration(viewPath(static_cast<Sort>(s)), VIEW_MAGIC));
   return g + 1;
+}
+
+bool Store::prepareNeedsWork() {
+  if (prepared_ || !enabled()) return false;
+  const HalStorage::PathStatus status = Storage.probePath(indexPath_.c_str());
+  if (status == HalStorage::PathStatus::Error) return false;  // prepare() fails fast
+  if (status == HalStorage::PathStatus::Absent) {
+    return Storage.probePath(legacyPath_.c_str()) != HalStorage::PathStatus::Absent ||
+           Storage.probePath(idsDir_.c_str()) != HalStorage::PathStatus::Absent;
+  }
+  HalFile f;
+  if (!Storage.openFileForRead(MODULE, indexPath_, f)) return false;
+  uint32_t generation = 0;
+  bool owned = false;
+  if (!readHeader(f, generation, owned) || !owned) return true;
+  const size_t size = f.fileSize();
+  return size < HEADER_BYTES || (size - HEADER_BYTES) % RECORD_BYTES != 0;
 }
 
 bool Store::prepare() {
@@ -539,47 +560,64 @@ bool Store::ensureKeys(size_t& records) {
 // Finds the record whose bookId (or, when bookId is empty, path) equals the argument: one
 // sequential keys.bin read, then a confirming record read per hash hit. Falls back to a record
 // scan when the keys cannot be read.
-bool Store::findOrdinal(const std::string& bookId, const std::string& path, size_t& ordinal, Entry& out) {
+// Finds the record whose bookId (or, when bookId is empty, path) equals the argument: one
+// sequential keys.bin read, then a confirming record read per hash hit. A keys file that cannot be
+// read to the end falls back to a full record scan, and a record that cannot be read makes the
+// answer IoError, never "not found" -- an upsert must not append a second entry for a book whose
+// first entry it merely failed to read (review: below-threshold item).
+Lookup Store::findOrdinal(const std::string& bookId, const std::string& path, size_t& ordinal, Entry& out) {
   size_t records = 0;
   {
     HalFile f;
-    if (!openIndex(f, records)) return false;
+    if (!openIndex(f, records)) return Lookup::IoError;
   }
-  if (records == 0) return false;
+  if (records == 0) return Lookup::NotFound;
   const bool byId = !bookId.empty();
   const auto matches = [&](const Entry& e) { return byId ? e.bookId == bookId : e.path == path; };
   const bool keysOk = ensureKeys(records);
   HalFile in;
   size_t n = 0;
-  if (!openIndex(in, n) || n == 0) return false;
+  if (!openIndex(in, n)) return Lookup::IoError;
+  if (n == 0) return Lookup::NotFound;
   Entry e;
-  HalFile kf;
-  if (keysOk && Storage.openFileForRead(MODULE, keysPath_, kf) && kf.seekSet(DERIVED_HEADER_BYTES)) {
-    const uint32_t want = BookOrbitRank::fnv32(byId ? bookId : path);
-    const size_t slot = byId ? 0 : 4;
-    constexpr size_t PER_CHUNK = RECORD_BYTES / KEY_ENTRY_BYTES;
-    for (size_t base = 0; base < n; base += PER_CHUNK) {
-      const size_t take = std::min(PER_CHUNK, n - base);
-      if (kf.read(scratch_, take * KEY_ENTRY_BYTES) != static_cast<int>(take * KEY_ENTRY_BYTES)) break;
-      for (size_t j = 0; j < take; ++j) {
-        if (getU32(scratch_ + j * KEY_ENTRY_BYTES + slot) != want) continue;
-        if (readRecord(in, base + j, e) && matches(e)) {
-          ordinal = base + j;
-          out = std::move(e);
-          return true;
+  bool scanned = false;
+  {
+    HalFile kf;
+    if (keysOk && Storage.openFileForRead(MODULE, keysPath_, kf) && kf.seekSet(DERIVED_HEADER_BYTES)) {
+      const uint32_t want = BookOrbitRank::fnv32(byId ? bookId : path);
+      const size_t slot = byId ? 0 : 4;
+      constexpr size_t PER_CHUNK = RECORD_BYTES / KEY_ENTRY_BYTES;
+      scanned = true;
+      for (size_t base = 0; base < n && scanned; base += PER_CHUNK) {
+        const size_t take = std::min(PER_CHUNK, n - base);
+        if (kf.read(scratch_, take * KEY_ENTRY_BYTES) != static_cast<int>(take * KEY_ENTRY_BYTES)) {
+          scanned = false;  // short keys: decide from the records instead
+          break;
+        }
+        for (size_t j = 0; j < take; ++j) {
+          if (getU32(scratch_ + j * KEY_ENTRY_BYTES + slot) != want) continue;
+          const RecordRead rr = readRecordStatus(in, base + j, e);
+          if (rr == RecordRead::IoError) return Lookup::IoError;
+          if (rr == RecordRead::Ok && matches(e)) {
+            ordinal = base + j;
+            out = std::move(e);
+            return Lookup::Found;
+          }
         }
       }
     }
-    return false;
   }
+  if (scanned) return Lookup::NotFound;
   for (size_t i = 0; i < n; ++i) {
-    if (readRecord(in, i, e) && matches(e)) {
+    const RecordRead rr = readRecordStatus(in, i, e);
+    if (rr == RecordRead::IoError) return Lookup::IoError;
+    if (rr == RecordRead::Ok && matches(e)) {
       ordinal = i;
       out = std::move(e);
-      return true;
+      return Lookup::Found;
     }
   }
-  return false;
+  return Lookup::NotFound;
 }
 
 size_t Store::count() {
@@ -589,14 +627,18 @@ size_t Store::count() {
   return openIndex(f, records) ? records : 0;
 }
 
-bool Store::find(const std::string& bookId, Entry& out) {
+Lookup Store::lookup(const std::string& bookId, Entry& out) {
+  if (bookId.empty()) return Lookup::NotFound;
+  if (!prepare()) return Lookup::IoError;
   size_t ordinal = 0;
-  return !bookId.empty() && prepare() && findOrdinal(bookId, "", ordinal, out);
+  return findOrdinal(bookId, "", ordinal, out);
 }
+
+bool Store::find(const std::string& bookId, Entry& out) { return lookup(bookId, out) == Lookup::Found; }
 
 bool Store::findByPath(const std::string& path, Entry& out) {
   size_t ordinal = 0;
-  return !path.empty() && prepare() && findOrdinal("", path, ordinal, out);
+  return !path.empty() && prepare() && findOrdinal("", path, ordinal, out) == Lookup::Found;
 }
 
 bool Store::readAt(const uint16_t ordinal, Entry& out) {
@@ -615,7 +657,9 @@ Upsert Store::upsert(const Entry& entry) {
   if (!prepare()) return Upsert::IoError;
   size_t ordinal = SIZE_MAX;
   Entry existing;
-  const bool found = findOrdinal(entry.bookId, "", ordinal, existing);
+  const Lookup lookup = findOrdinal(entry.bookId, "", ordinal, existing);
+  if (lookup == Lookup::IoError) return Upsert::IoError;
+  const bool found = lookup == Lookup::Found;
   size_t records = 0;
   {
     HalFile f;
@@ -688,8 +732,8 @@ void Store::markDownloaded(const std::string* bookIds, const size_t count, uint8
   }
 }
 
-bool Store::loadView(const Sort sort, const size_t records, std::vector<uint16_t>& out, bool& degraded) {
-  out.clear();
+bool Store::loadView(const Sort sort, const size_t records, BookOrbitBounded::OrdinalList& out, bool& degraded) {
+  out.release();
   degraded = false;
   const std::string path = viewPath(sort);
   {
@@ -702,7 +746,7 @@ bool Store::loadView(const Sort sort, const size_t records, std::vector<uint16_t
       const size_t size = f.fileSize();
       const size_t n = (size - DERIVED_HEADER_BYTES) / 2;
       if ((size - DERIVED_HEADER_BYTES) % 2 == 0 && n <= records) {
-        out.resize(n);
+        if (!out.assign(n, 0)) return false;  // no 2-byte-per-book list: say so, never abort
         bool ok = true;
         for (size_t at = 0; ok && at < n;) {
           const size_t take = std::min(n - at, RECORD_BYTES / 2);
@@ -714,7 +758,7 @@ bool Store::loadView(const Sort sort, const size_t records, std::vector<uint16_t
           at += take;
         }
         if (ok) return true;
-        out.clear();
+        out.release();
       }
     }
   }
@@ -724,7 +768,7 @@ bool Store::loadView(const Sort sort, const size_t records, std::vector<uint16_t
     // Like CrossPoint's index: no sort memory means record order, never a failed library.
     LOG_ERR(MODULE, "No memory to sort %u books; showing them in index order", static_cast<unsigned>(records));
     degraded = true;
-    out.resize(records);
+    if (!out.assign(records, 0)) return false;
     for (size_t i = 0; i < records; ++i) out[i] = static_cast<uint16_t>(sort == Sort::Recent ? records - 1 - i : i);
     return true;
   }
@@ -751,9 +795,14 @@ bool Store::loadView(const Sort sort, const size_t records, std::vector<uint16_t
     }
   }
   BookOrbitRank::sortKeys(keys.get(), n);
-  out.resize(n);
-  for (size_t i = 0; i < n; ++i) out[i] = keys[i].ordinal;
+  // The sort keys are freed before the 2-byte list is allocated, so peak use stays at the keys.
+  std::unique_ptr<uint16_t[]> sorted(new (std::nothrow) uint16_t[n ? n : 1]);
+  if (!sorted) return false;
+  for (size_t i = 0; i < n; ++i) sorted[i] = keys[i].ordinal;
   keys.reset();
+  if (!out.assign(n, 0)) return false;
+  for (size_t i = 0; i < n; ++i) out[i] = sorted[i];
+  sorted.reset();
   // Persist (best effort): a failure only means sorting again next time.
   const std::string tmp = AtomicFileReplace::tmpPath(path);
   Storage.remove(tmp.c_str());
@@ -786,8 +835,8 @@ bool Store::loadView(const Sort sort, const size_t records, std::vector<uint16_t
   return true;
 }
 
-bool Store::ordered(const Sort sort, const std::string& search, std::vector<uint16_t>& out, bool* degraded) {
-  out.clear();
+bool Store::ordered(const Sort sort, const std::string& search, BookOrbitBounded::OrdinalList& out, bool* degraded) {
+  out.release();
   if (degraded) *degraded = false;
   if (!prepare()) return false;
   size_t records = 0;
@@ -811,13 +860,13 @@ bool Store::ordered(const Sort sort, const std::string& search, std::vector<uint
       out[kept++] = ordinal;
     }
   }
-  out.resize(kept);
+  out.truncate(kept);
   return true;
 }
 
 size_t Store::page(const size_t skip, Entry* out, const size_t max) {
   if (out == nullptr || max == 0) return 0;
-  std::vector<uint16_t> order;
+  BookOrbitBounded::OrdinalList order;
   if (!ordered(Sort::Recent, "", order)) return 0;
   size_t filled = 0;
   for (size_t i = skip; i < order.size() && filled < max; ++i) {
@@ -843,22 +892,30 @@ bool endsWith(const std::string& s, const char* suffix) {
   return s.size() > n && s.compare(s.size() - n, n, suffix) == 0;
 }
 
-// Sorted set of 64-bit bookId hashes: one entry per adopted book, so the first identity source
-// that names a book wins. 8 bytes per book, released when the rebuild ends.
-struct SeenSet {
-  std::vector<uint64_t> hashes;
-  bool insert(const std::string& bookId) {
-    const uint64_t h = BookOrbitRank::fnv64(bookId);
-    const auto it = std::lower_bound(hashes.begin(), hashes.end(), h);
-    if (it != hashes.end() && *it == h) return false;
-    hashes.insert(it, h);
-    return true;
-  }
-};
 }  // namespace
+
+// Duplicates across identity sources are found on the card, not in a RAM set that would grow to
+// 32 KiB at 4,096 books (review finding #2): once a book is emitted it has a valid sidecar (it was
+// read from one, or one was just written), so a later source naming the same book is skipped by
+// probing that sidecar. The few books whose sidecar could not be written are remembered in a fixed
+// 32-entry list; more failures than that abandon the rebuild and keep the previous index.
+bool Store::sidecarNames(const std::string& bookId) {
+  HalFile f;
+  uint8_t header[SIDECAR_HEADER_BYTES];
+  Entry e;
+  const std::string path = sidecarPath(bookId);
+  if (!Storage.exists(path.c_str()) || !Storage.openFileForRead(MODULE, path, f) ||
+      f.read(header, sizeof(header)) != static_cast<int>(sizeof(header)) || !hasTag(header, SIDECAR_MAGIC, 1) ||
+      memcmp(header + 5, owner_.bytes, BookOrbitOwnerId::BYTES) != 0 ||
+      f.read(scratch_, RECORD_BYTES) != static_cast<int>(RECORD_BYTES)) {
+    return false;
+  }
+  return decode(scratch_, e) && e.bookId == bookId;
+}
 
 RebuildStats Store::rebuildImpl() {
   RebuildStats stats;
+  noSidecarCount_ = 0;
   struct Flag {
     bool& f;
     explicit Flag(bool& b) : f(b) { f = true; }
@@ -869,7 +926,6 @@ RebuildStats Store::rebuildImpl() {
   const uint32_t generation = nextGeneration();
   const std::string tmp = AtomicFileReplace::tmpPath(indexPath_);
   Storage.remove(tmp.c_str());
-  SeenSet seen;
   size_t written = 0;
   bool ok = true;
   {
@@ -882,6 +938,27 @@ RebuildStats Store::rebuildImpl() {
       ok = ok && out.write(record, RECORD_BYTES) == RECORD_BYTES;
       written += RECORD_BYTES;
       stats.total++;
+      if (progress_ && stats.total % 32 == 0) progress_(progressContext_, stats.total);
+    };
+    // A book from the old index or the legacy index that is already emitted (see sidecarNames).
+    const auto alreadyEmitted = [&](const std::string& bookId) {
+      const uint64_t h = BookOrbitRank::fnv64(bookId);
+      for (size_t k = 0; k < noSidecarCount_; ++k) {
+        if (noSidecar_[k] == h) return true;
+      }
+      return sidecarNames(bookId);
+    };
+    // Adopts a record that had no sidecar: writes one, or remembers the book when it cannot.
+    const auto adopt = [&](const std::string& bookId, const uint8_t (&record)[RECORD_BYTES]) {
+      if (!writeSidecar(bookId, record)) {
+        if (noSidecarCount_ >= NO_SIDECAR_SLOTS) {
+          LOG_ERR(MODULE, "Too many sidecar write failures; keeping the previous index");
+          ok = false;
+          return false;
+        }
+        noSidecar_[noSidecarCount_++] = BookOrbitRank::fnv64(bookId);
+      }
+      return true;
     };
     const auto room = [&] { return stats.total < MAX_ENTRIES; };
     // 1. Identity sidecars: authoritative, one per book.
@@ -897,7 +974,7 @@ RebuildStats Store::rebuildImpl() {
         stats.foreignOrCorrupt++;
         return;
       }
-      if (!room() || !seen.insert(e.bookId)) return;
+      if (!room()) return;
       stats.sidecars++;
       emit(record_);
     };
@@ -933,10 +1010,11 @@ RebuildStats Store::rebuildImpl() {
       if (openIndex(in, records)) {
         Entry e;
         for (size_t i = 0; ok && i < records && room(); ++i) {
-          if (!readRecord(in, i, e) || !seen.insert(e.bookId)) continue;
-          if (!writeSidecar(e.bookId, record_)) LOG_ERR(MODULE, "Could not write a sidecar during rebuild");
+          if (!readRecord(in, i, e) || alreadyEmitted(e.bookId)) continue;
+          memcpy(pending_, record_, RECORD_BYTES);  // the probe above may reuse record_ in a later read
+          if (!adopt(e.bookId, pending_)) break;
           stats.fromIndex++;
-          emit(record_);
+          emit(pending_);
         }
       }
     }
@@ -958,10 +1036,10 @@ RebuildStats Store::rebuildImpl() {
         for (size_t i = records; ok && i-- > 0 && room();) {
           if (!in.seekSet(legacy::HEADER_BYTES + i * legacy::RECORD_BYTES) ||
               in.read(buffer, legacy::RECORD_BYTES) != static_cast<int>(legacy::RECORD_BYTES) ||
-              !decodeLegacy(buffer, e) || !encode(e, pending_) || !seen.insert(e.bookId)) {
+              !decodeLegacy(buffer, e) || alreadyEmitted(e.bookId) || !encode(e, pending_)) {
             continue;
           }
-          if (!writeSidecar(e.bookId, pending_)) LOG_ERR(MODULE, "Could not write a sidecar for a legacy entry");
+          if (!adopt(e.bookId, pending_)) break;
           stats.fromLegacy++;
           emit(pending_);
         }

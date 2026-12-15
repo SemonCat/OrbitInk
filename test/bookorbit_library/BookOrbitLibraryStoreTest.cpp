@@ -208,7 +208,7 @@ TEST_F(LibraryStoreTest, MoreThan512BooksAreAllKeptFindableAndBrowsable) {
   EXPECT_TRUE(s->find("0", e)) << "the oldest is not evicted";
   EXPECT_TRUE(s->find("512", e));
   EXPECT_TRUE(s->find(std::to_string(N - 1), e));
-  std::vector<uint16_t> order;
+  BookOrbitBounded::OrdinalList order;
   ASSERT_TRUE(s->ordered(Sort::Title, "", order));
   ASSERT_EQ(order.size(), static_cast<size_t>(N));
   ASSERT_TRUE(s->readAt(order[0], e));
@@ -269,7 +269,7 @@ TEST_F(LibraryStoreTest, OfflineSortsByAuthorSeriesPositionAndRecency) {
   add("c", "", "", "", 200);
   add("d", "bob", "Saga", "2.5", 400);
   const auto ids = [&](Sort sort) {
-    std::vector<uint16_t> order;
+    BookOrbitBounded::OrdinalList order;
     EXPECT_TRUE(s->ordered(sort, "", order));
     std::string out;
     for (const uint16_t o : order) {
@@ -283,7 +283,7 @@ TEST_F(LibraryStoreTest, OfflineSortsByAuthorSeriesPositionAndRecency) {
   EXPECT_EQ(ids(Sort::Series), "bdac") << "2 < 2.5 < 10; no series last";
   EXPECT_EQ(ids(Sort::Recent), "dacb");
   EXPECT_TRUE(testStorage().files.count(s->viewPath(Sort::Series))) << "the permutation is persisted";
-  std::vector<uint16_t> found;
+  BookOrbitBounded::OrdinalList found;
   ASSERT_TRUE(s->ordered(Sort::Title, "saga", found));
   EXPECT_EQ(found.size(), 3u) << "search covers series names";
 }
@@ -292,7 +292,7 @@ TEST_F(LibraryStoreTest, AStaleViewFromAnOlderGenerationIsNeverUsed) {
   auto s = store();
   ASSERT_TRUE(ok(s->upsert(entry("1", "B"))));
   ASSERT_TRUE(ok(s->upsert(entry("2", "A"))));
-  std::vector<uint16_t> order;
+  BookOrbitBounded::OrdinalList order;
   ASSERT_TRUE(s->ordered(Sort::Title, "", order));
   Entry renamed = entry("2", "C");  // replacement: same count, new generation
   ASSERT_TRUE(ok(s->upsert(renamed)));
@@ -490,6 +490,118 @@ TEST_F(LibraryStoreTest, HomesNoRepairStoreNeverMigratesOrRebuilds) {
   auto again = store();
   again->setNoRepair(true);
   EXPECT_TRUE(again->find("1", e));
+}
+
+// ---- Review fixes (independent review of 5cca9e2) ------------------------------------------
+
+// Below-threshold item: an index that cannot be read is never taken as "not indexed", so an upsert
+// cannot append a second entry for the same book.
+TEST_F(LibraryStoreTest, AnUnreadableIndexIsAnIoErrorNotADuplicateAppend) {
+  {
+    auto s = store();
+    for (int i = 1; i <= 3; i++) ASSERT_TRUE(ok(s->upsert(entry(std::to_string(i)))));
+  }
+  auto s = store();
+  Entry e;
+  ASSERT_EQ(s->lookup("3", e), BookOrbitLibrary::Lookup::Found);
+  const size_t before = testStorage().files[s->indexPath()].size();
+  testStorage().failReadErrorAfter = BookOrbitLibrary::HEADER_BYTES + 10;  // records unreadable
+  EXPECT_EQ(s->lookup("3", e), BookOrbitLibrary::Lookup::IoError);
+  EXPECT_EQ(s->upsert(entry("3", "again")), Upsert::IoError);
+  testStorage().failReadErrorAfter = SIZE_MAX;
+  EXPECT_EQ(testStorage().files[s->indexPath()].size(), before) << "nothing appended";
+  EXPECT_EQ(store()->count(), 3u);
+}
+
+TEST_F(LibraryStoreTest, AShortKeysFileFallsBackToTheRecords) {
+  {
+    auto s = store();
+    for (int i = 1; i <= 70; i++) ASSERT_TRUE(ok(s->upsert(entry(std::to_string(i)))));
+  }
+  auto s = store();
+  Entry e;
+  ASSERT_TRUE(s->find("1", e));  // builds keys.bin
+  auto& keys = testStorage().files[s->keysPath()];
+  keys.resize(keys.size() - 8 * 10);  // the last ten key entries are lost
+  EXPECT_EQ(s->lookup("70", e), BookOrbitLibrary::Lookup::Found);
+  ASSERT_TRUE(ok(s->upsert(entry("70", "replaced"))));
+  EXPECT_EQ(s->count(), 70u) << "replaced in place, not appended twice";
+}
+
+// Finding #2: the rebuild finds duplicates on the card (sidecars), not in a RAM set.
+TEST_F(LibraryStoreTest, ARebuildKeepsOneEntryPerBookAcrossSidecarsIndexAndLegacy) {
+  const std::string legacyPath = store()->legacyIndexPath();
+  Entry a = entry("1", "Legacy A");
+  Entry a2 = entry("1", "Legacy A newer");
+  a2.path = "/BookOrbit/1b.epub";
+  testStorage().files[legacyPath] = legacyIndex(owner("alice"), {a, entry("2"), a2, entry("3")});
+  auto s = store();
+  ASSERT_EQ(s->count(), 3u);
+  Entry e;
+  ASSERT_TRUE(s->find("1", e));
+  EXPECT_EQ(e.title, "Legacy A newer");
+  // Rebuild again with index, sidecars and legacy all naming the same books.
+  const auto stats = store()->rebuild();
+  ASSERT_TRUE(stats.ok);
+  EXPECT_EQ(stats.total, 3u);
+  EXPECT_EQ(stats.sidecars, 3u);
+  EXPECT_EQ(stats.fromIndex + stats.fromLegacy, 0u);
+}
+
+TEST_F(LibraryStoreTest, SidecarWriteFailuresDuringMigrationAreBoundedAndNeverDuplicate) {
+  const std::string legacyPath = store()->legacyIndexPath();
+  std::vector<Entry> entries;
+  for (int i = 0; i < 10; i++) {
+    entries.push_back(entry(std::to_string(i)));
+    entries.push_back(entry(std::to_string(i), "duplicate"));  // v1 newest-last duplicates
+  }
+  testStorage().files[legacyPath] = legacyIndex(owner("alice"), entries);
+  testStorage().failOpenWrite = false;
+  auto s = store();
+  // Every sidecar write fails (the ids directory is full, say); the index itself can be written.
+  for (int i = 0; i < 10; i++) testStorage().failWritePaths.insert(AtomicFileReplace::tmpPath(s->sidecarPath(std::to_string(i))));
+  ASSERT_EQ(s->count(), 10u) << "remembered in the fixed list: each book once";
+  testStorage().failWritePaths.clear();
+  // More failures than the fixed list holds: the rebuild is abandoned, the old index stays.
+  std::vector<Entry> many;
+  for (int i = 0; i < 40; i++) many.push_back(entry("m" + std::to_string(i)));
+  testStorage().files[legacyPath] = legacyIndex(owner("alice"), many);
+  testStorage().files.erase(s->indexPath());
+  for (int i = 0; i < 40; i++) testStorage().failWritePaths.insert(AtomicFileReplace::tmpPath(s->sidecarPath("m" + std::to_string(i))));
+  for (int i = 0; i < 10; i++) testStorage().files.erase(s->sidecarPath(std::to_string(i)));
+  EXPECT_FALSE(store()->rebuild().ok);
+}
+
+// Finding #3: the library can tell, cheaply, that opening it will migrate or rebuild first.
+TEST_F(LibraryStoreTest, PrepareNeedsWorkOnlyForMigrationRebuildOrATornTail) {
+  EXPECT_FALSE(store()->prepareNeedsWork()) << "a fresh account";
+  const std::string legacyPath = store()->legacyIndexPath();
+  testStorage().files[legacyPath] = legacyIndex(owner("alice"), {entry("1"), entry("2")});
+  EXPECT_TRUE(store()->prepareNeedsWork()) << "a legacy index to migrate";
+  size_t calls = 0, last = 0;
+  struct Ctx {
+    size_t* calls;
+    size_t* last;
+  } ctx{&calls, &last};
+  auto s = store();
+  s->setProgress([](void* c, size_t books) { ++*static_cast<Ctx*>(c)->calls; *static_cast<Ctx*>(c)->last = books; }, &ctx);
+  ASSERT_TRUE(s->prepare());
+  EXPECT_FALSE(store()->prepareNeedsWork()) << "migrated";
+  testStorage().files[s->indexPath()].push_back(0x01);
+  EXPECT_TRUE(store()->prepareNeedsWork()) << "a torn tail to compact";
+  EXPECT_EQ(calls, 0u) << "progress is reported every 32 books";
+}
+
+TEST_F(LibraryStoreTest, AMigrationReportsProgressEvery32Books) {
+  std::vector<Entry> many;
+  for (int i = 0; i < 70; i++) many.push_back(entry(std::to_string(i)));
+  testStorage().files[store()->legacyIndexPath()] = legacyIndex(owner("alice"), many);
+  std::vector<size_t> seen;
+  auto s = store();
+  s->setProgress([](void* c, size_t books) { static_cast<std::vector<size_t>*>(c)->push_back(books); }, &seen);
+  ASSERT_TRUE(s->prepare());
+  EXPECT_EQ(seen, (std::vector<size_t>{32, 64}));
+  EXPECT_EQ(s->count(), 70u);
 }
 
 }  // namespace

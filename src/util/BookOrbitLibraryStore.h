@@ -3,6 +3,8 @@
 #include <BookOrbitOwnerId.h>
 #include <HalStorage.h>
 
+#include "BookOrbitBounded.h"
+
 #include <cstddef>
 #include <cstdint>
 #include <string>
@@ -126,6 +128,7 @@ enum class Sort : uint8_t { Recent, Title, Author, Series };
 constexpr size_t SORT_COUNT = 4;
 
 enum class Upsert : uint8_t { Ok, Full, Invalid, IoError, Disabled };
+enum class Lookup : uint8_t { Found, NotFound, IoError };
 
 struct RebuildStats {
   bool ok = false;
@@ -150,10 +153,21 @@ class Store {
   bool prepare();
   // Home's paint path: read what is there, never migrate, rebuild or compact (the library does).
   void setNoRepair(bool noRepair) { noRepair_ = noRepair; }
+  // True when prepare() would migrate, rebuild or compact (which can take a while): the caller
+  // shows a status first (review finding #3). Cheap: a few path probes and one header read.
+  bool prepareNeedsWork();
+  // Called every 32 books a rebuild or migration adopts, with the running count.
+  using ProgressFn = void (*)(void* context, size_t books);
+  void setProgress(ProgressFn fn, void* context) {
+    progress_ = fn;
+    progressContext_ = context;
+  }
 
   size_t count();  // books in the index
   bool full() { return count() >= MAX_ENTRIES; }
   bool find(const std::string& bookId, Entry& out);
+  // Like find(), but tells "not indexed" apart from "could not read the index".
+  Lookup lookup(const std::string& bookId, Entry& out);
   bool findByPath(const std::string& path, Entry& out);
   // Inserts or replaces the entry for e.bookId (one entry per book): sidecar first, then the
   // index. A replaced entry moves to the newest position. A new book when full is refused.
@@ -169,7 +183,8 @@ class Store {
   // Record ordinals in `sort` order, filtered to those whose title, authors or series contain
   // `search` (ASCII case-insensitive; empty = all). At most MAX_ENTRIES * 2 bytes. `degraded` is
   // set when the sort allocation failed and record order was used instead.
-  bool ordered(Sort sort, const std::string& search, std::vector<uint16_t>& out, bool* degraded = nullptr);
+  // False also when the ordinal list (2 bytes per book) cannot be allocated.
+  bool ordered(Sort sort, const std::string& search, BookOrbitBounded::OrdinalList& out, bool* degraded = nullptr);
   bool readAt(uint16_t ordinal, Entry& out);
 
   // Rewrites the index from every identity source this owner has: sidecars, then still-valid
@@ -194,12 +209,15 @@ class Store {
   bool appendPending(size_t recordsBefore);
   bool writeSidecar(const std::string& bookId, const uint8_t (&record)[RECORD_BYTES]);
   bool ensureKeys(size_t& records);  // may rebuild (corrupt records); updates `records`
-  bool findOrdinal(const std::string& bookId, const std::string& path, size_t& ordinal, Entry& out);
-  bool loadView(Sort sort, size_t records, std::vector<uint16_t>& out, bool& degraded);
+  enum class RecordRead : uint8_t { Ok, Corrupt, IoError };
+  RecordRead readRecordStatus(HalFile& f, size_t index, Entry& out);
+  Lookup findOrdinal(const std::string& bookId, const std::string& path, size_t& ordinal, Entry& out);
+  bool loadView(Sort sort, size_t records, BookOrbitBounded::OrdinalList& out, bool& degraded);
   bool readHeader(HalFile& f, uint32_t& generation, bool& owned);
   void encodeHeader(uint8_t* out, uint32_t generation) const;
   uint32_t nextGeneration();
   RebuildStats rebuildImpl();
+  bool sidecarNames(const std::string& bookId);  // a valid sidecar of this owner names bookId
 
   BookOrbitOwnerId owner_;
   BookOrbitSha256Fn sha256_ = nullptr;
@@ -216,6 +234,11 @@ class Store {
   uint8_t record_[RECORD_BYTES] = {};
   uint8_t pending_[RECORD_BYTES] = {};
   uint8_t scratch_[RECORD_BYTES] = {};
+  static constexpr size_t NO_SIDECAR_SLOTS = 32;
+  uint64_t noSidecar_[NO_SIDECAR_SLOTS] = {};
+  size_t noSidecarCount_ = 0;
+  ProgressFn progress_ = nullptr;
+  void* progressContext_ = nullptr;
 };
 
 }  // namespace BookOrbitLibrary
