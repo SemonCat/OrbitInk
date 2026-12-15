@@ -3,6 +3,7 @@
 # lib/KOReaderSync/ProgressPullPolicy.h. No stubs needed: two float comparisons and nothing else.
 add_executable(ProgressPullPolicyTest
   ProgressPullPolicyTest.cpp
+  PositionDifferencePolicyTest.cpp
 )
 target_include_directories(ProgressPullPolicyTest PRIVATE
   ${REPO_ROOT}/lib/KOReaderSync

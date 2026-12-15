@@ -8,6 +8,7 @@
 #include <HalClock.h>
 #include <HalGPIO.h>
 #include <Logging.h>
+#include <PositionDifferencePolicy.h>
 #include <ProgressPullPolicy.h>
 #include <WiFi.h>
 
@@ -321,8 +322,23 @@ void drainStats(BookOrbitSyncClient::Session& session, const std::string& epubPa
   }
 }
 
+// "When positions differ": BookOrbit still serves the very event this device kept its own place
+// over (PositionDifferencePolicy::keptStillHolds), and the local event is still the one compared.
+bool keptStillHolds(const SyncStateNote& note, const bool hasLocal, const uint64_t localTimestamp,
+                    const bool localLegacy, const BookOrbitProgress& remote, const bool bookOpen) {
+  if (!hasLocal || remote.isWebReset() || !note.usable()) return false;
+  PositionDifferencePolicy::Kept kept;
+  if (!BookOrbitSyncStateStore::loadKept(note.cachePath, note.owner, note.document, kept)) return false;
+  using namespace PositionDifferencePolicy;
+  return PositionDifferencePolicy::keptStillHolds(
+      kept, static_cast<uint64_t>(remote.timestamp), remote.progress, localTimestamp, localLegacy,
+      fromStored(SETTINGS.bookOrbitWhenAhead, true, DEFAULT_AHEAD),
+      fromStored(SETTINGS.bookOrbitWhenBehind, true, DEFAULT_BEHIND), bookOpen);
+}
+
+// `bookOpen`: the foreground open of this book (an answered Stay is asked again there).
 ProgressSyncRetry::Outcome synchronizeProgress(const std::string& epubPath, GfxRenderer* renderer, bool buildIfMissing,
-                                               AfterProgress after) {
+                                               AfterProgress after, const bool bookOpen = false) {
   using ProgressPullPolicy::RemoteState;
   using ProgressPullPolicy::SyncAction;
   using ProgressSyncRetry::Outcome;
@@ -516,6 +532,16 @@ ProgressSyncRetry::Outcome synchronizeProgress(const std::string& epubPath, GfxR
           static_cast<long long>(remote.timestamp), hasDeferred ? "" : "none ",
           hasDeferred ? deferred.percentage : 0.0f,
           static_cast<unsigned long long>(hasDeferred ? deferred.timestamp : 0), static_cast<unsigned>(action));
+
+  if (action == SyncAction::PullRemote && keptStillHolds(note, hasLocal, localTimestamp, localLegacy, remote, bookOpen)) {
+    // Neither staged again (no handoff, no sleep-frame or quick-resume churn) nor pushed over:
+    // BookOrbit's record is newer, and only a newer local event (a page turn) is uploaded.
+    LOG_INF("BOAuto", "Sync: BookOrbit's newer position was kept out on this device; not moving, not uploading");
+    note.state(State::Conflict, Reason::KeptLocal, &remote);
+    drainStats(session, epubPath, after);
+    disconnectWifi();
+    return finish(Outcome::Confirmed);
+  }
 
   if (action == SyncAction::PullRemote) {
     const bool staged = ProgressSyncDeferred::stage(remoteCandidate);
@@ -811,7 +837,17 @@ SyncNowResult syncNow(const std::string& epubPath, GfxRenderer& renderer, std::s
   }
 
   // The scoped Session (including its SecureHttpClient transport) is destroyed before mapping.
+  // "When positions differ" decides here as on every trigger; this screen reports Stay and asks
+  // for Ask (BookOrbitManualSyncActivity), it never jumps past the settings.
   if (applyDeferred && !ProgressSyncDeferred::applyForBook(epubPath, renderer)) {
+    if (ProgressSyncDeferred::lastApplyResult() == ProgressSyncDeferred::ApplyResult::Kept) {
+      KOReaderAutoSync::recordProviderSuccess(true);
+      return SyncNowResult::KEPT_LOCAL;
+    }
+    if (ProgressSyncDeferred::lastApplyResult() == ProgressSyncDeferred::ApplyResult::AwaitingChoice) {
+      KOReaderAutoSync::recordProviderSuccess(true);
+      return SyncNowResult::CHOICE_NEEDED;
+    }
     // The staged record was this event on its own page: nothing moved, and the record is now
     // remembered as equivalent. A success with nothing to change, never a load failure.
     if (ProgressSyncDeferred::lastApplyResult() == ProgressSyncDeferred::ApplyResult::SamePosition) {
@@ -874,7 +910,7 @@ void syncOnClose(GfxRenderer& renderer) {
 }
 
 void syncOnOpen(const std::string& epubPath, GfxRenderer& renderer) {
-  if (synchronizeProgress(epubPath, &renderer, /*buildIfMissing=*/true, AfterProgress::Full) ==
+  if (synchronizeProgress(epubPath, &renderer, /*buildIfMissing=*/true, AfterProgress::Full, /*bookOpen=*/true) ==
       ProgressSyncRetry::Outcome::Confirmed) {
     KOReaderAutoSync::recordProviderSuccess(true);
   }

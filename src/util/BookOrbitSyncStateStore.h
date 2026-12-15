@@ -71,6 +71,13 @@ bool loadHeld(const std::string& cachePath, const std::string& owner, const std:
 enum class RestoreResult : uint8_t { None, Restored, Failed };
 RestoreResult restoreHeld(const std::string& cachePath, const std::string& owner, const std::string& document,
                           const BookOrbitSyncState::LocalSnapshot& current);
+// --- "When positions differ": a newer remote kept out on this device -----------------------------
+// <epub cache>/bosync_kept_<owner>_<document>.json, one per account and document (the latest kept
+// event; a later one replaces it). False on an invalid id or I/O failure / when absent or damaged.
+bool saveKept(const std::string& cachePath, const std::string& owner, const std::string& document,
+              const PositionDifferencePolicy::Kept& kept);
+bool loadKept(const std::string& cachePath, const std::string& owner, const std::string& document,
+              PositionDifferencePolicy::Kept& out);
 // State to display for this book now.
 BookOrbitSyncState::State current(const std::string& cachePath, const std::string& document);
 }  // namespace BookOrbitSyncStateStore

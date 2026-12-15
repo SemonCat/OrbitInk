@@ -305,6 +305,12 @@ class CrossPointSettings : public PersistableStore<CrossPointSettings> {
   // communicated default is one hour. OFF disables only timer wake, never manual/open/close/sleep
   // synchronization.
   uint8_t periodicSyncInterval = 2;
+  // BookOrbit sync, "When positions differ": what a newer BookOrbit position further ahead / further
+  // behind this device's place does (PositionDifferencePolicy::Action: 0 Jump to BookOrbit, 1 Ask
+  // each time, 2 Stay here). Missing or invalid values, including settings files from before these
+  // existed, read as the defaults: Jump when ahead, Stay when behind.
+  uint8_t bookOrbitWhenAhead = 0;
+  uint8_t bookOrbitWhenBehind = 2;
   // E-ink refresh frequency (default 15 pages)
   uint8_t refreshFrequency = REFRESH_15;
   uint8_t hyphenationEnabled = 0;

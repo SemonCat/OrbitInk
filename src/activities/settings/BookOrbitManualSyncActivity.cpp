@@ -5,6 +5,7 @@
 
 #include "CrossPointState.h"
 #include "MappedInputManager.h"
+#include "activities/util/PositionChoiceActivity.h"
 #include "components/UITheme.h"
 #include "fontIds.h"
 
@@ -14,8 +15,7 @@ void BookOrbitManualSyncActivity::onEnter() {
   performSync();
 }
 
-void BookOrbitManualSyncActivity::performSync() {
-  result = BookOrbitAutoSync::syncNow(APP_STATE.openEpubPath, renderer, errorDetail);
+void BookOrbitManualSyncActivity::refreshBookState() {
   const auto latest = BookOrbitAutoSync::bookState(APP_STATE.openEpubPath);
   {
     RenderLock lock(*this);
@@ -23,6 +23,45 @@ void BookOrbitManualSyncActivity::performSync() {
     state = DONE;
   }
   requestUpdate();
+}
+
+void BookOrbitManualSyncActivity::performSync() {
+  result = BookOrbitAutoSync::syncNow(APP_STATE.openEpubPath, renderer, errorDetail);
+  if (result == BookOrbitAutoSync::SyncNowResult::KEPT_LOCAL) direction = ProgressSyncDeferred::lastKeptDirection();
+  refreshBookState();
+}
+
+// Ask: the same question the reader asks, answered here with the physical buttons. Jump applies
+// now when the chapter is laid out (otherwise when the book opens, without asking again); Stay
+// keeps this device's place; Back changes nothing and the book asks again when opened.
+void BookOrbitManualSyncActivity::askPositionChoice() {
+  choiceShown = true;
+  ProgressSyncDeferred::PositionChoice choice;
+  if (!ProgressSyncDeferred::pendingChoice(APP_STATE.openEpubPath, choice)) {
+    result = BookOrbitAutoSync::SyncNowResult::ALREADY_SYNCED;
+    requestUpdate();
+    return;
+  }
+  direction = choice.direction;
+  startActivityForResult(std::make_unique<PositionChoiceActivity>(renderer, mappedInput, choice),
+                         [this](const ActivityResult& answer) {
+                           using Result = BookOrbitAutoSync::SyncNowResult;
+                           if (answer.isCancelled) {
+                             choiceDismissed = true;
+                           } else {
+                             const bool jump = std::get<PositionChoiceResult>(answer.data).jump;
+                             if (!ProgressSyncDeferred::answer(APP_STATE.openEpubPath, jump)) {
+                               result = Result::LOCAL_LOAD_FAILED;
+                             } else if (!jump) {
+                               result = Result::KEPT_LOCAL;
+                             } else {
+                               // Applied now, or left staged as the reader's choice for its open.
+                               ProgressSyncDeferred::applyForBook(APP_STATE.openEpubPath, renderer);
+                               result = Result::PULLED;
+                             }
+                           }
+                           refreshBookState();
+                         });
 }
 
 void BookOrbitManualSyncActivity::render(RenderLock&&) {
@@ -76,6 +115,25 @@ void BookOrbitManualSyncActivity::render(RenderLock&&) {
         renderer.drawCenteredText(UI_10_FONT_ID, top, tr(STR_BOOKORBIT_STATE_CONFLICT), true, EpdFontFamily::BOLD);
         renderer.drawCenteredText(UI_10_FONT_ID, top + height + 10, tr(STR_BOOKORBIT_SYNC_ACCOUNT_HELD));
         break;
+      case Result::KEPT_LOCAL:
+        renderer.drawCenteredText(UI_10_FONT_ID, top, tr(STR_POSITION_KEPT), true, EpdFontFamily::BOLD);
+        renderer.drawCenteredText(UI_10_FONT_ID, top + height + 10,
+                                  direction == PositionDifferencePolicy::Direction::Ahead
+                                      ? tr(STR_BOOKORBIT_IS_AHEAD)
+                                      : tr(STR_BOOKORBIT_IS_BEHIND));
+        break;
+      case Result::CHOICE_NEEDED:
+        if (choiceDismissed) {
+          renderer.drawCenteredText(UI_10_FONT_ID, top, tr(STR_POSITION_NOT_CHANGED), true, EpdFontFamily::BOLD);
+          renderer.drawCenteredText(UI_10_FONT_ID, top + height + 10, tr(STR_POSITION_ASK_AGAIN));
+        } else {
+          renderer.drawCenteredText(UI_10_FONT_ID, top,
+                                    direction == PositionDifferencePolicy::Direction::Ahead
+                                        ? tr(STR_BOOKORBIT_IS_AHEAD)
+                                        : tr(STR_BOOKORBIT_IS_BEHIND),
+                                    true, EpdFontFamily::BOLD);
+        }
+        break;
       case Result::CHRONOLOGY_UNAVAILABLE:
         renderer.drawCenteredText(UI_10_FONT_ID, top, tr(STR_SYNC_FAILED_MSG), true, EpdFontFamily::BOLD);
         renderer.drawCenteredText(UI_10_FONT_ID, top + height + 10, errorDetail.c_str());
@@ -110,6 +168,10 @@ void BookOrbitManualSyncActivity::render(RenderLock&&) {
 }
 
 void BookOrbitManualSyncActivity::loop() {
+  if (state == DONE && result == BookOrbitAutoSync::SyncNowResult::CHOICE_NEEDED && !choiceShown) {
+    askPositionChoice();
+    return;
+  }
   if (state == DONE) {
     int x = 0;
     int y = 0;

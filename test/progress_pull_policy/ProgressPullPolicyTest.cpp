@@ -1,5 +1,6 @@
 #include <gtest/gtest.h>
 
+#include <PositionDifferencePolicy.h>
 #include <ProgressPullPolicy.h>
 #include <ProgressRecord.h>
 #include <ReadingPositionPolicy.h>
@@ -31,6 +32,12 @@ TEST(ProgressPullPolicyTest, LatestRemoteWinsEvenWhenItMovedBackwards) {
   in.remoteState = RemoteState::Found;
   in.remoteTimestamp = T2;
   EXPECT_EQ(ProgressPullPolicy::decide(in), SyncAction::PullRemote);
+  // Freshness alone picks the reread; whether the reader moves back to it is the "further behind"
+  // setting's (PositionDifferencePolicy). A reread is applied when that is set to Jump.
+  using namespace PositionDifferencePolicy;
+  ASSERT_TRUE(applies(true, false, false, in.localTimestamp, in.remoteTimestamp));
+  EXPECT_EQ(decide(Direction::Behind, DEFAULT_AHEAD, Action::Jump, false), Step::Apply);
+  EXPECT_EQ(decide(Direction::Behind, DEFAULT_AHEAD, DEFAULT_BEHIND, false), Step::Keep) << "default: Stay";
 }
 
 TEST(ProgressPullPolicyTest, MissingRemotePushesOnlyKnownTimeLocal) {

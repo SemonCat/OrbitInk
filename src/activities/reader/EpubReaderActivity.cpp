@@ -52,6 +52,7 @@
 #include "util/BookmarkUtil.h"
 #include "util/KOReaderAutoSync.h"
 #include "util/ProgressSyncDeferred.h"
+#include "activities/util/PositionChoiceActivity.h"
 #include "util/ProgressSyncPosition.h"
 #include "util/ScreenshotUtil.h"
 
@@ -302,6 +303,13 @@ void EpubReaderActivity::onEnter() {
     remotePositionPending = true;
     readingNavigationPending = false;
     skipInitialRender = false;
+  } else {
+    ProgressSyncDeferred::PositionChoice choice;
+    if (ProgressSyncDeferred::pendingChoice(epub->getPath(), choice)) {
+      // Another chapter, set to Ask: open at this device's own place, then ask (loop()).
+      armPositionChoice();
+      skipInitialRender = false;  // a real first render, so the question follows a drawn page
+    }
   }
 
   // Save current epub as last opened epub and add to recent books
@@ -399,6 +407,52 @@ void EpubReaderActivity::openReaderMenu() {
                              onReaderMenuConfirm(static_cast<EpubReaderMenuActivity::MenuAction>(menu.action));
                            }
                          });
+}
+
+void EpubReaderActivity::armPositionChoice() {
+  if (positionChoiceShown) return;  // once per open
+  positionChoicePending = true;
+  positionChoiceArmedAt = pageRenders;
+}
+
+void EpubReaderActivity::openPositionChoice() {
+  positionChoiceShown = true;
+  positionChoicePending = false;
+  ProgressSyncDeferred::PositionChoice choice;
+  // A page turned since (a newer local event) or a newer staged event cleared the question.
+  if (!ProgressSyncDeferred::pendingChoice(epub->getPath(), choice)) return;
+  startActivityForResult(
+      std::make_unique<PositionChoiceActivity>(renderer, mappedInput, choice), [this](const ActivityResult& result) {
+        if (result.isCancelled) {
+          LOG_INF("ERS", "Position choice dismissed; BookOrbit's position stays staged, asked again next open");
+          requestUpdate();
+          return;
+        }
+        const bool jump = std::get<PositionChoiceResult>(result.data).jump;
+        // A page turned before the question is a newer local event: on disk first, so the apply
+        // below sees it and never jumps over it.
+        flushPendingProgress();
+        if (!ProgressSyncDeferred::answer(epub->getPath(), jump)) {
+          requestUpdate();
+          return;
+        }
+        if (jump) {
+          // The staged remote is now this reader's own choice: lay out its chapter and apply it
+          // through the same budgeted path as an open-time remote position.
+          RenderLock lock;
+          if (const auto target = ProgressSyncDeferred::readerSpine(epub)) {
+            currentSpineIndex = *target;
+            nextPageNumber = 0;
+            cachedChapterTotalPageCount = 0;
+            remotePositionPending = true;
+            remoteApplyAttempted = false;
+            remoteBuildFailed = false;
+            readingNavigationPending = false;
+            section.reset();
+          }
+        }
+        requestUpdate();
+      });
 }
 
 bool EpubReaderActivity::buildTickHeapGate() {
@@ -589,7 +643,12 @@ void EpubReaderActivity::loop() {
       remoteApplyAttempted = true;
       DeferredProgress pending;
       const bool applied = ProgressSyncDeferred::applyForBook(epub->getPath(), renderer);
-      if ((applied || !ProgressSyncDeferred::pendingForBook(epub->getPath(), pending)) &&
+      // Same chapter, set to Ask: decided by page now that it is laid out. Nothing moved; show
+      // this device's own page, then ask.
+      const bool awaitingChoice =
+          ProgressSyncDeferred::lastApplyResult() == ProgressSyncDeferred::ApplyResult::AwaitingChoice;
+      if (awaitingChoice) armPositionChoice();
+      if ((applied || awaitingChoice || !ProgressSyncDeferred::pendingForBook(epub->getPath(), pending)) &&
           EpubReaderUtils::loadProgress(epub->getCachePath(), currentSpineIndex, nextPageNumber,
                                         cachedChapterTotalPageCount, progressEventTimestamp, progressIsLegacy,
                                         progressEventOwner)) {
@@ -606,6 +665,13 @@ void EpubReaderActivity::loop() {
     }
     // Back and power remain available while the raw anchor awaits compatible pagination.
     // Do not stamp/save a placeholder page or count indexing time as reading time.
+    return;
+  }
+
+  // Asked once this device's page is on screen, in the foreground only (no trigger asks).
+  if (positionChoicePending && !positionChoiceShown && pageRenders > positionChoiceArmedAt && section &&
+      !section->isBuilding() && !RenderLock::peek()) {
+    openPositionChoice();
     return;
   }
 
@@ -1812,6 +1878,7 @@ void EpubReaderActivity::render(RenderLock&& lock) {
     PERF_MARK("render.end", static_cast<uint32_t>(currentSpineIndex), static_cast<uint32_t>(section->currentPage));
     if (lock.isStale()) return;
     lastRenderCompleteMs = millis();
+    ++pageRenders;
   }
   if (lock.isStale()) return;
   // Only count a genuine position change. render() also runs on menu, bookmark and screenshot

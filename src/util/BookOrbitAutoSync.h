@@ -52,6 +52,8 @@ enum class SyncNowResult {
   CHRONOLOGY_UNAVAILABLE,  // No safe timestamp comparison was possible; progress was preserved.
   CONFLICT,         // Server kept a different position for this local event; both were preserved.
   ACCOUNT_HELD,     // Local position was first synced under another BookOrbit account; not uploaded.
+  KEPT_LOCAL,       // BookOrbit is newer elsewhere in the book; "When positions differ" says Stay.
+  CHOICE_NEEDED,    // ... and says Ask: ProgressSyncDeferred::pendingChoice() awaits the answer.
   LOCAL_LOAD_FAILED  // Could not load/build the EPUB cache needed to compare positions.
 };
 

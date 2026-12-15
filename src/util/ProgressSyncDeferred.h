@@ -4,6 +4,8 @@
 #include <memory>
 #include <optional>
 
+#include <PositionDifferencePolicy.h>
+
 #include "BookOrbitSyncStateStore.h"
 #include "DeferredProgress.h"
 
@@ -32,8 +34,35 @@ bool applyForBook(const std::string& path, GfxRenderer& renderer);
 // its own page (equal event time); progress.bin is unchanged, the handoff cleared, and the remote
 // is remembered as this event's equivalent so it is not staged again (review 810e8e7 #2). For a
 // manual sync that is a success, not a load failure.
-enum class ApplyResult : uint8_t { NotApplied, Applied, SamePosition };
+//
+// "When positions differ" (PositionDifferencePolicy, SETTINGS.bookOrbitWhenAhead/-Behind) is applied
+// here and in readerSpine(), the only places a staged BookOrbit remote reaches progress.bin or the
+// reader, so every trigger (open, close, sleep, timer handoff, boot resume, manual sync) obeys it:
+//   Kept: Stay -- progress.bin unchanged, the handoff cleared and the event remembered as kept
+//         (BookOrbitSyncStateStore::saveKept), so it is neither staged again nor pushed over.
+//   AwaitingChoice: Ask -- nothing changes and the handoff stays staged. No trigger shows UI; the
+//         reader (or the manual sync screen) puts pendingChoice() on screen and calls answer().
+enum class ApplyResult : uint8_t { NotApplied, Applied, SamePosition, Kept, AwaitingChoice };
 ApplyResult lastApplyResult();
+
+// The question for the reader after AwaitingChoice. True only while that same staged event still
+// awaits an answer for this book.
+struct PositionChoice {
+  PositionDifferencePolicy::Direction direction = PositionDifferencePolicy::Direction::Unknown;
+  float remotePercentage = 0.0f;  // BookOrbit's own percentage
+  float localPercentage = 0.0f;   // this device's place, in its own layout
+  int remoteSpine = -1;           // chapter (spine index) of each place in this device's book
+  int localSpine = -1;
+};
+bool pendingChoice(const std::string& path, PositionChoice& out);
+
+// The reader's answer to pendingChoice(). Jump: remembered with the staged event, which the next
+// apply then moves to (once its chapter is laid out). Stay: kept as above, answered. False when
+// nothing is awaiting an answer for this book any more, or the answer could not be saved.
+bool answer(const std::string& path, bool jump);
+
+// Direction of the last Kept result (for the manual sync message).
+PositionDifferencePolicy::Direction lastKeptDirection();
 
 // Put back the configured account's own reading event that another account's pull or reset
 // replaced (BookOrbitSyncStateStore::restoreHeld), before that account's sync decides. Run by every

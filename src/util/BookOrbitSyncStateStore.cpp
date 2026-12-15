@@ -27,6 +27,11 @@ std::string pathFor(const std::string& cachePath, const std::string& owner, cons
   return cachePath + "/bosync_" + owner + "_" + document + ".json";
 }
 
+std::string keptPathFor(const std::string& cachePath, const std::string& owner, const std::string& document) {
+  if (cachePath.empty() || !isHexId(owner, 32) || !isHexId(document, 32)) return {};
+  return cachePath + "/bosync_kept_" + owner + "_" + document + ".json";
+}
+
 std::string heldPathFor(const std::string& cachePath, const std::string& owner, const std::string& document) {
   if (cachePath.empty() || !isHexId(owner, 32) || !isHexId(document, 32)) return {};
   return cachePath + "/bosync_held_" + owner + "_" + document + ".json";
@@ -34,17 +39,15 @@ std::string heldPathFor(const std::string& cachePath, const std::string& owner, 
 }  // namespace
 
 namespace {
-bool readRecord(const std::string& path, BookOrbitSyncState::Record& out) {
+bool readJson(const std::string& path, std::string& json) {
   if (path.empty() || !AtomicFileReplace::recover("BOState", path)) return false;
   HalFile file;
   if (!Storage.openFileForRead("BOState", path, file) || file.size() > 4096) return false;
-  std::string json(file.size(), '\0');
-  if (file.read(json.data(), json.size()) != static_cast<int>(json.size())) return false;
-  return BookOrbitSyncState::decode(json, out);
+  json.assign(file.size(), '\0');
+  return file.read(json.data(), json.size()) == static_cast<int>(json.size());
 }
 
-bool writeRecord(const std::string& path, const BookOrbitSyncState::Record& record) {
-  const std::string json = BookOrbitSyncState::encode(record);
+bool writeJson(const std::string& path, const std::string& json) {
   if (path.empty() || !AtomicFileReplace::recover("BOState", path)) return false;
   HalFile file;
   if (!Storage.openFileForWrite("BOState", AtomicFileReplace::tmpPath(path), file)) return false;
@@ -56,7 +59,32 @@ bool writeRecord(const std::string& path, const BookOrbitSyncState::Record& reco
   }
   return AtomicFileReplace::promote("BOState", path);
 }
+
+bool readRecord(const std::string& path, BookOrbitSyncState::Record& out) {
+  std::string json;
+  return readJson(path, json) && BookOrbitSyncState::decode(json, out);
+}
+
+bool writeRecord(const std::string& path, const BookOrbitSyncState::Record& record) {
+  return writeJson(path, BookOrbitSyncState::encode(record));
+}
 }  // namespace
+
+bool saveKept(const std::string& cachePath, const std::string& owner, const std::string& document,
+              const PositionDifferencePolicy::Kept& kept) {
+  const std::string path = keptPathFor(cachePath, owner, document);
+  const std::string json = BookOrbitSyncState::encodeKept(kept);
+  if (path.empty()) return false;
+  std::string existing;
+  if (readJson(path, existing) && existing == json) return true;  // already recorded: no SD write
+  return writeJson(path, json);
+}
+
+bool loadKept(const std::string& cachePath, const std::string& owner, const std::string& document,
+              PositionDifferencePolicy::Kept& out) {
+  std::string json;
+  return readJson(keptPathFor(cachePath, owner, document), json) && BookOrbitSyncState::decodeKept(json, out);
+}
 
 BookOrbitSyncState::ClaimDecision claimLocal(const std::string& cachePath, const std::string& owner,
                                              const BookOrbitSyncState::LocalSnapshot& local) {

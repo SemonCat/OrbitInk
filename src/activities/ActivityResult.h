@@ -69,9 +69,16 @@ struct BookActionResult {
   bool changed = false;
 };
 
+// Reported by PositionChoiceActivity ("When positions differ" set to Ask): Jump to BookOrbit's
+// position, or stay here. Back reports isCancelled (no answer).
+struct PositionChoiceResult {
+  bool jump = false;
+};
+
 using ResultVariant =
     std::variant<std::monostate, WifiResult, KeyboardResult, MenuResult, ChapterResult, PercentResult, IntervalResult,
-                 PageResult, ProgressChangeResult, NetworkModeResult, FootnoteResult, FilePathResult, BookActionResult>;
+                 PageResult, ProgressChangeResult, NetworkModeResult, FootnoteResult, FilePathResult, BookActionResult,
+                 PositionChoiceResult>;
 
 struct ActivityResult {
   bool isCancelled = false;

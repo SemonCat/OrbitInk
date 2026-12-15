@@ -5,6 +5,7 @@
 #include <I18n.h>
 #include <Logging.h>
 #include <ObfuscationUtils.h>
+#include <PositionDifferencePolicy.h>
 
 #include <algorithm>
 #include <cstring>
@@ -167,6 +168,8 @@ void CrossPointSettings::toJson(JsonDocument& doc) const {
   doc["zhTwJournalProfileApplied"] = zhTwJournalProfileApplied;
   doc["zhTwEmbeddedFontAuto"] = zhTwEmbeddedFontAuto;
   doc["bookOrbitSetupGuideDismissed"] = bookOrbitSetupGuideDismissed;
+  doc["bookOrbitWhenAhead"] = bookOrbitWhenAhead;
+  doc["bookOrbitWhenBehind"] = bookOrbitWhenBehind;
 
   // Identity stamp, not a compatibility gate: unlike book.bin/library_index.bin's binary FORK_MAGIC
   // (see Serialization.h), this file's fields are self-describing JSON keys, so there's no
@@ -339,6 +342,18 @@ bool CrossPointSettings::fromJson(JsonVariantConst doc) {
   zhTwJournalProfileApplied = doc["zhTwJournalProfileApplied"] | static_cast<uint8_t>(0);
   zhTwEmbeddedFontAuto = doc["zhTwEmbeddedFontAuto"] | static_cast<uint8_t>(0);
   bookOrbitSetupGuideDismissed = doc["bookOrbitSetupGuideDismissed"] | static_cast<uint8_t>(0);
+  // Parsed as the full JSON number (a corrupt 258 must not wrap to a valid 2); missing or invalid
+  // reads as the default and is not resaved, so it stays the default until the user picks one.
+  {
+    const auto positionAction = [&doc](const char* key, const PositionDifferencePolicy::Action fallback) {
+      const JsonVariantConst value = doc[key];
+      const bool numeric = value.is<uint64_t>();
+      return static_cast<uint8_t>(
+          PositionDifferencePolicy::fromStored(numeric ? value.as<uint64_t>() : 0, numeric, fallback));
+    };
+    bookOrbitWhenAhead = positionAction("bookOrbitWhenAhead", PositionDifferencePolicy::DEFAULT_AHEAD);
+    bookOrbitWhenBehind = positionAction("bookOrbitWhenBehind", PositionDifferencePolicy::DEFAULT_BEHIND);
+  }
 
   if (needsResave) {
     LOG_DBG("CPS", "Resaving settings to update format");

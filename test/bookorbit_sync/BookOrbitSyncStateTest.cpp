@@ -136,6 +136,41 @@ TEST(BookOrbitSyncState, AccountChangedReasonRoundTrips) {
   EXPECT_EQ(effective(&back, kOwner, kDoc, r.local), State::Conflict);
 }
 
+TEST(BookOrbitSyncState, KeptLocalReasonAndKeptRecordRoundTrip) {
+  Record r;
+  r.owner = kOwner;
+  r.document = kDoc;
+  r.state = State::Conflict;
+  r.reason = Reason::KeptLocal;
+  r.local = local(T, "/x");
+  Record back;
+  ASSERT_TRUE(decode(encode(r), back));
+  EXPECT_EQ(back.reason, Reason::KeptLocal);
+  std::string tooNew = encode(r);
+  tooNew.replace(tooNew.find("\"reason\":8"), 10, "\"reason\":9");
+  EXPECT_FALSE(decode(tooNew, back));
+
+  PositionDifferencePolicy::Kept kept;
+  kept.remoteTimestamp = T + 60;
+  kept.remoteXpath = "/body/DocFragment[2]/body";
+  kept.localTimestamp = T;
+  kept.localLegacy = true;
+  kept.direction = PositionDifferencePolicy::Direction::Behind;
+  kept.answered = true;
+  PositionDifferencePolicy::Kept read;
+  ASSERT_TRUE(decodeKept(encodeKept(kept), read));
+  EXPECT_EQ(read.remoteTimestamp, kept.remoteTimestamp);
+  EXPECT_EQ(read.remoteXpath, kept.remoteXpath);
+  EXPECT_EQ(read.localTimestamp, kept.localTimestamp);
+  EXPECT_TRUE(read.localLegacy);
+  EXPECT_EQ(read.direction, kept.direction);
+  EXPECT_TRUE(read.answered);
+  kept.direction = PositionDifferencePolicy::Direction::Same;
+  EXPECT_FALSE(decodeKept(encodeKept(kept), read)) << "only a direction that was decided is a kept record";
+  EXPECT_FALSE(decodeKept("{\"v\":1}", read));
+  EXPECT_FALSE(decodeKept("not json", read));
+}
+
 // Review 810e8e7 #2/#3 helpers.
 TEST(BookOrbitSyncState, OwnEventNeedsOurDeviceAndTheSameEventTime) {
   LocalSnapshot local;

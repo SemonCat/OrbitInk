@@ -188,6 +188,13 @@ class EpubReaderActivity final : public Activity {
   bool remoteApplyAttempted = false;
   bool remoteBuildFailed = false;
   std::optional<uint32_t> remoteBuildHeapPausedSince;
+  // "When positions differ" set to Ask: BookOrbit's newer position elsewhere awaits an answer
+  // (ProgressSyncDeferred::pendingChoice). Asked once per open, after this device's own page has
+  // been drawn (pageRenders past positionChoiceArmedAt); Back leaves it unanswered until the next open.
+  bool positionChoicePending = false;
+  bool positionChoiceShown = false;
+  uint32_t positionChoiceArmedAt = 0;
+  uint32_t pageRenders = 0;
 
   // Position observed by the last render() tick, regardless of whether it was actually written --
   // detects a genuine page/spine change so a no-op re-render (menu/bookmark/screenshot) doesn't
@@ -327,6 +334,8 @@ class EpubReaderActivity final : public Activity {
   void onReaderMenuConfirm(EpubReaderMenuActivity::MenuAction action);
   // Opens the reader menu for the current position (short-press Confirm)
   void openReaderMenu();
+  void armPositionChoice();
+  void openPositionChoice();
   void openDictionaryWordSelect();
   void applyOrientation(uint8_t orientation);
   void toggleAutoPageTurn(uint8_t selectedPageTurnOption);

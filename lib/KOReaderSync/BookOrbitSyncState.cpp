@@ -63,7 +63,7 @@ bool decode(const std::string& json, Record& out) {
   if (json.size() > 4096 || deserializeJson(doc, json) || doc["v"] != RECORD_VERSION) return false;
   const uint8_t state = doc["state"] | 0xFF;
   const uint8_t reason = doc["reason"] | 0xFF;
-  if (state > static_cast<uint8_t>(State::Conflict) || reason > static_cast<uint8_t>(Reason::AccountChanged)) {
+  if (state > static_cast<uint8_t>(State::Conflict) || reason > static_cast<uint8_t>(Reason::KeptLocal)) {
     return false;
   }
   out.owner = doc["owner"] | "";
@@ -92,6 +92,38 @@ bool decode(const std::string& json, Record& out) {
   out.equivalentTimestamp = equiv["ts"] | static_cast<uint64_t>(0);
   return out.local.xpath.size() <= MAX_XPATH && out.remoteXpath.size() <= MAX_XPATH &&
          out.equivalentXpath.size() <= MAX_XPATH && std::isfinite(out.remotePercentage);
+}
+
+std::string encodeKept(const PositionDifferencePolicy::Kept& kept) {
+  JsonDocument doc;
+  doc["v"] = RECORD_VERSION;
+  doc["ts"] = kept.remoteTimestamp;
+  doc["xpath"] = kept.remoteXpath;
+  doc["lts"] = kept.localTimestamp;
+  doc["legacy"] = kept.localLegacy;
+  doc["dir"] = static_cast<uint8_t>(kept.direction);
+  doc["answered"] = kept.answered;
+  std::string out;
+  serializeJson(doc, out);
+  return out;
+}
+
+bool decodeKept(const std::string& json, PositionDifferencePolicy::Kept& out) {
+  using PositionDifferencePolicy::Direction;
+  out = PositionDifferencePolicy::Kept{};
+  JsonDocument doc;
+  if (json.size() > 4096 || deserializeJson(doc, json) || doc["v"] != RECORD_VERSION) return false;
+  const uint8_t direction = doc["dir"] | 0xFF;
+  if (direction != static_cast<uint8_t>(Direction::Ahead) && direction != static_cast<uint8_t>(Direction::Behind)) {
+    return false;
+  }
+  out.remoteTimestamp = doc["ts"] | static_cast<uint64_t>(0);
+  out.remoteXpath = doc["xpath"] | "";
+  out.localTimestamp = doc["lts"] | static_cast<uint64_t>(0);
+  out.localLegacy = doc["legacy"] | false;
+  out.direction = static_cast<Direction>(direction);
+  out.answered = doc["answered"] | false;
+  return out.remoteTimestamp != 0 && !out.remoteXpath.empty() && out.remoteXpath.size() <= MAX_XPATH;
 }
 
 }  // namespace BookOrbitSyncState

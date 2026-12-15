@@ -17,6 +17,9 @@ struct DeferredProgress {
   // BookOrbitOwnerId hex of the account the remote came from. Empty only for handoffs staged by
   // older firmware (treated as the current account, as before). A different account discards it.
   std::string owner;
+  // The reader answered "Jump to BookOrbit" for this very staged event (PositionDifferencePolicy).
+  // Not part of the event identity: a newer candidate replaces the whole slot and with it this.
+  bool userChoseJump = false;
 
   bool hasRichPosition = false;
   uint32_t richPctQ = 0;

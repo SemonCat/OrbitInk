@@ -3,6 +3,7 @@
 #include <cstdint>
 #include <string>
 
+#include "PositionDifferencePolicy.h"
 #include "ProgressRecord.h"
 
 // Per-book, per-account BookOrbit progress sync state shown on the manual sync screen:
@@ -25,6 +26,8 @@ enum class Reason : uint8_t {
   ReadbackUnavailable = 5,  // PUT sent, readback failed: unknown, retried
   ChronologyUnknown = 6,    // local or remote time not trustworthy: held, never guessed
   AccountChanged = 7,       // local event was first synced under another account: never pushed here
+  KeptLocal = 8,            // a newer remote elsewhere in the book was not applied ("When positions
+                            // differ": Stay); this device's place is kept and nothing uploaded for it
 };
 
 // The saved local reading record (progress.bin + its resolved XPointer).
@@ -242,5 +245,10 @@ inline ClaimDecision claimFor(const Record* claim, const std::string& owner, con
 const char* stateName(State state);
 std::string encode(const Record& record);
 bool decode(const std::string& json, Record& out);
+
+// The remote event kept out on this device (PositionDifferencePolicy::Kept), stored per account
+// and document next to the record above.
+std::string encodeKept(const PositionDifferencePolicy::Kept& kept);
+bool decodeKept(const std::string& json, PositionDifferencePolicy::Kept& out);
 
 }  // namespace BookOrbitSyncState

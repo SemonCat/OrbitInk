@@ -17,6 +17,7 @@
 #include "ProgressMapper.h"
 #include "BookOrbitSyncStateStore.h"
 #include "ProgressSyncNetwork.h"
+#include "ProgressSyncPosition.h"
 #include "activities/reader/EpubReaderUtils.h"
 #include "components/UITheme.h"
 
@@ -108,6 +109,91 @@ std::string expectedDocument(const DeferredProgress& deferred) {
   if (deferred.provider == 2) return ProgressSyncNetwork::binaryDocument(deferred.path);
   return {};
 }
+
+// --- "When positions differ" ---------------------------------------------------------------------
+using PositionDifferencePolicy::Direction;
+using PositionDifferencePolicy::Step;
+
+Step positionStep(const DeferredProgress& deferred, const Direction direction) {
+  using namespace PositionDifferencePolicy;
+  return decide(direction, fromStored(SETTINGS.bookOrbitWhenAhead, true, DEFAULT_AHEAD),
+                fromStored(SETTINGS.bookOrbitWhenBehind, true, DEFAULT_BEHIND), deferred.userChoseJump);
+}
+
+const char* directionName(const Direction direction) {
+  return direction == Direction::Ahead ? "ahead" : "behind";
+}
+
+// The staged event that awaits the reader's answer (in memory: an answer is only ever given on the
+// screen that asked, and a reboot asks again).
+struct Awaiting {
+  bool active = false;
+  std::string path;
+  uint64_t timestamp = 0;
+  std::string xpath;
+  std::string cachePath;
+  uint64_t localTimestamp = 0;
+  bool localLegacy = false;
+  PositionChoice choice;
+};
+Awaiting awaiting;
+Direction keptDirection = Direction::Unknown;
+
+float localPercentage(const std::shared_ptr<Epub>& epub, const int spine, const int page, const int pages) {
+  const auto fraction = ProgressSyncPosition::chapterProgress({spine, page, pages}, epub->getSpineItemsCount());
+  return fraction ? epub->calculateProgress(spine, *fraction) : 0.0f;
+}
+
+void awaitChoice(const DeferredProgress& deferred, const std::shared_ptr<Epub>& epub, const Direction direction,
+                 const int spine, const int page, const int pages, const uint64_t localTimestamp,
+                 const bool localLegacy, const int remoteSpine) {
+  awaiting.active = true;
+  awaiting.path = deferred.path;
+  awaiting.timestamp = deferred.timestamp;
+  awaiting.xpath = deferred.xpath;
+  awaiting.cachePath = epub->getCachePath();
+  awaiting.localTimestamp = localTimestamp;
+  awaiting.localLegacy = localLegacy;
+  awaiting.choice.direction = direction;
+  awaiting.choice.remotePercentage = deferred.percentage;
+  awaiting.choice.localPercentage = localPercentage(epub, spine, page, pages);
+  awaiting.choice.localSpine = spine;
+  awaiting.choice.remoteSpine = remoteSpine;
+  LOG_INF("SyncDef", "BookOrbit's newer position is further %s; held for the reader's choice", directionName(direction));
+}
+
+// Stay: progress.bin is not touched and nothing is uploaded for this remote; the handoff goes and
+// the event is remembered as kept (PositionDifferencePolicy::Kept) for later automatic syncs. A
+// kept record that cannot be written only means the next sync decides again.
+bool keepStaged(const DeferredProgress& deferred, const std::string& cachePath, const Direction direction,
+                const bool answered, const uint64_t localTimestamp, const bool localLegacy) {
+  PositionDifferencePolicy::Kept kept;
+  kept.remoteTimestamp = deferred.timestamp;
+  kept.remoteXpath = deferred.xpath;
+  kept.localTimestamp = localTimestamp;
+  kept.localLegacy = localLegacy;
+  kept.direction = direction;
+  kept.answered = answered;
+  if (!BookOrbitSyncStateStore::saveKept(cachePath, deferred.owner, deferred.document, kept)) {
+    LOG_ERR("SyncDef", "Could not remember the kept BookOrbit position; the next sync decides again");
+  }
+  BookOrbitSyncState::Record record;
+  record.owner = deferred.owner;
+  record.document = deferred.document;
+  record.state = BookOrbitSyncState::State::Conflict;
+  record.reason = BookOrbitSyncState::Reason::KeptLocal;
+  record.local = BookOrbitSyncStateStore::readLocal(cachePath);
+  record.remoteXpath = deferred.xpath;
+  record.remotePercentage = deferred.percentage;
+  record.remoteTimestamp = deferred.timestamp;
+  BookOrbitSyncStateStore::save(cachePath, record);
+  if (!persistClear()) return false;
+  awaiting = {};
+  keptDirection = direction;
+  LOG_INF("SyncDef", "Kept this device's place; BookOrbit's newer position is further %s (%s)",
+          directionName(direction), answered ? "answered Stay" : "setting Stay");
+  return true;
+}
 }  // namespace
 
 bool stage(const DeferredProgress& candidate) {
@@ -162,17 +248,36 @@ std::optional<int> readerSpine(const std::shared_ptr<Epub>& epub) {
   int spine = 0, page = 0, pages = 0;
   uint64_t timestamp = 0;
   bool legacy = false;
-  if (EpubReaderUtils::loadProgress(epub->getCachePath(), spine, page, pages, timestamp, legacy)) {
+  const bool hadLocal = EpubReaderUtils::loadProgress(epub->getCachePath(), spine, page, pages, timestamp, legacy);
+  if (hadLocal) {
     if (timestamp > deferred.timestamp) {
       persistClear();
       return std::nullopt;
     }
     if (timestamp == 0 && !legacy) return std::nullopt;
   }
-  if (deferred.hasRichPosition && deferred.richSpineIndex < epub->getSpineItemsCount()) {
-    return deferred.richSpineIndex;
+  const int target = deferred.hasRichPosition && deferred.richSpineIndex < epub->getSpineItemsCount()
+                         ? deferred.richSpineIndex
+                         : ProgressMapper::targetSpine(epub, {deferred.xpath, deferred.percentage});
+  // Decided before the reader moves anywhere: another chapter is decided here; the same chapter
+  // (Unknown) is laid out first and decided by page in applyForBook().
+  const bool hasLocal = hadLocal && spine >= 0 && spine < epub->getSpineItemsCount() && page >= 0;
+  if (deferred.provider == 2 &&
+      PositionDifferencePolicy::applies(hasLocal, deferred.bookOrbitReset, legacy, timestamp, deferred.timestamp)) {
+    const Direction direction = PositionDifferencePolicy::byChapter(spine, target);
+    switch (positionStep(deferred, direction)) {
+      case Step::Keep:
+        keepStaged(deferred, epub->getCachePath(), direction, /*answered=*/false, timestamp, legacy);
+        return std::nullopt;
+      case Step::AwaitChoice:
+        awaitChoice(deferred, epub, direction, spine, page, pages, timestamp, legacy, target);
+        return std::nullopt;
+      case Step::Apply:
+      case Step::NeedLayout:
+        break;
+    }
   }
-  return ProgressMapper::targetSpine(epub, {deferred.xpath, deferred.percentage});
+  return target;
 }
 
 namespace {
@@ -181,6 +286,38 @@ bool applyForBookImpl(const std::string& path, GfxRenderer& renderer);
 }  // namespace
 
 ApplyResult lastApplyResult() { return lastApply; }
+
+PositionDifferencePolicy::Direction lastKeptDirection() { return keptDirection; }
+
+namespace {
+bool stillAwaiting(const std::string& path) {
+  const DeferredProgress& deferred = APP_STATE.deferredProgress;
+  return awaiting.active && awaiting.path == path && deferred.provider == 2 && deferred.forBook(path) &&
+         ownerMatches(deferred) && deferred.timestamp == awaiting.timestamp && deferred.xpath == awaiting.xpath &&
+         !deferred.userChoseJump;
+}
+}  // namespace
+
+bool pendingChoice(const std::string& path, PositionChoice& out) {
+  if (!stillAwaiting(path)) return false;
+  out = awaiting.choice;
+  return true;
+}
+
+bool answer(const std::string& path, const bool jump) {
+  if (!stillAwaiting(path)) return false;
+  if (!jump) {
+    return keepStaged(APP_STATE.deferredProgress, awaiting.cachePath, awaiting.choice.direction, /*answered=*/true,
+                      awaiting.localTimestamp, awaiting.localLegacy);
+  }
+  // Remembered with the event in memory at once (the reader applies it this session); persisted so
+  // a later apply after a reboot does not ask again. A failed save only means it would ask again.
+  APP_STATE.deferredProgress.userChoseJump = true;
+  if (!APP_STATE.saveToFile()) LOG_ERR("SyncDef", "Could not persist the Jump answer; applying it this session");
+  awaiting = {};
+  LOG_INF("SyncDef", "Reader chose to jump to BookOrbit's position");
+  return true;
+}
 
 BookOrbitSyncStateStore::RestoreResult restoreHeldForCurrentAccount(const std::string& cachePath,
                                                                     const std::string& document) {
@@ -265,6 +402,33 @@ bool applyForBookImpl(const std::string& path, GfxRenderer& renderer) {
   const int target = deferred.hasRichPosition && deferred.richSpineIndex < epub->getSpineItemsCount()
                          ? deferred.richSpineIndex
                          : ProgressMapper::targetSpine(epub, saved);
+
+  // "When positions differ": another chapter is decided before any layout work; the same chapter
+  // once the page is mapped (below). No local position, a web reset or the same event: as before.
+  const bool positionPolicy =
+      deferred.provider == 2 &&
+      PositionDifferencePolicy::applies(hasLocal, deferred.bookOrbitReset, localLegacy, localTimestamp,
+                                        deferred.timestamp);
+  const auto settle = [&](const Direction direction, const int remoteSpine) {
+    switch (positionStep(deferred, direction)) {
+      case Step::Keep:
+        if (keepStaged(deferred, epub->getCachePath(), direction, /*answered=*/false, localTimestamp, localLegacy)) {
+          lastApply = ApplyResult::Kept;
+        }
+        return true;
+      case Step::AwaitChoice:
+        awaitChoice(deferred, epub, direction, localSpine, localPage, localPages, localTimestamp, localLegacy,
+                    remoteSpine);
+        lastApply = ApplyResult::AwaitingChoice;
+        return true;
+      case Step::Apply:
+      case Step::NeedLayout:
+        return false;
+    }
+    return false;
+  };
+  const Direction chapterDirection = PositionDifferencePolicy::byChapter(localSpine, target);
+  if (positionPolicy && settle(chapterDirection, target)) return false;
   const bool chapterStart = !deferred.xpath.empty() && ProgressMapper::isChapterStart(epub, saved) &&
                             (!deferred.hasRichPosition || deferred.richPageNumber == 0) &&
                             target == ProgressMapper::targetSpine(epub, saved);
@@ -296,6 +460,13 @@ bool applyForBookImpl(const std::string& path, GfxRenderer& renderer) {
       (!chapterStart && mapped->totalPages <= 0) || mapped->pageNumber < 0 ||
       (mapped->totalPages > 0 && mapped->pageNumber >= mapped->totalPages)) {
     LOG_ERR("SyncDef", "Deferred remote position could not be mapped safely");
+    return false;
+  }
+
+  if (positionPolicy && chapterDirection == Direction::Unknown &&
+      settle(PositionDifferencePolicy::byPage(localSpine, localPage, localPages, mapped->spineIndex,
+                                              mapped->pageNumber, mapped->totalPages),
+             mapped->spineIndex)) {
     return false;
   }
 
