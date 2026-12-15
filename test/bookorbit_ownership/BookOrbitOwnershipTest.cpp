@@ -6,6 +6,7 @@
 #include <string>
 
 #include "BookOrbitSyncStateStore.h"
+#include "PageStartRecord.h"
 #include "activities/reader/EpubReaderUtils.h"
 
 extern std::string g_owner;
@@ -403,4 +404,60 @@ TEST_F(ReaderTurns, NoAccountAndUnattributedEventsKeepTheirSemantics) {
   BookOrbitSyncState::LocalSnapshot held;
   ASSERT_TRUE(BookOrbitSyncStateStore::loadHeld(kCache, kA, kDoc, held));
   EXPECT_EQ(held.page, 6);
+}
+
+// Review b759168: one page_start.bin per book. A's proven page start (A read mid-layout) would be
+// overwritten by B's own partial pages; it travels with A's held event and is rebound to A's event
+// on restore -- never B's start, and never for an event it was not recorded for.
+namespace {
+PageStartRecord::PageStart startOf(uint16_t page, uint16_t pages, uint64_t ts, uint32_t offset) {
+  PageStartRecord::PageStart s;
+  s.spine = 1;
+  s.page = page;
+  s.pages = pages;
+  s.timestamp = ts;
+  s.visibleOffset = offset;
+  return s;
+}
+}  // namespace
+
+TEST_F(ReaderTurns, AsProvenPageStartTravelsWithItsHeldEventAndIsRebound) {
+  readAs(kA, 12, 1800000000);  // A's event, pages=9 in A's layout
+  ASSERT_TRUE(PageStartRecord::savePageStart(kCache, startOf(12, 9, 1800000000, 2373)));
+  ASSERT_TRUE(turnAs(kB, 3, 1800000300));  // B's own page, in B's (different) layout
+  ASSERT_TRUE(PageStartRecord::savePageStart(kCache, startOf(3, 9, 1800000300, 512)));
+  EXPECT_FALSE(PageStartRecord::loadPageStart(kCache, 1, 12, 9, 1800000000)) << "A's start is gone from the slot";
+  std::optional<uint32_t> held;
+  BookOrbitSyncState::LocalSnapshot event;
+  ASSERT_TRUE(BookOrbitSyncStateStore::loadHeld(kCache, kA, kDoc, event, &held));
+  EXPECT_EQ(held, std::optional<uint32_t>(2373u));
+
+  EXPECT_EQ(syncStartAs(kA), BookOrbitSyncStateStore::RestoreResult::Restored);
+  EXPECT_EQ(PageStartRecord::loadPageStart(kCache, 1, 12, 9, 1800000000), std::optional<uint32_t>(2373u))
+      << "rebound to A's restored event";
+  EXPECT_FALSE(PageStartRecord::loadPageStart(kCache, 1, 3, 9, 1800000300)) << "B's start is not taken as A's";
+  // B's start went with B's held event.
+  ASSERT_TRUE(BookOrbitSyncStateStore::loadHeld(kCache, kB, kDoc, event, &held));
+  EXPECT_EQ(held, std::optional<uint32_t>(512u));
+}
+
+TEST_F(ReaderTurns, AHeldEventWithoutAProvenStartRestoresWithoutBorrowingOne) {
+  readAs(kA, 12, 1800000000);  // no page start recorded (finished layout, or an older record)
+  ASSERT_TRUE(turnAs(kB, 3, 1800000300));
+  ASSERT_TRUE(PageStartRecord::savePageStart(kCache, startOf(3, 9, 1800000300, 512)));
+  std::optional<uint32_t> held = 7u;
+  BookOrbitSyncState::LocalSnapshot event;
+  ASSERT_TRUE(BookOrbitSyncStateStore::loadHeld(kCache, kA, kDoc, event, &held));
+  EXPECT_FALSE(held.has_value());
+  EXPECT_EQ(syncStartAs(kA), BookOrbitSyncStateStore::RestoreResult::Restored);
+  EXPECT_FALSE(PageStartRecord::loadPageStart(kCache, 1, 12, 9, 1800000000)) << "nothing proven for A's event";
+  // A held record written before the field existed still restores the event.
+  HalStorage::resetTestFiles();
+  readAs(kB, 3, 1800000300);
+  const std::string old = "{\"v\":1,\"owner\":\"" + kA + "\",\"doc\":\"" + kDoc +
+                          "\",\"state\":1,\"reason\":7,\"local\":{\"has\":true,\"ts\":1800000000,\"legacy\":false,"
+                          "\"spine\":1,\"page\":12,\"pages\":9,\"xpath\":\"\"}}";
+  HalStorage::registerTestFile(heldPath(kA), std::vector<uint8_t>(old.begin(), old.end()));
+  EXPECT_EQ(syncStartAs(kA), BookOrbitSyncStateStore::RestoreResult::Restored);
+  EXPECT_EQ(BookOrbitSyncStateStore::readLocal(kCache).page, 12);
 }

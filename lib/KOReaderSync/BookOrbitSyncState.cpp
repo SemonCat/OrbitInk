@@ -46,6 +46,7 @@ std::string encode(const Record& record) {
     remote["pct"] = record.remotePercentage;
     remote["ts"] = record.remoteTimestamp;
   }
+  if (record.hasPageStart) doc["pgs"] = record.pageStart;
   if (!record.equivalentXpath.empty()) {
     JsonObject equiv = doc["equiv"].to<JsonObject>();
     equiv["xpath"] = record.equivalentXpath;
@@ -82,6 +83,10 @@ bool decode(const std::string& json, Record& out) {
   out.remoteXpath = remote["xpath"] | "";
   out.remotePercentage = remote["pct"] | 0.0f;
   out.remoteTimestamp = remote["ts"] | static_cast<uint64_t>(0);
+  if (doc["pgs"].is<uint32_t>()) {
+    out.hasPageStart = true;
+    out.pageStart = doc["pgs"].as<uint32_t>();
+  }
   JsonObjectConst equiv = doc["equiv"];
   out.equivalentXpath = equiv["xpath"] | "";
   out.equivalentTimestamp = equiv["ts"] | static_cast<uint64_t>(0);

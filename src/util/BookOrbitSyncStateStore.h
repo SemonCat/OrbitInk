@@ -2,6 +2,7 @@
 
 #include <BookOrbitSyncState.h>
 
+#include <optional>
 #include <string>
 
 // SD adapter for BookOrbitSyncState: one small JSON per (account, document) at
@@ -58,11 +59,13 @@ bool holdBeforeReplace(const std::string& cachePath, const std::string& document
 // caller must then keep progress.bin and retry on its next save (review 4ed173d #1).
 bool prepareReaderReplace(const std::string& cachePath, const std::string& document,
                           const BookOrbitSyncState::LocalSnapshot& persisted, const ProgressRecord::Owner& nextOwner);
+// `pageStart`: the page start held with the event (see restoreHeld), when one was recorded.
 bool loadHeld(const std::string& cachePath, const std::string& owner, const std::string& document,
-              BookOrbitSyncState::LocalSnapshot& out);
+              BookOrbitSyncState::LocalSnapshot& out, std::optional<uint32_t>* pageStart = nullptr);
 // Put `owner`'s held event back into progress.bin when the current local event is absent or
 // recorded for another account (which is held for that account first). The restored event keeps
-// its own time and owner; it is then synced normally (pushed when the remote is older, replaced by
+// its own time and owner, and the page start held with it (proved for that very event when it was
+// held; layout-independent) is rebound in page_start.bin -- never the other account's; it is then synced normally (pushed when the remote is older, replaced by
 // a newer remote). The held copy is removed once this account's own event, as new or newer, is
 // seen in progress.bin. Failed: progress.bin is unchanged.
 enum class RestoreResult : uint8_t { None, Restored, Failed };

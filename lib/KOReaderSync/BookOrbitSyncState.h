@@ -95,6 +95,10 @@ struct Record {
   // format. Remembered so later syncs neither pull nor restage it (review 810e8e7 #2).
   std::string equivalentXpath;
   uint64_t equivalentTimestamp = 0;
+  // Held events only (bosync_held_*): the page start the reader recorded for this event
+  // (PageStartRecord), so a restore can rebind it. Absent in records written before it.
+  bool hasPageStart = false;
+  uint32_t pageStart = 0;
 };
 
 // Same reading event: equal origin timestamp (or, without one, equal page) and equal anchor.

@@ -4,6 +4,7 @@
 #include <Logging.h>
 
 #include "AtomicFileReplace.h"
+#include "PageStartRecord.h"
 #include "activities/reader/EpubReaderUtils.h"
 
 namespace BookOrbitSyncStateStore {
@@ -140,12 +141,13 @@ std::string eventOwner(const std::string& cachePath, const BookOrbitSyncState::L
 }
 
 bool loadHeld(const std::string& cachePath, const std::string& owner, const std::string& document,
-              BookOrbitSyncState::LocalSnapshot& out) {
+              BookOrbitSyncState::LocalSnapshot& out, std::optional<uint32_t>* pageStart) {
   BookOrbitSyncState::Record record;
   if (!readRecord(heldPathFor(cachePath, owner, document), record) || record.owner != owner ||
       record.document != document || !record.local.has) {
     return false;
   }
+  if (pageStart) *pageStart = record.hasPageStart ? std::optional<uint32_t>(record.pageStart) : std::nullopt;
   out = record.local;
   out.owner = BookOrbitSyncState::ownerFromHex(owner);
   return true;
@@ -172,6 +174,13 @@ bool holdBeforeReplace(const std::string& cachePath, const std::string& document
   record.reason = BookOrbitSyncState::Reason::AccountChanged;
   record.local = local;
   record.local.owner = {};
+  // The page start recorded for THIS event (same spine, page, count and time), if any: it is
+  // about to be overwritten by the replacing account's own pages.
+  if (const auto start = PageStartRecord::loadPageStart(cachePath, local.spine, local.page, local.pages,
+                                                        local.timestamp)) {
+    record.hasPageStart = true;
+    record.pageStart = *start;
+  }
   if (!writeRecord(path, record)) {
     LOG_ERR("BOState", "Could not hold another account's reading event; not replacing it");
     return false;
@@ -191,7 +200,8 @@ bool prepareReaderReplace(const std::string& cachePath, const std::string& docum
 RestoreResult restoreHeld(const std::string& cachePath, const std::string& owner, const std::string& document,
                           const BookOrbitSyncState::LocalSnapshot& current) {
   BookOrbitSyncState::LocalSnapshot held;
-  if (!isHexId(owner, 32) || !loadHeld(cachePath, owner, document, held)) return RestoreResult::None;
+  std::optional<uint32_t> heldStart;
+  if (!isHexId(owner, 32) || !loadHeld(cachePath, owner, document, held, &heldStart)) return RestoreResult::None;
   const std::string path = heldPathFor(cachePath, owner, document);
   if (current.has) {
     const std::string currentOwner = eventOwner(cachePath, current);
@@ -210,6 +220,17 @@ RestoreResult restoreHeld(const std::string& cachePath, const std::string& owner
                                        held.owner)) {
     LOG_ERR("BOState", "Could not restore this account's held reading event");
     return RestoreResult::Failed;
+  }
+  // Rebind the event's own page start (written after progress.bin: a cut in between leaves the
+  // other account's record, which no longer matches the restored event, so nothing wrong is used).
+  if (heldStart) {
+    PageStartRecord::PageStart start;
+    start.spine = held.spine;
+    start.page = held.page;
+    start.pages = held.pages;
+    start.timestamp = held.timestamp;
+    start.visibleOffset = *heldStart;
+    if (!PageStartRecord::savePageStart(cachePath, start)) LOG_INF("BOState", "Held page start not rebound");
   }
   // The held copy stays until this account's sync sees the event (or a newer own one) in
   // progress.bin: an open reader that re-saves the other account's event before then cannot lose

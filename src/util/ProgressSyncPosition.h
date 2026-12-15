@@ -2,6 +2,8 @@
 
 #include <ProgressMapper.h>
 
+#include "PageStartRecord.h"
+
 namespace ProgressSyncPosition {
 // A persisted chapter start may have no pagination yet. Other positions need a
 // positive denominator before they can take part in provider timestamp ordering.
@@ -23,9 +25,6 @@ std::optional<float> chapterProgress(const CrossPointPosition& position, int spi
 SavedProgressPosition resolve(const std::shared_ptr<Epub>& epub, CrossPointPosition position,
                                const std::string& binaryDocument, uint64_t eventTimestamp = 0);
 
-// The exact page start the reader showed for a saved event: <epub cache>/page_start.bin, written
-// atomically beside progress.bin while the chapter's layout is incomplete (or its cache was just
-// cleared). Matches only the same spine, page, page count and event time.
 // What 5c88962 pushed for this saved position, proved from that firmware's OWN files only, for the
 // upgrade echo check (BookOrbitAutoSync, review 4ed173d #3). Never used for rendering or as a
 // current LUT. In order:
@@ -45,14 +44,14 @@ struct LegacyPush {
 std::optional<LegacyPush> legacyPushedAnchor(const std::shared_ptr<Epub>& epub, const CrossPointPosition& position,
                                              const std::string& binaryDocument);
 
-struct PageStart {
-  uint16_t spine = 0;
-  uint16_t page = 0;
-  uint16_t pages = 0;
-  uint64_t timestamp = 0;
-  uint32_t visibleOffset = 0;
-};
-bool savePageStart(const std::string& cachePath, const PageStart& start);
-std::optional<uint32_t> loadPageStart(const std::string& cachePath, uint16_t spine, uint16_t page, uint16_t pages,
-                                      uint64_t timestamp);
+// The exact page start the reader showed for a saved event (PageStartRecord.h): written beside
+// progress.bin while the chapter's layout is incomplete (or its cache was just cleared).
+using PageStart = PageStartRecord::PageStart;
+inline bool savePageStart(const std::string& cachePath, const PageStart& start) {
+  return PageStartRecord::savePageStart(cachePath, start);
+}
+inline std::optional<uint32_t> loadPageStart(const std::string& cachePath, uint16_t spine, uint16_t page,
+                                             uint16_t pages, uint64_t timestamp) {
+  return PageStartRecord::loadPageStart(cachePath, spine, page, pages, timestamp);
+}
 }

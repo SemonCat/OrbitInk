@@ -77,6 +77,7 @@ gtest_discover_tests(PowerLifecycleTest)
 add_executable(SyncRepairTest SyncRepairTest.cpp sync_stubs/ProgressSyncReceiptStub.cpp
   sync_stubs/BookOrbitSyncStateStoreStub.cpp
   ${REPO_ROOT}/src/util/BookOrbitSyncStateStore.cpp
+  ${REPO_ROOT}/src/util/PageStartRecord.cpp
   ${REPO_ROOT}/lib/KOReaderSync/BookOrbitSyncState.cpp
   sync_stubs/LowBatteryGuardStub.cpp
   ${REPO_ROOT}/src/util/ProgressSyncPosition.cpp

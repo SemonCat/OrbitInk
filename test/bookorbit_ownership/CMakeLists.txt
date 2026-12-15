@@ -5,6 +5,7 @@ add_executable(BookOrbitOwnershipTest
   BookOrbitOwnershipTest.cpp
   OwnerStub.cpp
   ${REPO_ROOT}/src/util/BookOrbitSyncStateStore.cpp
+  ${REPO_ROOT}/src/util/PageStartRecord.cpp
   ${REPO_ROOT}/lib/KOReaderSync/BookOrbitSyncState.cpp
   ${REPO_ROOT}/lib/FsHelpers/FsHelpers.cpp
 )
