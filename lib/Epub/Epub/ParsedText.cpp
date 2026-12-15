@@ -1,5 +1,7 @@
 #include "ParsedText.h"
 
+#include "ParagraphIndent.h"
+
 #include <BidiUtils.h>
 #include <GfxRenderer.h>
 #include <Logging.h>
@@ -450,20 +452,28 @@ void ParsedText::addWord(std::string word, const EpdFontFamily::Style fontStyle,
   }
 }
 
-int ParsedText::resolveFirstLineIndent(const bool isFirstLine, const GfxRenderer& renderer, const int fontId) const {
-  if (!isFirstLine || !isNaturalAlign) {
-    return 0;
-  }
-  if (blockStyle.textIndentDefined) {
-    if (blockStyle.textIndent < 0 || !extraParagraphSpacing) {
-      return blockStyle.textIndent;
+int ParsedText::resolveFirstLineIndent(const bool isFirstLine, const GfxRenderer& renderer, const int fontId) {
+  paragraph_indent::Inputs in;
+  in.mode = paragraphIndentMode;
+  in.firstLine = isFirstLine && !firstLineConsumed;
+  in.naturalAlign = isNaturalAlign;
+  in.suppressed = blockStyle.suppressParagraphIndent;
+  in.cssDefined = blockStyle.textIndentDefined;
+  in.cssIndent = blockStyle.textIndent;
+  in.extraParagraphSpacing = extraParagraphSpacing;
+  if (!in.firstLine || !in.naturalAlign) return 0;
+  in.spaceWidth = renderer.getSpaceWidth(fontId, EpdFontFamily::REGULAR);
+  if (paragraph_indent::needsEmWidth(paragraphIndentMode)) {
+    if (emWidthPx < 0) {
+      // U+3000 IDEOGRAPHIC SPACE: exactly one full-width character in CJK faces. Measured, never
+      // inserted -- the paragraph text and its character offsets stay as the book wrote them.
+      static constexpr const char* IDEOGRAPHIC_SPACE = "\xE3\x80\x80";
+      if (renderer.isSdCardFont(fontId)) renderer.ensureSdCardFontReady(fontId, IDEOGRAPHIC_SPACE, 0x01);
+      emWidthPx = renderer.getTextAdvanceX(fontId, IDEOGRAPHIC_SPACE, EpdFontFamily::REGULAR);
     }
-    return 0;
+    in.emWidth = emWidthPx;
   }
-  if (!extraParagraphSpacing) {
-    return renderer.getSpaceWidth(fontId, EpdFontFamily::REGULAR) * 3;
-  }
-  return 0;
+  return paragraph_indent::resolve(in);
 }
 // Consumes data to minimize memory usage
 void ParsedText::layoutAndExtractLines(const GfxRenderer& renderer, const int fontId, const uint16_t viewportWidth,
@@ -525,6 +535,11 @@ void ParsedText::layoutAndExtractLines(const GfxRenderer& renderer, const int fo
                 fontId);
   }
 
+  // A full pass consumed the paragraph: a reused block starts a new one. A streaming pass that
+  // emitted lines leaves the rest of the paragraph, whose first line is not the paragraph's.
+  firstLineConsumed = includeLastLine ? false : (firstLineConsumed || lineCount > 0);
+  emWidthPx = -1;
+
   // Remove consumed words so size() reflects only remaining words
   if (lineCount > 0) {
     const size_t consumed = lineBreakIndices[lineCount - 1];
@@ -534,6 +549,26 @@ void ParsedText::layoutAndExtractLines(const GfxRenderer& renderer, const int fo
     wordNoSpaceBefore.erase(wordNoSpaceBefore.begin(), wordNoSpaceBefore.begin() + consumed);
     wordIsFocusSuffix.erase(wordIsFocusSuffix.begin(), wordIsFocusSuffix.begin() + consumed);
   }
+}
+
+int ParsedText::measureNaturalWidth(const GfxRenderer& renderer, const int fontId) const {
+  if (words.empty()) return 0;
+  if (renderer.isSdCardFont(fontId)) {
+    uint8_t styleMask = 0;
+    for (auto s : wordStyles) styleMask |= static_cast<uint8_t>(1u << (static_cast<uint8_t>(s) & 0x03));
+    renderer.ensureSdCardFontReady(fontId, words, false, styleMask == 0 ? 0x01 : styleMask);
+  }
+  int width = 0;
+  for (size_t j = 0; j < words.size(); ++j) {
+    if (j > 0 && !wordNoSpaceBefore[j]) {
+      width += wordContinues[j]
+                   ? renderer.getKerning(fontId, lastCodepoint(words[j - 1]), firstCodepoint(words[j]), wordStyles[j - 1])
+                   : renderer.getSpaceAdvance(fontId, lastCodepoint(words[j - 1]), firstCodepoint(words[j]),
+                                              wordStyles[j - 1]);
+    }
+    width += measureWordWidth(renderer, fontId, words[j], wordStyles[j]);
+  }
+  return std::max(0, width);
 }
 
 std::vector<uint16_t> ParsedText::calculateWordWidths(const GfxRenderer& renderer, const int fontId) {

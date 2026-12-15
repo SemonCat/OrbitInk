@@ -49,6 +49,9 @@ class GfxRenderer {
 
   HalDisplay& display;
   RenderMode renderMode;
+  // Reader "Black & White" images: image pixels dither to 1-bit in the BW pass and leave the
+  // grayscale planes alone, so an image page needs no grayscale refresh of its own.
+  bool ditherImagesInBw = false;
   Orientation orientation;
   bool fadingFix;
   uint8_t* frameBuffer = nullptr;
@@ -325,6 +328,8 @@ class GfxRenderer {
   // Grayscale functions
   void setRenderMode(const RenderMode mode) { this->renderMode = mode; }
   RenderMode getRenderMode() const { return renderMode; }
+  void setDitherImagesInBw(const bool enabled) { ditherImagesInBw = enabled; }
+  bool imagesDitheredInBw() const { return ditherImagesInBw; }
   // Grayscale preconditioning settle pass (no-op on X4). The rect overload
   // takes the gray region in LOGICAL screen coordinates and rotates it to the
   // panel; the no-arg overload settles the full frame. Call after the BW base

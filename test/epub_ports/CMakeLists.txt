@@ -2,6 +2,7 @@ add_executable(EpubPortsTest
   EpubPortsTest.cpp
   HostImageStubs.cpp
   SleepOverlayTest.cpp
+  ReaderLayoutTest.cpp
   ${REPO_ROOT}/src/util/SleepOverlay.cpp
   ${REPO_ROOT}/src/util/DictHtmlPages.cpp
   ${REPO_ROOT}/src/util/HtmlToPlainText.cpp

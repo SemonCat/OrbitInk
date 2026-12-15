@@ -20,6 +20,7 @@
 #include "Epub/converters/ImageDimsProbe.h"
 #include "Epub/converters/ImageToFramebufferDecoder.h"
 #include "Epub/htmlEntities.h"
+#include "Epub/TableColumnPlan.h"
 #include "Epub/parsers/ImageMarginClamp.h"
 
 // Minimum file size (in bytes) to show indexing popup - smaller chapters don't benefit from it
@@ -351,7 +352,8 @@ void ChapterHtmlSlimParser::startNewTextBlock(const BlockStyle& blockStyle) {
   // If the pending anchor is a TOC chapter boundary, force a page break after the previous
   // block is flushed so the chapter starts on a fresh page.
   flushPendingAnchor();
-  currentTextBlock.reset(new ParsedText(extraParagraphSpacing, hyphenationEnabled, focusReadingEnabled, blockStyle));
+  currentTextBlock.reset(
+      new ParsedText(extraParagraphSpacing, hyphenationEnabled, focusReadingEnabled, blockStyle, paragraphIndentMode));
   wordsExtractedInBlock = 0;
   listItemBulletOnly = false;
 }
@@ -498,19 +500,47 @@ void ChapterHtmlSlimParser::finishTableRow() {
   const int16_t lineHeight =
       std::max<int16_t>(1, static_cast<int16_t>(renderer.getLineHeight(fontId) * lineCompression));
   const size_t columnCount = tableRowCells.size();
-  const uint16_t cellWidth = static_cast<uint16_t>(viewportWidth / columnCount);
 
-  // Keep enough width for a few glyphs while allowing ordinary three-column
-  // tables to remain tabular at the default font size in portrait.
-  if (columnCount < 2 || cellWidth <= TABLE_CELL_HORIZONTAL_PADDING * 2 ||
-      cellWidth < lineHeight * TABLE_MIN_CELL_WIDTH_LINE_HEIGHTS) {
+  // Column widths: the table's plan when this row has the planned column count, else (first grid
+  // row) plan from this row's content, else equal widths for a row whose count differs.
+  std::array<uint16_t, MAX_GRID_TABLE_COLUMNS> widths{};
+  std::array<uint16_t, MAX_GRID_TABLE_COLUMNS> natural{};
+  for (size_t column = 0; column < columnCount; ++column) {
+    const int contentWidth = tableRowCells[column]->measureNaturalWidth(renderer, fontId);
+    natural[column] = static_cast<uint16_t>(
+        std::min<int>(UINT16_MAX, std::max(0, contentWidth) + TABLE_CELL_HORIZONTAL_PADDING * 2));
+  }
+  if (columnCount >= 2 && tableColumnPlanCount == columnCount) {
+    widths = tableColumnWidths;
+  } else if (columnCount >= 2 && tableColumnPlanCount == 0) {
+    table_column_plan::plan(natural.data(), columnCount, viewportWidth, widths.data());
+  } else {
+    for (size_t column = 0; column < columnCount; ++column) {
+      widths[column] = static_cast<uint16_t>(viewportWidth / std::max<size_t>(1, columnCount));
+    }
+  }
+
+  // Keep enough width for a few glyphs while allowing ordinary three-column tables to remain
+  // tabular at the default font size in portrait. A column narrower than that is fine when its
+  // content already fits (a number, a short label); it fails only when it would have to wrap.
+  bool columnsUsable = columnCount >= 2;
+  for (size_t column = 0; column < columnCount && columnsUsable; ++column) {
+    if (widths[column] <= TABLE_CELL_HORIZONTAL_PADDING * 2) columnsUsable = false;
+    if (widths[column] < lineHeight * TABLE_MIN_CELL_WIDTH_LINE_HEIGHTS && natural[column] > widths[column]) {
+      columnsUsable = false;
+    }
+  }
+  if (!columnsUsable) {
     fallbackTableRowToStacked();
     addTableRowSeparator();
     tableRowStacked = false;
     return;
   }
+  if (tableColumnPlanCount == 0) {
+    tableColumnWidths = widths;
+    tableColumnPlanCount = static_cast<uint8_t>(columnCount);
+  }
 
-  const uint16_t textWidth = static_cast<uint16_t>(cellWidth - TABLE_CELL_HORIZONTAL_PADDING * 2);
   for (auto& lines : tableCellLines) {
     lines.clear();
   }
@@ -523,6 +553,7 @@ void ChapterHtmlSlimParser::finishTableRow() {
     if (lines.capacity() < MAX_GRID_TABLE_CELL_WORDS * 2) {
       lines.reserve(MAX_GRID_TABLE_CELL_WORDS * 2);
     }
+    const uint16_t textWidth = static_cast<uint16_t>(widths[column] - TABLE_CELL_HORIZONTAL_PADDING * 2);
     tableRowCells[column]->layoutAndExtractLines(
         renderer, fontId, textWidth, [&lines](const std::shared_ptr<TextBlock>& line) { lines.push_back(line); });
     maxLineCount = std::max(maxLineCount, lines.size());
@@ -568,8 +599,8 @@ void ChapterHtmlSlimParser::finishTableRow() {
 
       auto& line = tableCellLines[column][lineIndex];
       auto style = line->getBlockStyle();
-      const size_t physicalColumn = rowRtl ? columnCount - column - 1 : column;
-      style.marginLeft = static_cast<int16_t>(physicalColumn * cellWidth + TABLE_CELL_HORIZONTAL_PADDING);
+      style.marginLeft = static_cast<int16_t>(table_column_plan::columnX(widths.data(), columnCount, column, rowRtl) +
+                                              TABLE_CELL_HORIZONTAL_PADDING);
       style.paddingLeft = 0;
       line->setBlockStyle(style);
 
@@ -722,6 +753,7 @@ void XMLCALL ChapterHtmlSlimParser::startElement(void* userData, const XML_Char*
     self->tableCellTextBytes = 0;
     self->tableRowCells.clear();
     self->tableRowCells.reserve(MAX_GRID_TABLE_COLUMNS);
+    self->tableColumnPlanCount = 0;
     self->depth += 1;
     return;
   }
@@ -764,21 +796,29 @@ void XMLCALL ChapterHtmlSlimParser::startElement(void* userData, const XML_Char*
     }
 
     auto tableCellBlockStyle = BlockStyle();
+    // Cells are laid out as grid columns: a paragraph indent would push the first line of every
+    // cell off its column edge (and, with BOOK mode and no extra spacing, did so by three spaces).
+    tableCellBlockStyle.suppressParagraphIndent = true;
     tableCellBlockStyle.textAlignDefined = true;
+    // A header cell centers by default, as in every browser's stylesheet, unless the book aligns it.
+    const bool headerCell = strcmp(name, "th") == 0;
     tableCellBlockStyle.alignment =
         cssStyle.hasTextAlign()
             ? cssStyle.textAlign
             : (self->effectiveTextAlignDefined
                    ? self->effectiveTextAlign
-                   : (cssStyle.hasDirection() && cssStyle.direction == CssTextDirection::Rtl ? CssTextAlign::Right
-                                                                                             : CssTextAlign::Left));
+                   : (headerCell ? CssTextAlign::Center
+                                 : (cssStyle.hasDirection() && cssStyle.direction == CssTextDirection::Rtl
+                                        ? CssTextAlign::Right
+                                        : CssTextAlign::Left)));
     if (cssStyle.hasDirection()) {
       tableCellBlockStyle.directionDefined = true;
       tableCellBlockStyle.isRtl = cssStyle.direction == CssTextDirection::Rtl;
     }
 
     self->currentTextBlock = makeUniqueNoThrow<ParsedText>(self->extraParagraphSpacing, self->hyphenationEnabled,
-                                                           self->focusReadingEnabled, tableCellBlockStyle);
+                                                           self->focusReadingEnabled, tableCellBlockStyle,
+                                                           self->paragraphIndentMode);
     if (!self->currentTextBlock) {
       LOG_ERR("EHP", "OOM: table cell");
       self->skipUntilDepth = self->depth;
@@ -1396,7 +1436,8 @@ void XMLCALL ChapterHtmlSlimParser::characterData(void* userData, const XML_Char
     const BlockStyle flowStyle =
         self->blockStyleStack.empty() ? BlockStyle() : self->blockStyleStack.back().withoutBottom();
     self->currentTextBlock = makeUniqueNoThrow<ParsedText>(self->extraParagraphSpacing, self->hyphenationEnabled,
-                                                           self->focusReadingEnabled, flowStyle);
+                                                           self->focusReadingEnabled, flowStyle,
+                                                           self->paragraphIndentMode);
     if (!self->currentTextBlock) {
       LOG_ERR("EHP", "OOM: text block for character data");
       return;
@@ -1698,7 +1739,8 @@ void XMLCALL ChapterHtmlSlimParser::endElement(void* userData, const XML_Char* n
     const BlockStyle flowStyle =
         self->blockStyleStack.empty() ? BlockStyle() : self->blockStyleStack.back().withoutBottom();
     self->currentTextBlock = makeUniqueNoThrow<ParsedText>(self->extraParagraphSpacing, self->hyphenationEnabled,
-                                                           self->focusReadingEnabled, flowStyle);
+                                                           self->focusReadingEnabled, flowStyle,
+                                                           self->paragraphIndentMode);
     if (!self->currentTextBlock) {
       LOG_ERR("EHP", "OOM: text block after table");
     }

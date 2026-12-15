@@ -2014,7 +2014,16 @@ void EpubReaderActivity::renderContents(std::unique_ptr<Page> page, const int or
   }
 #endif
 
-  const bool pageHasImages = page->hasImages();
+  // Black & White images: the page refreshes as a text page. Images dither in the BW pass (and
+  // stay out of any text-AA gray pass), so neither the placeholder pre-display nor the blank +
+  // double-FAST image pipeline below runs, and no image residue cleanup is owed afterwards.
+  const bool imagesBw = SETTINGS.imageRendering == CrossPointSettings::IMAGES_DISPLAY_BW;
+  struct DitherScope {
+    GfxRenderer& renderer;
+    ~DitherScope() { renderer.setDitherImagesInBw(false); }
+  } ditherScope{renderer};
+  renderer.setDitherImagesInBw(imagesBw);
+  const bool pageHasImages = !imagesBw && page->hasImages();
   const bool pageHasImagesNeedingDecode = pageHasImages && page->hasImagesNeedingDecode();
   const bool manualRefreshPending = forcedRefreshPending;
   forcedRefreshPending = false;

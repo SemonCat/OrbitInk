@@ -111,7 +111,18 @@ class CrossPointSettings : public PersistableStore<CrossPointSettings> {
   // slot; fromJson() folds that range up (see LEGACY_FONT_SIZE_MAX).
   static constexpr uint8_t LEGACY_FONT_SIZE_MAX = 3;
   static constexpr uint8_t DEFAULT_FONT_POINT_SIZE = 14;
-  enum LINE_COMPRESSION { TIGHT = 0, NORMAL = 1, WIDE = 2, EXTRA_WIDE = 3, LINE_COMPRESSION_COUNT };
+  // Persisted by index under "readerLineSpacing" (see ReaderLineSpacing.h). 1..4 are the four
+  // spacings of earlier releases, whose files stored them as 0..3 under "lineSpacing".
+  enum LINE_COMPRESSION {
+    EXTRA_TIGHT = 0,
+    TIGHT = 1,
+    NORMAL = 2,
+    WIDE = 3,
+    EXTRA_WIDE = 4,
+    VERY_WIDE = 5,
+    WIDEST = 6,
+    LINE_COMPRESSION_COUNT
+  };
   enum PARAGRAPH_ALIGNMENT {
     JUSTIFIED = 0,
     LEFT_ALIGN = 1,
@@ -204,7 +215,16 @@ class CrossPointSettings : public PersistableStore<CrossPointSettings> {
   enum COVER_GRID_DIRECTION { COVER_GRID_VERTICAL = 0, COVER_GRID_HORIZONTAL = 1, COVER_GRID_DIRECTION_COUNT };
 
   // Image rendering in EPUB reader
-  enum IMAGE_RENDERING { IMAGES_DISPLAY = 0, IMAGES_PLACEHOLDER = 1, IMAGES_SUPPRESS = 2, IMAGE_RENDERING_COUNT };
+  // Image rendering in EPUB reader. IMAGES_DISPLAY_BW lays images out exactly like IMAGES_DISPLAY
+  // (same section cache) but draws them as a black/white dither, so an image page refreshes like
+  // a text page instead of taking the extra blank + grayscale passes.
+  enum IMAGE_RENDERING {
+    IMAGES_DISPLAY = 0,
+    IMAGES_PLACEHOLDER = 1,
+    IMAGES_SUPPRESS = 2,
+    IMAGES_DISPLAY_BW = 3,
+    IMAGE_RENDERING_COUNT
+  };
 
   enum TILT_PAGE_TURN { TILT_OFF = 0, TILT_NORMAL = 1, TILT_NVERTED = 2, TILT_PAGE_TURN_COUNT };
 
@@ -276,6 +296,9 @@ class CrossPointSettings : public PersistableStore<CrossPointSettings> {
   uint8_t fontPointSize = DEFAULT_FONT_POINT_SIZE;
   uint8_t lineSpacing = NORMAL;
   uint8_t paragraphAlignment = JUSTIFIED;
+  // First-line paragraph indent, paragraph_indent::Mode (lib/Epub/Epub/ParagraphIndent.h).
+  // 0 = the book's own indent, the behavior before this setting existed.
+  uint8_t paragraphIndent = 0;
   // Auto-sleep timeout setting (default 10 minutes). Legacy sleepTimeout enum values are migration-only.
   uint8_t sleepTimeoutMinutes = 10;
   // Periodic progress synchronization cadence. Stored as ProgressSyncSchedule::Interval; the

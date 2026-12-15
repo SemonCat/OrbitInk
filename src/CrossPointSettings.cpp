@@ -13,6 +13,7 @@
 
 #include "I18nKeys.h"
 #include "ReaderFontSizes.h"
+#include "ReaderLineSpacing.h"
 #include "SettingsList.h"
 #include "fontIds.h"
 #include "network/OtaChannel.h"
@@ -128,6 +129,9 @@ void CrossPointSettings::toJson(JsonDocument& doc) const {
 
   // Mapped settings entry (see SettingsList.h): the raw stored value, unchanged key.
   doc["longPressMenuFunction"] = longPressMenuFunction;
+  // The seven-step spacing persists as "readerLineSpacing" (generic loop above). The nearest of
+  // the old four options keeps its old key, so a downgraded firmware keeps a close spacing.
+  doc["lineSpacing"] = reader_line_spacing::toLegacy(lineSpacing);
 
   // Front button remap — managed by RemapFrontButtons sub-activity, not in SettingsList.
   doc["frontButtonBack"] = frontButtonBack;
@@ -259,6 +263,16 @@ bool CrossPointSettings::fromJson(JsonVariantConst doc) {
     needsResave = true;
   }
 
+  // Files written before the seven-step spacing hold only the old 0..3 "lineSpacing" value. Map it
+  // to the same multiplier at its new index; the next save writes both keys.
+  if (doc["readerLineSpacing"].isNull()) {
+    const JsonVariantConst legacySpacing = doc["lineSpacing"];
+    lineSpacing = legacySpacing.is<uint64_t>()
+                      ? reader_line_spacing::fromLegacy(static_cast<unsigned>(std::min<uint64_t>(legacySpacing.as<uint64_t>(), 255)))
+                      : reader_line_spacing::DEFAULT_INDEX;
+    if (!legacySpacing.isNull()) needsResave = true;
+  }
+
   if (doc["sleepTimeoutMinutes"].isNull() && !doc["sleepTimeout"].isNull()) {
     const uint8_t legacyValue =
         clamp(doc["sleepTimeout"] | (uint8_t)SLEEP_10_MIN, SLEEP_TIMEOUT_COUNT, (uint8_t)SLEEP_10_MIN);
@@ -362,54 +376,18 @@ ReaderRenderSpec CrossPointSettings::readerRenderSpec(const uint16_t viewportWid
   spec.viewportHeight = viewportHeight;
   spec.hyphenationEnabled = hyphenationEnabled != 0;
   spec.embeddedStyle = embeddedStyle != 0;
-  spec.imageRendering = imageRendering;
+  // Black/white images lay out exactly as displayed images: only the refresh differs, so the
+  // section cache built for one serves the other.
+  spec.imageRendering = imageRendering == IMAGES_DISPLAY_BW ? static_cast<uint8_t>(IMAGES_DISPLAY) : imageRendering;
+  spec.paragraphIndent = paragraphIndent;
   spec.focusReadingEnabled = focusReadingEnabled != 0;
   return spec;
 }
 
 float CrossPointSettings::getReaderLineCompression() const {
-  // SD card fonts use same compression as Bookerly (the most neutral values)
-  if (sdFontFamilyName[0] != '\0') {
-    switch (lineSpacing) {
-      case TIGHT:
-        return 0.95f;
-      case NORMAL:
-      default:
-        return 1.0f;
-      case WIDE:
-        return 1.1f;
-      case EXTRA_WIDE:
-        return 1.2f;
-    }
-  }
-
-  switch (fontFamily) {
-    case NOTOSERIF:
-    default:
-      switch (lineSpacing) {
-        case TIGHT:
-          return 0.95f;
-        case NORMAL:
-        default:
-          return 1.0f;
-        case WIDE:
-          return 1.1f;
-        case EXTRA_WIDE:
-          return 1.2f;
-      }
-    case NOTOSANS:
-      switch (lineSpacing) {
-        case TIGHT:
-          return 0.90f;
-        case NORMAL:
-        default:
-          return 0.95f;
-        case WIDE:
-          return 1.0f;
-        case EXTRA_WIDE:
-          return 1.05f;
-      }
-  }
+  // SD card fonts use the same multipliers as the built-in serif (the most neutral values).
+  const bool builtinSans = sdFontFamilyName[0] == '\0' && fontFamily == NOTOSANS;
+  return reader_line_spacing::multiplier(lineSpacing, builtinSans);
 }
 
 unsigned long CrossPointSettings::getSleepTimeoutMs() const {

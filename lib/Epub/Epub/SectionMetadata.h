@@ -7,11 +7,12 @@
 
 // Shared by the section writer and metadata-only sync; no renderer or layout is needed.
 namespace sectionmetadata {
-constexpr uint8_t FILE_VERSION = 34;
+// 35: paragraph indent mode joined the layout key (one uint8 after focusReadingEnabled).
+constexpr uint8_t FILE_VERSION = 35;
 constexpr uint32_t HEADER_SIZE = sizeof(uint8_t) + sizeof(int) + sizeof(float) + sizeof(bool) + sizeof(uint8_t) +
                                  sizeof(uint16_t) + sizeof(uint16_t) + sizeof(uint16_t) + sizeof(bool) + sizeof(bool) +
-                                 sizeof(uint8_t) + sizeof(bool) + sizeof(uint32_t) + sizeof(uint32_t) +
-                                 sizeof(uint32_t) + sizeof(uint32_t);
+                                 sizeof(uint8_t) + sizeof(bool) + sizeof(uint8_t) + sizeof(uint32_t) +
+                                 sizeof(uint32_t) + sizeof(uint32_t) + sizeof(uint32_t);
 
 inline std::optional<uint16_t> pageCount(HalFile& file) {
   uint8_t version = 0;

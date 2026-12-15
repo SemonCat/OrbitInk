@@ -8,6 +8,7 @@
 #include <climits>
 #include <cstring>
 #include <memory>
+#include <mutex>
 
 #include "BmpCoverageIndex.h"
 #include "EpdFontFamily.h"
@@ -83,6 +84,46 @@ constexpr size_t MINI_UNION_HEADROOM_BYTES = 12 * 1024;
 // Above this size a packed BMP coverage/rank index is both smaller and less
 // vulnerable to heap fragmentation than thousands of 6-byte intervals.
 constexpr size_t BMP_INTERVAL_TABLE_MAX_BYTES = 4 * 1024;
+
+// Lookup tables shared by content across every loaded SdCardFont (CrossPoint #4145, adapted to
+// this fork's three resident forms). The styles of one .cpfont and the sizes of one family nearly
+// always cover the same codepoint set, so each later load finds an identical table already
+// resident: the zh-TW profile keeps a reader size and the shared UI size of one CJK family loaded
+// together, and each would otherwise hold its own coverage index. Sharing also cuts the PEAK: the
+// match is decided from the validation pass, before anything is allocated.
+//
+// A match needs the same resident form, interval count, glyph count and a 64-bit FNV-1a digest of
+// every interval record. Equal records yield an identical table in every form (the covered-page
+// map is derived from the records too, and each style keeps its own copy of it), and an equal
+// glyph count keeps every index the table can produce in range for both fonts. 32 B per slot.
+// Fonts load and unload under the render lock or before the render task runs, like
+// SdCardFontManager's own maps; the registry itself is still guarded so a stray caller cannot
+// corrupt the reference counts.
+enum class LookupForm : uint8_t { Full, Compact, Coverage };
+struct SharedLookupTable {
+  void* table = nullptr;
+  LookupForm form = LookupForm::Full;
+  uint32_t intervalCount = 0;
+  uint32_t glyphCount = 0;
+  uint64_t digest = 0;
+  uint16_t coveragePageCount = 0;
+  uint16_t refs = 0;
+};
+// Four styles of one reader size plus four of the shared UI size: the most the zh-TW profile keeps
+// resident at once. Further distinct tables stay private.
+constexpr size_t MAX_SHARED_LOOKUP_TABLES = 8;
+SharedLookupTable sharedLookupTables[MAX_SHARED_LOOKUP_TABLES];
+std::mutex sharedLookupMutex;
+
+constexpr uint64_t FNV64_OFFSET = 14695981039346656037ull;
+constexpr uint64_t FNV64_PRIME = 1099511628211ull;
+inline uint64_t fnv1a64(const uint32_t value, uint64_t hash) {
+  for (int shift = 0; shift < 32; shift += 8) {
+    hash ^= (value >> shift) & 0xFFu;
+    hash *= FNV64_PRIME;
+  }
+  return hash;
+}
 
 // Streams one style's on-disk interval table in bounded chunks. load() walks the table twice
 // (validation, then the in-RAM index); reading one 12-byte record per call cost ~3.7K storage-locked
@@ -235,15 +276,47 @@ void SdCardFont::freeStyleMiniKern(PerStyle& s) {
   s.miniKernMatrixCapacity = 0;
 }
 
+void SdCardFont::releaseLookupTable(PerStyle& s) {
+  bool lastReference = true;
+  if (s.sharedTableSlot >= 0) {
+    std::lock_guard<std::mutex> lock(sharedLookupMutex);
+    auto& entry = sharedLookupTables[s.sharedTableSlot];
+    lastReference = entry.refs <= 1;
+    if (lastReference) {
+      entry = SharedLookupTable{};
+    } else {
+      entry.refs--;
+    }
+  }
+  if (lastReference) {
+    delete[] s.fullIntervals;
+    delete[] s.bmpIntervals;
+    delete[] s.bmpCoverageData;
+  }
+  s.fullIntervals = nullptr;
+  s.bmpIntervals = nullptr;
+  s.bmpCoverageData = nullptr;
+  s.sharedTableSlot = -1;
+}
+
+uint8_t SdCardFont::sharedLookupTableCount() {
+  std::lock_guard<std::mutex> lock(sharedLookupMutex);
+  uint8_t n = 0;
+  for (const auto& entry : sharedLookupTables) n += entry.table != nullptr ? 1 : 0;
+  return n;
+}
+
+uint16_t SdCardFont::sharedLookupTableReferences() {
+  std::lock_guard<std::mutex> lock(sharedLookupMutex);
+  uint16_t n = 0;
+  for (const auto& entry : sharedLookupTables) n = static_cast<uint16_t>(n + entry.refs);
+  return n;
+}
+
 void SdCardFont::freeStyleAll(PerStyle& s) {
   freeStyleMiniData(s);
-  delete[] s.fullIntervals;
-  s.fullIntervals = nullptr;
-  delete[] s.bmpIntervals;
-  s.bmpIntervals = nullptr;
+  releaseLookupTable(s);
   s.intervalsAreBmp16 = false;
-  delete[] s.bmpCoverageData;
-  s.bmpCoverageData = nullptr;
   s.bmpCoveragePageCount = 0;
   memset(s.bmpCoveredPages, 0, sizeof(s.bmpCoveredPages));
   s.intervalsAreBmpCoverage = false;
@@ -702,6 +775,7 @@ bool SdCardFont::load(const char* path) {
     bool canUseBmp16 = s.header.glyphCount <= UINT16_MAX;
     uint32_t expectedOffset = 0;
     uint32_t prevLast = 0;
+    uint64_t digest = FNV64_OFFSET;
     EpdUnicodeInterval iv{};
     {
       // Own block: the chunk buffer is freed before the long-lived index below is allocated.
@@ -742,17 +816,58 @@ bool SdCardFont::load(const char* path) {
         }
         expectedOffset += span;
         prevLast = iv.last;
+        digest = fnv1a64(iv.offset, fnv1a64(iv.last, fnv1a64(iv.first, digest)));
       }
     }
 
-    if (!file.seekSet(s.intervalsFileOffset)) {
+    const size_t compactIntervalBytes = s.header.intervalCount * sizeof(PerStyle::BmpInterval16);
+    const LookupForm form = !canUseBmp16                                          ? LookupForm::Full
+                            : compactIntervalBytes > BMP_INTERVAL_TABLE_MAX_BYTES ? LookupForm::Coverage
+                                                                                  : LookupForm::Compact;
+
+    // An identical table is already resident (another style of this file, or another loaded size
+    // of this family): take a reference instead of allocating and reading a copy.
+    bool sharedHit = false;
+    if (s.header.intervalCount > 0) {
+      std::lock_guard<std::mutex> lock(sharedLookupMutex);
+      for (size_t k = 0; k < MAX_SHARED_LOOKUP_TABLES; ++k) {
+        auto& entry = sharedLookupTables[k];
+        if (!entry.table || entry.form != form || entry.intervalCount != s.header.intervalCount ||
+            entry.glyphCount != s.header.glyphCount || entry.digest != digest || entry.refs == UINT16_MAX) {
+          continue;
+        }
+        entry.refs++;
+        s.sharedTableSlot = static_cast<int8_t>(k);
+        switch (form) {
+          case LookupForm::Full:
+            s.fullIntervals = static_cast<EpdUnicodeInterval*>(entry.table);
+            break;
+          case LookupForm::Compact:
+            s.bmpIntervals = static_cast<PerStyle::BmpInterval16*>(entry.table);
+            s.intervalsAreBmp16 = true;
+            break;
+          case LookupForm::Coverage:
+            s.bmpCoverageData = static_cast<uint32_t*>(entry.table);
+            s.bmpCoveragePageCount = entry.coveragePageCount;
+            s.intervalsAreBmpCoverage = true;
+            break;
+        }
+        sharedHit = true;
+        break;
+      }
+    }
+    if (sharedHit) {
+      LOG_DBG("SDCF", "Style %u: sharing a resident %u-interval lookup table (slot %d)", i, s.header.intervalCount,
+              s.sharedTableSlot);
+    } else if (!file.seekSet(s.intervalsFileOffset)) {
       LOG_ERR("SDCF", "Failed to seek back to intervals for style %u", i);
       freeAll();
       return false;
     }
 
-    const size_t compactIntervalBytes = s.header.intervalCount * sizeof(PerStyle::BmpInterval16);
-    if (canUseBmp16 && compactIntervalBytes > BMP_INTERVAL_TABLE_MAX_BYTES) {
+    if (sharedHit) {
+      // The registry's table is complete and validated; nothing to read.
+    } else if (form == LookupForm::Coverage) {
       for (uint16_t word = 0; word < BmpCoverageIndex::PAGE_MAP_WORDS; ++word) {
         s.bmpCoveragePageCount += BmpCoverageIndex::popcount32(s.bmpCoveredPages[word]);
       }
@@ -804,7 +919,7 @@ bool SdCardFont::load(const char* path) {
         return false;
       }
       s.intervalsAreBmpCoverage = true;
-    } else if (canUseBmp16) {
+    } else if (form == LookupForm::Compact) {
       s.bmpIntervals = new (std::nothrow) PerStyle::BmpInterval16[s.header.intervalCount];
       if (!s.bmpIntervals) {
         LOG_ERR("SDCF", "Failed to allocate compact intervals for style %u", i);
@@ -834,6 +949,27 @@ bool SdCardFont::load(const char* path) {
         LOG_ERR("SDCF", "Failed to read intervals for style %u", i);
         freeAll();
         return false;
+      }
+    }
+
+    // Offer a freshly read table to later loads; with the registry full it stays private.
+    if (!sharedHit && s.header.intervalCount > 0) {
+      void* table = form == LookupForm::Coverage  ? static_cast<void*>(s.bmpCoverageData)
+                    : form == LookupForm::Compact ? static_cast<void*>(s.bmpIntervals)
+                                                  : static_cast<void*>(s.fullIntervals);
+      std::lock_guard<std::mutex> lock(sharedLookupMutex);
+      for (size_t k = 0; k < MAX_SHARED_LOOKUP_TABLES && table; ++k) {
+        auto& entry = sharedLookupTables[k];
+        if (entry.table) continue;
+        entry.table = table;
+        entry.form = form;
+        entry.intervalCount = s.header.intervalCount;
+        entry.glyphCount = s.header.glyphCount;
+        entry.digest = digest;
+        entry.coveragePageCount = s.bmpCoveragePageCount;
+        entry.refs = 1;
+        s.sharedTableSlot = static_cast<int8_t>(k);
+        break;
       }
     }
 
