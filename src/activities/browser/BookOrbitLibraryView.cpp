@@ -56,6 +56,7 @@ bool BookOrbitCatalogBrowserActivity::isBookBrowse() const {
 }
 
 void BookOrbitCatalogBrowserActivity::openTools() {
+  buildTools();
   choiceIndex = 0;
   state = BrowserState::TOOLS;
   requestUpdate();
@@ -167,7 +168,7 @@ void BookOrbitCatalogBrowserActivity::renderLibrary() {
   const int n = listPageItems();
   const int first = selectorIndex / n * n;
   const int end = std::min(static_cast<int>(itemCount()), first + n);
-  const uint32_t total = localOnly ? localBookCount : totalBooks;
+  const uint32_t total = localOnly ? static_cast<uint32_t>(localOrder.size()) : totalBooks;
   text(renderer, 20, 14, "BookOrbit", 26, 300, 1, true);
   const auto& metrics = UITheme::getInstance().getMetrics();
   GUI.drawBatteryRight(renderer, Rect{508 - metrics.batteryWidth, 16, metrics.batteryWidth, metrics.batteryHeight}, true);
@@ -190,6 +191,11 @@ void BookOrbitCatalogBrowserActivity::renderLibrary() {
   const char* values[] = {"title", "author", "series", "recently_added", "recently_read", "recently_updated"};
   for (int i = 0; i < 6; ++i) if (currentQuery.sort == values[i]) sort = I18N.get(sorts[i]);
   std::string scope = localOnly ? tr(STR_BO_LOCAL) : std::string(sort) + " / " + tr(STR_BO_SORT);
+  if (localOnly) {
+    const StrId localSorts[] = {StrId::STR_BO_LOCAL_SORT_RECENT, StrId::STR_BO_TITLE, StrId::STR_BO_AUTHOR, StrId::STR_BO_SERIES};
+    scope = std::string(I18N.get(localSorts[static_cast<int>(localSort) % 4])) + " / " + tr(STR_BO_SORT);
+    if (!localSearch.empty()) scope += " / " + localSearch;
+  }
   if (!currentQuery.searchText.empty() || !currentQuery.authorId.empty() || !currentQuery.seriesId.empty() ||
       !currentQuery.libraryId.empty() || !currentQuery.collectionId.empty() || !currentQuery.smartScopeId.empty())
     scope = location;
@@ -201,24 +207,34 @@ void BookOrbitCatalogBrowserActivity::renderLibrary() {
   for (int i = first; i < end; ++i) {
     CatalogClient::BookSummary book;
     bool local;
+    bool present = true;
     if (localOnly) {
       book.id = downloaded[i].bookId;
       book.title = downloaded[i].title;
       book.authors = downloaded[i].authors;
       local = true;
+      present = i < static_cast<int>(downloadedPresent.size()) && downloadedPresent[i];
     } else {
       book = books[i];
       local = i < static_cast<int>(booksDownloaded.size()) && booksDownloaded[i];
     }
     const int slot = i - first;
     const bool selected = browseFocus == -1 && i == selectorIndex;
-    std::string status = localOnly ? tr(STR_BO_DOWNLOADED) : readingLabel(book.readStatus);
+    std::string status = localOnly ? (present ? tr(STR_BO_DOWNLOADED) : tr(STR_BO_FILE_MISSING))
+                         : fromSnapshot ? std::string() : std::string(readingLabel(book.readStatus));
     if (!localOnly && book.progressPercent >= 0 && currentQuery.readStatus != "finished")
       status += " " + std::to_string(static_cast<int>(book.progressPercent + 0.5f)) + "%";
-    const char* availability = (local ? tr(STR_BO_OFFLINE_READY) : tr(STR_BO_ONLINE_ONLY));
+    const bool marked = selecting && !localOnly && isSelected(book.id);
+    if (marked) status = std::string(tr(STR_BO_SELECTED)) + (status.empty() ? "" : " / " + status);
+    // 已下載 / 僅有書目 (offline snapshot) / online, so availability is never ambiguous.
+    const char* availability = !present ? tr(STR_BO_FILE_MISSING) : local ? tr(STR_BO_OFFLINE_READY)
+                               : fromSnapshot ? tr(STR_BO_CATALOG_ONLY) : tr(STR_BO_ONLINE_ONLY);
+    const char* shortAvailability = !present ? tr(STR_BO_FILE_MISSING) : local ? tr(STR_BO_LOCAL_PREFIX)
+                                    : fromSnapshot ? tr(STR_BO_CATALOG_ONLY) : tr(STR_BO_ONLINE);
     if (reading) {
       const int y = 215 + slot * 220;
       outline(renderer, 20, y, 488, 203, selected ? 4 : 1);
+      if (marked) renderer.fillRect(26, y + 6, 12, 12);
       renderCover(book, 34, y + 16, 112, 166);
       text(renderer, 166, y + 14, book.title, 28, 326, 2, true, true, 32);
       text(renderer, 166, y + 80, book.authors, 22, 326);
@@ -234,8 +250,8 @@ void BookOrbitCatalogBrowserActivity::renderLibrary() {
       renderCover(book, 29, y + 6, 44, 65);
       text(renderer, 86, y + 3, book.title, 23, 410, 2, true, true, 27);
       text(renderer, 86, y + 56, book.authors, 17, 210);
-      text(renderer, 310, y + 56, std::string(local ? tr(STR_BO_LOCAL_PREFIX) : tr(STR_BO_ONLINE)) + " / " + status,
-           17, 188);
+      text(renderer, 310, y + 56, std::string(shortAvailability) + (status.empty() ? "" : " / " + status), 17, 188);
+      if (marked) renderer.fillRect(22, y + 2, 10, 10);
     } else {
       const int x = 20 + (slot % 2) * 250, y = 205 + (slot / 2) * 168;
       if (selected) outline(renderer, x, y, 238, 157, 4);
@@ -243,7 +259,8 @@ void BookOrbitCatalogBrowserActivity::renderLibrary() {
       text(renderer, x + 105, y + 12, book.title, 22, 127, 3, true, true, 27);
       // Keep availability in the metadata column, clear of the closed focus border.
       text(renderer, x + 105, y + 96, book.authors, 17, 127);
-      text(renderer, x + 105, y + 115, local ? tr(STR_BO_LOCAL_PREFIX) : tr(STR_BO_ONLINE), 14, 127);
+      text(renderer, x + 105, y + 115, shortAvailability, 14, 127);
+      if (marked) renderer.fillRect(x + 6, y + 6, 12, 12);
       text(renderer, x + 105, y + 137, status, 16, 127);
     }
   }
@@ -252,6 +269,12 @@ void BookOrbitCatalogBrowserActivity::renderLibrary() {
     text(renderer, 40, 415, tr(STR_BO_CHANGE_FILTER), 24, 448, 2);
   }
   std::string notice = offline ? tr(STR_BO_OFFLINE) : listNotice;
+  if (offline && fromSnapshot && !localOnly) {
+    char buf[96];
+    snprintf(buf, sizeof(buf), tr(STR_BO_OFFLINE_SNAPSHOT), offlineSavedDate.c_str());
+    notice = buf;
+    if (!snapshotStatus.complete) notice += std::string(" / ") + tr(STR_BO_SNAPSHOT_PARTIAL);
+  }
   if (notice.empty()) {
     snprintf(count, sizeof(count), tr(STR_BO_LOCAL_COUNT), localBookCount);
     notice = count;

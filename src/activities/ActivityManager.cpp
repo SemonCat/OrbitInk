@@ -339,11 +339,12 @@ void ActivityManager::goHome(HomeMenuItem initialMenuItem) {
   replaceActivity(std::make_unique<HomeActivity>(renderer, mappedInput, initialMenuItem));
 }
 
-void ActivityManager::goToBookOrbitLibrary(const bool search) {
+void ActivityManager::goToBookOrbitLibrary(const bool search, const std::string& bookId) {
   replaceActivity(
       std::make_unique<BookOrbitCatalogBrowserActivity>(renderer, mappedInput,
                                                         search ? BookOrbitCatalogBrowserActivity::EntryMode::HomeSearch
-                                                               : BookOrbitCatalogBrowserActivity::EntryMode::Home));
+                                                               : BookOrbitCatalogBrowserActivity::EntryMode::Home,
+                                                        bookId));
 }
 void ActivityManager::goToCrashReport() { replaceActivity(std::make_unique<CrashActivity>(renderer, mappedInput)); }
 

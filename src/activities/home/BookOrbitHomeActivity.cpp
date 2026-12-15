@@ -17,7 +17,9 @@
 #include "BookOrbitCredentialStore.h"
 #include "CrossPointSettings.h"
 #include "MappedInputManager.h"
+#include "BookOrbitHomeShelf.h"
 #include "RecentBookProgress.h"
+#include "activities/reader/GlobalReadingStats.h"
 #include "activities/settings/BookOrbitSettingsActivity.h"
 #include "activities/settings/BookOrbitSetupGuideActivity.h"
 #include "activities/settings/BookOrbitSetupPolicy.h"
@@ -29,6 +31,7 @@
 #include "components/themes/journal/JournalTheme.h"
 #include "components/themes/lyra/LyraTheme.h"
 #include "fontIds.h"
+#include "util/BookOrbitDashboardCache.h"
 #include "util/BookOrbitLibraryStore.h"
 #include "util/BookOrbitStatsSync.h"
 #include "util/InputReleaseGuard.h"
@@ -70,17 +73,22 @@ void BookOrbitHomeActivity::onEnter() {
     s.percent = RecentBookProgress::loadPercent(book.path);  // progress.bin + book.bin only
     shown.push_back(std::move(s));
   }
-  // 已下載 markers: one index scan for all shown books, by local path.
-  if (bookOrbitConfigured && !shown.empty()) {
-    auto library =
-        makeUniqueNoThrow<BookOrbitLibrary::Store>(BookOrbitStats::currentOwner(), bookOrbitFirmwareSha256());
-    if (library) {
-      for (auto& s : shown) {
-        BookOrbitLibrary::Entry e;
-        s.downloaded = library->findByPath(s.book.path, e);
-      }
+  // 已下載 markers by local path; the same lookup names each local book's BookOrbit id.
+  std::vector<std::string> localIds;
+  std::unique_ptr<BookOrbitLibrary::Store> library;
+  if (bookOrbitConfigured) {
+    library = makeUniqueNoThrow<BookOrbitLibrary::Store>(BookOrbitStats::currentOwner(), bookOrbitFirmwareSha256());
+    if (library) library->setNoRepair(true);  // no migration or rebuild on Home's paint path
+  }
+  if (library) {
+    for (auto& s : shown) {
+      BookOrbitLibrary::Entry e;
+      s.downloaded = library->findByPath(s.book.path, e);
+      localIds.push_back(s.downloaded ? e.bookId : std::string());
     }
   }
+  stripSummary.clear();
+  if (journal) loadDashboardShelf(library.get(), localIds);
 
   switch (initialMenuItem) {
     case HomeMenuItem::BOOKORBIT_LIBRARY:
@@ -113,8 +121,10 @@ void BookOrbitHomeActivity::loop() {
     return;
   }
   if (mappedInput.wasReleased(MappedInputManager::Button::Back)) {
-    // As on the existing Home: Back resumes the current book.
-    if (!shown.empty()) activityManager.goToReader(shown[0].book.path, false, /*checkRemoteProgress=*/true);
+    // As on the existing Home: Back resumes the current book (never a catalog-only suggestion).
+    if (!shown.empty() && !shown[0].book.path.empty()) {
+      activityManager.goToReader(shown[0].book.path, false, /*checkRemoteProgress=*/true);
+    }
     return;
   }
   const int count = focusCount();
@@ -132,6 +142,8 @@ void BookOrbitHomeActivity::activate() {
   if (focus < tileFocus(Tile::Library)) {
     if (shown.empty()) {
       openTile(Tile::Library);  // empty hero: "pick a book from your library"
+    } else if (shown[focus].book.path.empty()) {
+      activityManager.goToBookOrbitLibrary(false, shown[focus].bookId);  // its detail: download or status
     } else {
       activityManager.goToReader(shown[focus].book.path, false, /*checkRemoteProgress=*/true);
     }
@@ -413,6 +425,7 @@ void BookOrbitHomeActivity::renderJournal() {
       {MASTHEAD_FONT_ID, masthead}, {SMALL_FONT_ID, tagline1}, {SMALL_FONT_ID, tagline2},
       {SMALL_FONT_ID, "0123456789/: %\xe2\x80\xa6"},
       {SMALL_FONT_ID, tr(STR_BO_MY_LIBRARY)}, {SMALL_FONT_ID, tr(STR_BO_DOWNLOADED)},
+      {SMALL_FONT_ID, stripSummary.c_str()}, {SMALL_FONT_ID, tr(STR_BO_ONLINE)},
       {UI_10_FONT_ID, nowLabel, EpdFontFamily::BOLD}, {UI_10_FONT_ID, recentLabel, EpdFontFamily::BOLD},
       {UI_10_FONT_ID, tr(STR_NO_RECENT_BOOKS)}, {UI_12_FONT_ID, tr(STR_BO_PICK_A_BOOK), EpdFontFamily::BOLD},
       {SMALL_FONT_ID, hints.btn1}, {SMALL_FONT_ID, hints.btn2},
@@ -428,6 +441,7 @@ void BookOrbitHomeActivity::renderJournal() {
     runs.push_back({i == 0 ? SETTINGS.getReaderFontId() : UI_10_FONT_ID, book.title.c_str()});
     runs.push_back({i == 0 ? UI_12_FONT_ID : UI_10_FONT_ID, book.title.c_str(), EpdFontFamily::BOLD});
     runs.push_back({i == 0 ? UI_10_FONT_ID : SMALL_FONT_ID, book.author.c_str()});
+    if (shown[i].sourceLabel) runs.push_back({SMALL_FONT_ID, shown[i].sourceLabel});
   }
   runs.push_back({UI_10_FONT_ID, "0123456789%\xe2\x80\xa6", EpdFontFamily::BOLD});
   renderer.prewarmTextRuns(runs);
@@ -486,7 +500,8 @@ void BookOrbitHomeActivity::renderJournal() {
   }
   for (int i = 1; i < bookSlots(); i++) {
     req.recentHasAuthor = req.recentHasAuthor || !shown[i].book.author.empty();
-    req.recentHasMeta = req.recentHasMeta || shown[i].downloaded || RecentBookProgress::hasPercent(shown[i].percent);
+    req.recentHasMeta = req.recentHasMeta || shown[i].downloaded || shown[i].remote ||
+                        RecentBookProgress::hasPercent(shown[i].percent);
   }
   const journal::Layout L = journal::computeLayout(jm, req);
   if (!L.valid) {
@@ -527,9 +542,13 @@ void BookOrbitHomeActivity::renderJournal() {
   // Date (only a real one) at left, the library category at right, closed by a hairline.
   char dateBuf[16];
   if (formatHeaderDateText(dateBuf, sizeof(dateBuf))) renderer.drawText(SMALL_FONT_ID, L.strip.x, L.strip.y, dateBuf);
-  const char* category = tr(STR_BO_MY_LIBRARY);
-  renderer.drawText(SMALL_FONT_ID, L.strip.x + L.strip.width - renderer.getTextWidth(SMALL_FONT_ID, category),
-                    L.strip.y, category);
+  // Right of the date: the reading summary (goal / streak / time) when there is one, else the category.
+  const int dateRoom = renderer.getTextWidth(SMALL_FONT_ID, "0000/00/00") + 16;
+  const std::string category = stripSummary.empty()
+                                   ? std::string(tr(STR_BO_MY_LIBRARY))
+                                   : renderer.truncatedText(SMALL_FONT_ID, stripSummary.c_str(), L.strip.width - dateRoom);
+  renderer.drawText(SMALL_FONT_ID, L.strip.x + L.strip.width - renderer.getTextWidth(SMALL_FONT_ID, category.c_str()),
+                    L.strip.y, category.c_str());
   hairline(renderer, contentX, L.stripRuleY, contentW);
 
   // Hero: 正在閱讀 / now reading.
@@ -632,10 +651,14 @@ void BookOrbitHomeActivity::renderJournal() {
       if (!s.book.author.empty() && L.recentAuthorDy >= 0) {
         renderer.drawText(SMALL_FONT_ID, tx, std::min(ty, col.y + L.recentAuthorDy), cached.author.c_str());
       }
-      char meta[32];
+      char meta[64];
       char pct[8];
       RecentBookProgress::formatPercent(s.percent, pct, sizeof(pct));  // "" when unknown
-      if (s.downloaded && pct[0]) {
+      if (s.remote) {
+        // Where a dashboard suggestion came from, and whether it can be read offline.
+        snprintf(meta, sizeof(meta), "%s · %s", s.sourceLabel ? s.sourceLabel : "",
+                 s.downloaded ? tr(STR_BO_DOWNLOADED) : tr(STR_BO_ONLINE));
+      } else if (s.downloaded && pct[0]) {
         snprintf(meta, sizeof(meta), "%s · %s", pct, tr(STR_BO_DOWNLOADED));
       } else {
         snprintf(meta, sizeof(meta), "%s", s.downloaded ? tr(STR_BO_DOWNLOADED) : pct);
@@ -695,4 +718,58 @@ bool BookOrbitHomeActivity::loadNextJournalCover() {
     if (epub.generateThumbBmp(box.width, box.height)) return true;
   }
   return false;
+}
+
+void BookOrbitHomeActivity::loadDashboardShelf(BookOrbitLibrary::Store* library,
+                                               const std::vector<std::string>& localIds) {
+  // Local first: this device's reading time needs no account and no cache.
+  const GlobalReadingStats local = GlobalReadingStats::load();
+  BookOrbitDashboard::Data data;
+  bool haveData = false;
+  if (bookOrbitConfigured) {
+    auto cache =
+        makeUniqueNoThrow<BookOrbitDashboard::Cache>(BookOrbitStats::currentOwner(), bookOrbitFirmwareSha256());
+    haveData = cache && cache->load(data);
+  }
+  const auto summary = bookorbit_home::summarize(haveData ? &data : nullptr, local.totalReadingSeconds);
+  char buf[48];
+  const auto append = [this](const char* part) {
+    if (!stripSummary.empty()) stripSummary += " \xc2\xb7 ";
+    stripSummary += part;
+  };
+  if (summary.goalTarget > 0) {
+    snprintf(buf, sizeof(buf), tr(STR_BO_GOAL), summary.goalDone, summary.goalTarget);
+    append(buf);
+  }
+  if (summary.streakDays > 0) {
+    snprintf(buf, sizeof(buf), tr(STR_BO_STREAK), summary.streakDays);
+    append(buf);
+  }
+  if (summary.readingHours > 0) {
+    snprintf(buf, sizeof(buf), tr(STR_BO_READ_HOURS), summary.readingHours);
+    append(buf);
+  } else if (summary.readingMinutes > 0) {
+    snprintf(buf, sizeof(buf), tr(STR_BO_READ_MINUTES), summary.readingMinutes);
+    append(buf);
+  }
+  if (!haveData || static_cast<int>(shown.size()) >= MAX_RECENT) return;
+  const auto picks = bookorbit_home::pickRemote(localIds, data, MAX_RECENT - shown.size());
+  static constexpr StrId LABELS[BookOrbitDashboard::ROW_COUNT] = {StrId::STR_BO_ROW_CONTINUE, StrId::STR_BO_ROW_UP_NEXT,
+                                                                  StrId::STR_BO_RECENT, StrId::STR_BO_WANT};
+  for (const auto& pick : picks) {
+    const auto& b = data.rows[pick.row][pick.index];
+    Shown s;
+    s.remote = true;
+    s.bookId = b.id;
+    s.book.title = b.title;
+    s.book.author = b.authors;
+    s.percent = b.progressPercent;
+    s.sourceLabel = I18N.get(LABELS[pick.row]);
+    BookOrbitLibrary::Entry e;
+    if (library && library->find(b.id, e) && Storage.exists(e.path.c_str())) {
+      s.book.path = e.path;  // this account already has it: open it, offline too
+      s.downloaded = true;
+    }
+    shown.push_back(std::move(s));
+  }
 }
