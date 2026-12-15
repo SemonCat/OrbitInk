@@ -405,6 +405,37 @@ TEST_F(SyncRepair, SectionMetadataValidatesFinalizationBoundsAndIoFailures) {
   EXPECT_FALSE(sectionmetadata::paragraphIndexForPage(truncated, 0));
 }
 
+TEST_F(SyncRepair, StaleV34AndBothLanesV35SectionsAreNeverReadForAnchors) {
+  // v36 combines the reader lane's v35 (indent byte in the header) and the sync lane's v35
+  // (visible-text LUT). Neither 35 nor 34, final or partial sentinel (0xFE - (v - 28)), may be
+  // indexed with the v36 offsets: every reader fails closed and the cache is rebuilt.
+  ASSERT_EQ(sectionmetadata::FILE_VERSION, 36);
+  ASSERT_EQ(sectionmetadata::PARTIAL_VERSION, 0xF6);
+  for (const uint8_t version : {uint8_t{34}, uint8_t{35}, uint8_t{0xF8}, uint8_t{0xF7}}) {
+    finalizedSection();
+    auto bytes = HalStorage::readTestFile("/cache/sections/0.bin");
+    bytes[0] = version;
+    HalStorage::registerTestFile("/cache/sections/0.bin", std::move(bytes));
+    auto file = Storage.open("/cache/sections/0.bin");
+    EXPECT_FALSE(sectionmetadata::pageCount(file)) << int(version);
+    EXPECT_FALSE(sectionmetadata::paragraphIndexForPage(file, 0)) << int(version);
+    EXPECT_FALSE(sectionmetadata::visibleTextEntryForPage(file, 1)) << int(version);
+    // Headless sync then anchors from the paragraph fallback, never a stale LUT start.
+    Storage.remove("/cache/sync_position.json");
+    auto book = std::make_shared<Epub>("/book.epub", "/cache");
+    const auto resolved = ProgressSyncPosition::resolve(book, {0, 1, 2}, std::string(32, 'a'));
+    EXPECT_EQ(resolved.xpath.find("text()[1].0"), std::string::npos) << int(version) << " " << resolved.xpath;
+  }
+  // The current partial sentinel stays readable for the LUTs (a suspended build's pages).
+  finalizedSection();
+  auto bytes = HalStorage::readTestFile("/cache/sections/0.bin");
+  bytes[0] = sectionmetadata::PARTIAL_VERSION;
+  HalStorage::registerTestFile("/cache/sections/0.bin", std::move(bytes));
+  auto partial = Storage.open("/cache/sections/0.bin");
+  EXPECT_FALSE(sectionmetadata::pageCount(partial));  // page count comes only from a final file
+  EXPECT_EQ(sectionmetadata::visibleTextEntryForPage(partial, 1), 3u);
+}
+
 TEST_F(SyncRepair, VisibleTextLutGivesPageStartAndImageOnlyPagesFallBack) {
   finalizedSection();
   auto file = Storage.open("/cache/sections/0.bin");

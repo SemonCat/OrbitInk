@@ -5,6 +5,7 @@
 set(EPUB_PORTS_STUBS ${CMAKE_CURRENT_SOURCE_DIR}/../epub_ports/host_stubs)
 add_executable(VisibleTextLayoutTest
   VisibleTextLayoutTest.cpp
+  IndentSpacingOffsetTest.cpp
   ${CMAKE_CURRENT_SOURCE_DIR}/../epub_ports/HostImageStubs.cpp
   ${REPO_ROOT}/lib/Epub/Epub/parsers/ChapterHtmlSlimParser.cpp
   ${REPO_ROOT}/lib/Epub/Epub/ParsedText.cpp
