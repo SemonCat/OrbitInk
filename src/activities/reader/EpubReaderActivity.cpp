@@ -264,6 +264,7 @@ void EpubReaderActivity::onEnter() {
                                                               progressEventTimestamp, progressIsLegacy,
                                         progressEventOwner);
   positionEstablished = hadSavedProgress;
+  if (hadSavedProgress) notePersisted(currentSpineIndex, nextPageNumber, cachedChapterTotalPageCount);
   if (hadSavedProgress) {
     cachedSpineIndex = currentSpineIndex;
     LOG_DBG("ERS", "Loaded cache: %d, %d", currentSpineIndex, nextPageNumber);
@@ -579,6 +580,7 @@ void EpubReaderActivity::loop() {
                                         cachedChapterTotalPageCount, progressEventTimestamp, progressIsLegacy,
                                         progressEventOwner)) {
         positionEstablished = true;
+        notePersisted(currentSpineIndex, nextPageNumber, cachedChapterTotalPageCount);
         remotePositionPending = false;
         pageDwell.pageShown(static_cast<uint32_t>(millis()));
         section.reset();
@@ -1887,8 +1889,32 @@ bool EpubReaderActivity::applyDeferredReposition() {
 bool EpubReaderActivity::saveProgress(int spineIndex, int currentPage, int pageCount) {
   // No position yet (first open, nothing navigated): nothing to keep, and nothing is lost.
   if (!ReadingPositionPolicy::mayPersist(positionEstablished)) return true;
-  return EpubReaderUtils::saveProgress(*epub, spineIndex, currentPage, pageCount, progressEventTimestamp,
-                                       progressIsLegacy, progressEventOwner);
+  // Another account's event in progress.bin (A read offline, B now turns pages): hold it for A
+  // first. Not durable: keep A's event and retry on the next save. Same account: no SD access.
+  if (persistedEvent.has && !BookOrbitSyncState::sameRecordedOwner(persistedEvent.owner, progressEventOwner)) {
+    if (holdDocument.empty()) holdDocument = KOReaderDocumentId::calculateForStats(epub->getPath());
+    if (holdDocument.empty() || !BookOrbitSyncStateStore::prepareReaderReplace(epub->getCachePath(), holdDocument,
+                                                                               persistedEvent, progressEventOwner)) {
+      LOG_ERR("ERS", "Another account's reading event could not be held; progress not saved yet");
+      return false;
+    }
+  }
+  if (!EpubReaderUtils::saveProgress(*epub, spineIndex, currentPage, pageCount, progressEventTimestamp,
+                                     progressIsLegacy, progressEventOwner)) {
+    return false;
+  }
+  notePersisted(spineIndex, currentPage, pageCount);
+  return true;
+}
+
+void EpubReaderActivity::notePersisted(const int spineIndex, const int currentPage, const int pageCount) {
+  persistedEvent.has = true;
+  persistedEvent.timestamp = progressEventTimestamp;
+  persistedEvent.legacy = progressIsLegacy;
+  persistedEvent.spine = static_cast<uint16_t>(spineIndex);
+  persistedEvent.page = static_cast<uint16_t>(currentPage);
+  persistedEvent.pages = static_cast<uint16_t>(pageCount);
+  persistedEvent.owner = progressEventOwner;
 }
 
 void EpubReaderActivity::markReadingPositionChanged() {

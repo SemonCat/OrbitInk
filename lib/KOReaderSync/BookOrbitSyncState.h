@@ -54,6 +54,12 @@ inline std::string ownerHexOf(const ProgressRecord::Owner& owner) {
   return hex;
 }
 
+// Same recorded owner: the same account, or both "no account". Damaged or unknown never matches a
+// known owner, so replacing such an event always consults the claim/hold path.
+inline bool sameRecordedOwner(const ProgressRecord::Owner& a, const ProgressRecord::Owner& b) {
+  return !a.damaged && !b.damaged && a.known == b.known && ownerHexOf(a) == ownerHexOf(b);
+}
+
 inline ProgressRecord::Owner ownerFromHex(const std::string& hex) {
   ProgressRecord::Owner owner;
   owner.known = true;  // an empty/invalid id records "no account" rather than "unknown"

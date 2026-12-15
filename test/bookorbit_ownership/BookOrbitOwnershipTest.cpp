@@ -335,3 +335,72 @@ TEST_F(Ownership, TheSameSyncStateRecordIsNotRewritten) {
   ASSERT_TRUE(BookOrbitSyncStateStore::save(kCache, r));
   EXPECT_GT(HalStorage::writeOpenAttempts(tmp), writes);
 }
+
+// Review 4ed173d #1: A read offline at this path, the account is switched to B and B turns a page
+// in the reader (no pull at all). The reader's save goes through prepareReaderReplace: A's event
+// is held for A before B's replaces it, a failed hold keeps A's event and lets B retry, and A,
+// configured again, gets its event back.
+class ReaderTurns : public HeldEvents {
+ protected:
+  // EpubReaderActivity::saveProgress for a new event of `owner` over what progress.bin holds.
+  bool turnAs(const std::string& owner, int page, uint64_t ts) {
+    g_owner = owner;
+    const auto persisted = BookOrbitSyncStateStore::readLocal(kCache);
+    const auto next = BookOrbitSyncStateStore::currentEventOwner();
+    if (!BookOrbitSyncStateStore::prepareReaderReplace(kCache, kDoc, persisted, next)) return false;
+    return EpubReaderUtils::saveProgress(book, 1, page, 9, ts, false, next);
+  }
+};
+
+TEST_F(ReaderTurns, BsPageTurnHoldsAsOfflineEventAndARecoversIt) {
+  readAs(kA, 12, 1800000000);  // A's unsynced offline reading
+  HalStorage::failWriteOpen(heldPath(kA) + ".tmp");
+  EXPECT_FALSE(turnAs(kB, 13, 1800000300)) << "a hold that is not durable must not let B replace A's event";
+  auto local = BookOrbitSyncStateStore::readLocal(kCache);
+  EXPECT_EQ(local.page, 12);
+  EXPECT_EQ(BookOrbitSyncState::ownerHexOf(local.owner), kA);
+  HalStorage::allowWriteOpen(heldPath(kA) + ".tmp");
+  ASSERT_TRUE(turnAs(kB, 13, 1800000300)) << "B's own save retries and succeeds once the hold is durable";
+  local = BookOrbitSyncStateStore::readLocal(kCache);
+  EXPECT_EQ(local.page, 13);
+  EXPECT_EQ(BookOrbitSyncState::ownerHexOf(local.owner), kB);
+  BookOrbitSyncState::LocalSnapshot held;
+  ASSERT_TRUE(BookOrbitSyncStateStore::loadHeld(kCache, kA, kDoc, held));
+  EXPECT_EQ(held.page, 12);
+  EXPECT_EQ(held.timestamp, 1800000000u);
+
+  // B's next pages: same account, nothing held, no claim or held file even opened.
+  const size_t claimReads = HalStorage::readOpenAttempts(kClaim);
+  const size_t heldWrites = HalStorage::writeOpenAttempts(heldPath(kA) + ".tmp");
+  ASSERT_TRUE(turnAs(kB, 14, 1800000360));
+  ASSERT_TRUE(turnAs(kB, 15, 1800000420));
+  EXPECT_EQ(HalStorage::readOpenAttempts(kClaim), claimReads);
+  EXPECT_EQ(HalStorage::writeOpenAttempts(heldPath(kA) + ".tmp"), heldWrites);
+
+  // A configured again: A's offline event comes back before A's sync decides; B's is held for B.
+  EXPECT_EQ(syncStartAs(kA), BookOrbitSyncStateStore::RestoreResult::Restored);
+  local = BookOrbitSyncStateStore::readLocal(kCache);
+  EXPECT_EQ(local.page, 12);
+  EXPECT_EQ(local.timestamp, 1800000000u);
+  EXPECT_EQ(BookOrbitSyncState::ownerHexOf(local.owner), kA);
+  ASSERT_TRUE(BookOrbitSyncStateStore::loadHeld(kCache, kB, kDoc, held));
+  EXPECT_EQ(held.page, 15);
+}
+
+TEST_F(ReaderTurns, NoAccountAndUnattributedEventsKeepTheirSemantics) {
+  // Read with no account configured, then B turns: "no account" is not an account to hold for.
+  readAs("", 4, 1800000000);
+  ASSERT_TRUE(turnAs(kB, 5, 1800000100));
+  EXPECT_FALSE(HalStorage::hasTestFile(heldPath(kA)));
+  // Older-firmware event claimed by A's first transaction: held for A when B turns.
+  HalStorage::resetTestFiles();
+  ProgressRecord::Value v{1, 6, 9, 1800000000};
+  uint8_t data[ProgressRecord::TIMESTAMPED_SIZE];
+  ProgressRecord::encode(v, data);
+  HalStorage::registerTestFile(kCache + "/progress.bin", {data, data + sizeof(data)});
+  EXPECT_EQ(syncAs(kA), ClaimDecision::Take);
+  ASSERT_TRUE(turnAs(kB, 7, 1800000100));
+  BookOrbitSyncState::LocalSnapshot held;
+  ASSERT_TRUE(BookOrbitSyncStateStore::loadHeld(kCache, kA, kDoc, held));
+  EXPECT_EQ(held.page, 6);
+}

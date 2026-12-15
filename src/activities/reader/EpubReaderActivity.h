@@ -1,4 +1,5 @@
 #pragma once
+#include <BookOrbitSyncState.h>
 #include <ProgressRecord.h>
 #include <BookOrbitSessionClock.h>
 #include <BookOrbitStatsQueue.h>
@@ -210,6 +211,12 @@ class EpubReaderActivity final : public Activity {
   // This book has a position on this device: loaded from progress.bin, applied from a remote, or
   // set by a deliberate navigation this session (ReadingPositionPolicy::mayPersist).
   bool positionEstablished = false;
+  // The event progress.bin holds now (as loaded or last saved). A save of another account's new
+  // event over it holds it first (BookOrbitSyncStateStore::prepareReaderReplace); same-account
+  // saves compare owners in memory only.
+  BookOrbitSyncState::LocalSnapshot persistedEvent;
+  std::string holdDocument;  // binary partial MD5, computed only when a hold is needed
+  void notePersisted(int spineIndex, int currentPage, int pageCount);
 
   void renderContents(std::unique_ptr<Page> page, int orientedMarginTop, int orientedMarginRight,
                       int orientedMarginBottom, int orientedMarginLeft, const RenderLock& lock);

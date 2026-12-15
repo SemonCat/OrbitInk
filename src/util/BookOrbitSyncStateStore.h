@@ -51,6 +51,13 @@ std::string eventOwner(const std::string& cachePath, const BookOrbitSyncState::L
 // the caller must not replace progress.bin. A newer held event of that account is kept.
 bool holdBeforeReplace(const std::string& cachePath, const std::string& document,
                        const BookOrbitSyncState::LocalSnapshot& local, const std::string& replacingOwner);
+// The reader's save of a NEW reading event (`nextOwner`'s page turn) over the event persisted in
+// progress.bin (`persisted`). Same account (or nothing persisted): true at once, no SD access -- so
+// every later page of the same account costs nothing. Another account's event (recorded or
+// claimed): held for it first (holdBeforeReplace); false when that hold is not durable, and the
+// caller must then keep progress.bin and retry on its next save (review 4ed173d #1).
+bool prepareReaderReplace(const std::string& cachePath, const std::string& document,
+                          const BookOrbitSyncState::LocalSnapshot& persisted, const ProgressRecord::Owner& nextOwner);
 bool loadHeld(const std::string& cachePath, const std::string& owner, const std::string& document,
               BookOrbitSyncState::LocalSnapshot& out);
 // Put `owner`'s held event back into progress.bin when the current local event is absent or

@@ -179,6 +179,15 @@ bool holdBeforeReplace(const std::string& cachePath, const std::string& document
   return true;
 }
 
+bool prepareReaderReplace(const std::string& cachePath, const std::string& document,
+                          const BookOrbitSyncState::LocalSnapshot& persisted, const ProgressRecord::Owner& nextOwner) {
+  if (!persisted.has) return true;
+  // Equal recorded owners (including both "no account"): the same account's next page. Only an
+  // owner change can replace another account's event, so only then is the claim/hold consulted.
+  if (BookOrbitSyncState::sameRecordedOwner(persisted.owner, nextOwner)) return true;
+  return holdBeforeReplace(cachePath, document, persisted, BookOrbitSyncState::ownerHexOf(nextOwner));
+}
+
 RestoreResult restoreHeld(const std::string& cachePath, const std::string& owner, const std::string& document,
                           const BookOrbitSyncState::LocalSnapshot& current) {
   BookOrbitSyncState::LocalSnapshot held;
