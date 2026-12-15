@@ -143,6 +143,53 @@ inline void displayWithRefreshCycle(const GfxRenderer& renderer, int& pagesUntil
   }
 }
 
+// One-pass text AA (X4C, display.combinedTextGrayscale()): the B/W base is NOT shown here; the
+// driver keeps it and displayGrayBuffer() shows base and grays as one waveform. A due maintenance
+// refresh (or a forced clean one) asks for HALF, which the driver turns into its clean text pass.
+// Same cadence bookkeeping as displayWithRefreshCycle (an AA page never takes the no-flash
+// substitute). After CrossPoint 2.1.0 ReaderUtils::displayBaseWithRefreshCycle.
+inline void displayCombinedBaseWithRefreshCycle(const GfxRenderer& renderer, int& pagesUntilFullRefresh,
+                                                int& consecutiveNoFlashMaintenance, const bool forceClean) {
+  const bool maintenanceDue = pagesUntilFullRefresh <= 1;
+  renderer.displayGrayscaleBase((maintenanceDue || forceClean) ? HalDisplay::HALF_REFRESH : HalDisplay::FAST_REFRESH);
+  if (maintenanceDue || forceClean) {
+    consecutiveNoFlashMaintenance = 0;
+    pagesUntilFullRefresh = SETTINGS.getRefreshFrequency();
+  } else {
+    pagesUntilFullRefresh--;
+  }
+}
+
+// Book page presentation: while alive, the X4C panel drivers use their reading waveforms (stock
+// page turns; one-pass text AA when available). No-op on the X3 and the simulator. From CrossPoint
+// 2.1.0 ReaderUtils::ReaderRefreshScope (MIT).
+// The X3 and the simulator (whose HalDisplay is the simulator library's) have no such waveforms.
+#if defined(ORBITINK_TARGET_X4C) && ORBITINK_TARGET_X4C
+struct ReaderRefreshScope {
+  ReaderRefreshScope() { display.setReaderRefresh(true); }
+  ~ReaderRefreshScope() { display.setReaderRefresh(false); }
+  ReaderRefreshScope(const ReaderRefreshScope&) = delete;
+  ReaderRefreshScope& operator=(const ReaderRefreshScope&) = delete;
+};
+
+// Overlay passes keep every gray level while alive (image pages).
+struct OverlayFullToneScope {
+  explicit OverlayFullToneScope(const bool fullTone) { display.setOverlayFullTone(fullTone); }
+  ~OverlayFullToneScope() { display.setOverlayFullTone(false); }
+  OverlayFullToneScope(const OverlayFullToneScope&) = delete;
+  OverlayFullToneScope& operator=(const OverlayFullToneScope&) = delete;
+};
+
+// See HalDisplay::combinedTextGrayscale(); call inside a ReaderRefreshScope.
+inline bool combinedTextGrayscale() { return display.combinedTextGrayscale(); }
+#else
+struct ReaderRefreshScope {};
+struct OverlayFullToneScope {
+  explicit OverlayFullToneScope(bool) {}
+};
+inline bool combinedTextGrayscale() { return false; }
+#endif
+
 // Grayscale anti-aliasing pass. Renders content twice (LSB + MSB) to build
 // the grayscale buffer. Only the content callback is re-rendered — status bars
 // and other overlays should be drawn before calling this.

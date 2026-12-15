@@ -36,6 +36,17 @@ class EpubReaderActivity final : public Activity {
   // How many consecutive maintenance boundaries in a row were satisfied by the no-flash substitute
   // instead of a real flash -- see ReaderUtils::displayWithRefreshCycle / mustForceRealMaintenance.
   int consecutiveNoFlashMaintenance = 0;
+  // X4C: both grayscale planes, kept in PSRAM for the reader's lifetime so a text-AA page renders
+  // each plane in one pass instead of one per 80-row band (CrossPoint 2.1.0 #4601). Allocated on
+  // the first page that needs it; when PSRAM cannot provide it the banded paths run as before and
+  // it is not retried for this book.
+  struct PsramFree {
+    void operator()(uint8_t* p) const;
+  };
+  std::unique_ptr<uint8_t, PsramFree> psramGrayPlanes;
+  size_t psramGrayPlaneBytes = 0;
+  bool psramGrayPlanesFailed = false;
+  uint8_t* psramGrayPlanePair(size_t planeBytes);
   // Image pages use a dedicated double-FAST refresh path, so retain a manual
   // refresh request until renderContents can issue its clean base pass.
   bool forcedRefreshPending = false;
@@ -339,7 +350,14 @@ class EpubReaderActivity final : public Activity {
   void openDictionaryWordSelect();
   void applyOrientation(uint8_t orientation);
   void toggleAutoPageTurn(uint8_t selectedPageTurnOption);
-  void pageTurn(bool isForwardTurn);
+  // One turn; true when the position changed. lockHeld: the caller holds the render lock (a
+  // chapter crossing otherwise takes it).
+  bool pageTurn(bool isForwardTurn, bool lockHeld = false);
+  // Page-turn presses that arrived while the panel or the previous turn was busy (QueuedTurns.h,
+  // CrossPoint 2.1.0 #4428): up to four either way, applied together once it is free.
+  int8_t pendingManualTurn = 0;
+  int8_t applyQueuedTurns(int8_t pending);
+  bool isAtEndOfBook() const;
   void loadCachedBookmarks();
   void addBookmark();
   void updateBookmarkFlag();

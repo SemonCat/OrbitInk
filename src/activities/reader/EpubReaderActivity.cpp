@@ -15,6 +15,9 @@
 #include <PerfTrace.h>
 #include <SdCardFont.h>
 #include <esp_system.h>
+#if defined(ORBITINK_TARGET_X4C) && ORBITINK_TARGET_X4C
+#include <esp_heap_caps.h>
+#endif
 
 #include <algorithm>
 #include <functional>
@@ -52,6 +55,7 @@
 #include "util/BookmarkUtil.h"
 #include "util/KOReaderAutoSync.h"
 #include "util/ProgressSyncDeferred.h"
+#include "QueuedTurns.h"
 #include "activities/util/PositionChoiceActivity.h"
 #include "util/ProgressSyncPosition.h"
 #include "util/ScreenshotUtil.h"
@@ -384,6 +388,7 @@ void EpubReaderActivity::onExit() {
 }
 
 void EpubReaderActivity::openReaderMenu() {
+  pendingManualTurn = 0;  // the menu replaces any turns still queued
   ensureCurrentPageLoaded();  // the FOOTNOTES hint below needs accurate currentPageFootnotes
   const int currentPage = section ? section->currentPage + 1 : 0;
   const int totalPages = section ? section->estimatedTotalPages() : 0;
@@ -874,6 +879,23 @@ void EpubReaderActivity::loop() {
     return;
   }
 
+  // Presses while the panel is busy (or within the minimum gap after a turn) are queued, up to four
+  // either way, and applied together under the render lock once it is free: the render then paints
+  // only the final page. A run pauses at a chapter edge and resumes once that chapter has loaded
+  // (QueuedTurns.h, CrossPoint 2.1.0 #4428).
+  constexpr unsigned long kMinManualTurnGapMs = 200;
+  bool turnGuardActive = RenderLock::peek() || (millis() - lastPageTurnTime) < kMinManualTurnGapMs;
+  if (pendingManualTurn != 0 && !turnGuardActive) {
+    RenderLock lock(/*wait=*/false);
+    turnGuardActive = !lock.locked();
+    if (!turnGuardActive &&
+        drainQueuedTurns(pendingManualTurn, section != nullptr, millis() - lastPageTurnTime,
+                         [this](const int8_t pending) { return applyQueuedTurns(pending); }) == QueuedTurnsPass::Done) {
+      // This frame's presses still count: they queue behind the turns just applied.
+      turnGuardActive = true;
+    }
+  }
+
   auto [prevTriggered, nextTriggered, fromTilt] = ReaderUtils::detectPageTurn(mappedInput);
   prevTriggered = prevTriggered || touch.prev;
   nextTriggered = nextTriggered || touch.next;
@@ -908,6 +930,8 @@ void EpubReaderActivity::loop() {
   if (gpio.wasReleased(HalGPIO::BTN_POWER) && gpio.wasReleased(HalGPIO::BTN_DOWN)) {
     return;
   }
+
+  if (longPress) pendingManualTurn = 0;  // a chapter skip or rotation replaces any queued turns
 
   if (longPress && SETTINGS.longPressButtonBehavior == SETTINGS.CHAPTER_SKIP) {
     // Both branches below replace the visible page without going through pageTurn(), so the
@@ -947,17 +971,47 @@ void EpubReaderActivity::loop() {
     return;
   }
 
+  // While the next chapter loads, presses adjust the turns carried over (one the other way takes
+  // one back); with a chapter on screen they queue while the panel or the last turn is busy.
+  const bool sectionLoaded = section != nullptr;
+  if (sectionLoaded ? turnGuardActive
+                    : (pendingManualTurn != 0 || queuedTurnsAwaitSection(millis() - lastPageTurnTime))) {
+    pendingManualTurn = queueTurn(pendingManualTurn, !prevTriggered);
+    return;
+  }
+
   // No current section, attempt to rerender the book
-  if (!section) {
+  if (!sectionLoaded) {
     requestUpdate();
     return;
   }
 
-  if (prevTriggered) {
-    pageTurn(false);
-  } else {
-    pageTurn(true);
+  pageTurn(!prevTriggered);
+}
+
+bool EpubReaderActivity::isAtEndOfBook() const {
+  return epub && currentSpineIndex >= epub->getSpineItemsCount();
+}
+
+// Caller holds the render lock and has a section. Returns the turns to carry (signed).
+int8_t EpubReaderActivity::applyQueuedTurns(const int8_t pending) {
+  const bool forward = pending > 0;
+  int queued = forward ? pending : -pending;
+  int held = 0;
+  if (forward) {
+    const auto turns = splitQueuedForwardTurns(queued, section->isBuilding(), section->currentPage, section->pageCount);
+    queued = turns.now;
+    held = turns.held;
   }
+  while (queued > 0 && section && !isAtEndOfBook()) {
+    if (!pageTurn(forward, /*lockHeld=*/true)) break;
+    --queued;
+  }
+  requestUpdate();
+  // Held turns follow the render that finds where the chapter ends; a run that crossed into
+  // another chapter resumes once that chapter has loaded. The end of the book drops the rest.
+  const int carried = isAtEndOfBook() ? 0 : queuedTurnsToCarry(queued, held, !section);
+  return static_cast<int8_t>(forward ? carried : -carried);
 }
 
 // Translate an absolute percent into a spine index plus a normalized position
@@ -1435,7 +1489,7 @@ void EpubReaderActivity::refreshEstimatedTimeLeft() {
   stats.estimatedTimeLeftSeconds = static_cast<uint32_t>(std::min(estimatedSeconds, static_cast<float>(UINT32_MAX)));
 }
 
-void EpubReaderActivity::pageTurn(bool isForwardTurn) {
+bool EpubReaderActivity::pageTurn(bool isForwardTurn, const bool lockHeld) {
   recordPageDwellTime(isForwardTurn);
 
   const int oldSpine = currentSpineIndex;
@@ -1450,34 +1504,34 @@ void EpubReaderActivity::pageTurn(bool isForwardTurn) {
     if (section->currentPage < section->pageCount - 1 || section->isBuilding()) {
       section->currentPage++;
     } else {
-      // We don't want to delete the section mid-render, so grab the semaphore
-      {
-        RenderLock lock(*this);
-        nextPageNumber = 0;
-        currentSpineIndex++;
-        section.reset();
-      }
+      // We don't want to delete the section mid-render, so grab the semaphore (unless held)
+      std::optional<RenderLock> lock;
+      if (!lockHeld) lock.emplace(*this);
+      nextPageNumber = 0;
+      currentSpineIndex++;
+      section.reset();
     }
   } else {
     if (section->currentPage > 0) {
       section->currentPage--;
     } else if (currentSpineIndex > 0) {
-      // We don't want to delete the section mid-render, so grab the semaphore
-      {
-        RenderLock lock(*this);
-        nextPageNumber = 0;
-        pendingPageJump = std::numeric_limits<uint16_t>::max();
-        currentSpineIndex--;
-        section.reset();
-      }
+      // We don't want to delete the section mid-render, so grab the semaphore (unless held)
+      std::optional<RenderLock> lock;
+      if (!lockHeld) lock.emplace(*this);
+      nextPageNumber = 0;
+      pendingPageJump = std::numeric_limits<uint16_t>::max();
+      currentSpineIndex--;
+      section.reset();
     }
   }
   const int newPage = section ? section->currentPage : nextPageNumber;
   PERF_MARK("reader.turn", static_cast<uint32_t>(currentSpineIndex), static_cast<uint32_t>(newPage),
             isForwardTurn ? "fwd" : "back");
-  if (currentSpineIndex != oldSpine || newPage != oldPage) readingNavigationPending = true;
+  const bool moved = currentSpineIndex != oldSpine || newPage != oldPage;
+  if (moved) readingNavigationPending = true;
   lastPageTurnTime = millis();
   requestUpdate();
+  return moved;
 }
 
 // TODO: Failure handling
@@ -2137,9 +2191,36 @@ bool EpubReaderActivity::flushPendingProgress() {
   }
   return false;
 }
+void EpubReaderActivity::PsramFree::operator()(uint8_t* p) const {
+#if defined(ORBITINK_TARGET_X4C) && ORBITINK_TARGET_X4C
+  heap_caps_free(p);
+#else
+  free(p);
+#endif
+}
+
+uint8_t* EpubReaderActivity::psramGrayPlanePair(const size_t planeBytes) {
+#if defined(ORBITINK_TARGET_X4C) && ORBITINK_TARGET_X4C
+  if (psramGrayPlanes && psramGrayPlaneBytes == planeBytes) return psramGrayPlanes.get();
+  if (psramGrayPlanesFailed) return nullptr;
+  psramGrayPlanes.reset(static_cast<uint8_t*>(heap_caps_malloc(2 * planeBytes, MALLOC_CAP_SPIRAM)));
+  psramGrayPlaneBytes = psramGrayPlanes ? planeBytes : 0;
+  if (!psramGrayPlanes) {
+    psramGrayPlanesFailed = true;
+    LOG_INF("ERS", "No PSRAM for the grayscale planes (%u bytes); using banded planes", 2u * planeBytes);
+  }
+  return psramGrayPlanes.get();
+#else
+  (void)planeBytes;
+  return nullptr;
+#endif
+}
+
 void EpubReaderActivity::renderContents(std::unique_ptr<Page> page, const int orientedMarginTop,
                                         const int orientedMarginRight, const int orientedMarginBottom,
                                         const int orientedMarginLeft, const RenderLock& lock) {
+  // X4C: the panel uses its reading waveforms for this page (no-op elsewhere).
+  const ReaderUtils::ReaderRefreshScope readerRefresh;
   const auto t0 = millis();
   const int fontId = SETTINGS.getReaderFontId();
   const PageRenderCancellation cancellation{renderWasSuperseded, &lock};
@@ -2238,13 +2319,19 @@ void EpubReaderActivity::renderContents(std::unique_ptr<Page> page, const int or
   // waveform without improving the glyphs.
   const bool needsTextGrayscale = SETTINGS.textAntiAliasing && readerFontSupportsGrayscale;
   const bool needsAnyGrayscale = needsTextGrayscale || pageHasImages;
-  const bool tiledGrayscale = needsAnyGrayscale && renderer.supportsStripGrayscale();
+  // Image pages keep every gray level of their overlay (X4C; no-op elsewhere).
+  const ReaderUtils::OverlayFullToneScope fullTone(pageHasImages);
+  // X4C one-pass text AA: the base is not shown on its own; displayGrayBuffer() shows the page
+  // and its grays together. Only for text pages; image pages keep the double-FAST path below.
+  const bool combinedTextAa = needsTextGrayscale && !pageHasImages && ReaderUtils::combinedTextGrayscale();
+  const bool tiledGrayscale = needsAnyGrayscale && (combinedTextAa || renderer.supportsStripGrayscale());
   // Whole-plane buffering only pays when the BW refresh genuinely runs async
   // underneath it; on blocking panels (X3) it would just spend ~50 KB for the
   // identical serial timing. Image pages take the blocking double-FAST path
   // below (no async refresh is ever started), so they'd spend the buffers with
   // nothing in flight to overlap.
-  const bool overlapRefresh = tiledGrayscale && renderer.supportsAsyncRefresh() && !pageHasImages;
+  const bool overlapRefresh =
+      !combinedTextAa && tiledGrayscale && renderer.supportsAsyncRefresh() && !pageHasImages;
   auto renderGrayscalePass = [&]() -> bool {
     if (needsTextGrayscale) {
       return page->render(renderer, fontId, orientedMarginLeft, orientedMarginTop, &cancellation);
@@ -2309,8 +2396,13 @@ void EpubReaderActivity::renderContents(std::unique_ptr<Page> page, const int or
     const bool eligibleForNoFlashMaintenance = isEligibleForNoFlashMaintenance(
         pageHasImages, needsTextGrayscale, manualRefreshPending, imageResidueCleanupDue);
     imageResidueCleanupPending = false;  // consumed: the refresh mode below now reflects it
-    ReaderUtils::displayWithRefreshCycle(renderer, pagesUntilFullRefresh, consecutiveNoFlashMaintenance, overlapRefresh,
-                                         eligibleForNoFlashMaintenance);
+    if (combinedTextAa) {
+      ReaderUtils::displayCombinedBaseWithRefreshCycle(renderer, pagesUntilFullRefresh, consecutiveNoFlashMaintenance,
+                                                       manualRefreshPending || imageResidueCleanupDue);
+    } else {
+      ReaderUtils::displayWithRefreshCycle(renderer, pagesUntilFullRefresh, consecutiveNoFlashMaintenance,
+                                           overlapRefresh, eligibleForNoFlashMaintenance);
+    }
   }
   const auto tDisplay = millis();
 
@@ -2329,20 +2421,18 @@ void EpubReaderActivity::renderContents(std::unique_ptr<Page> page, const int or
     const int gwBytes = renderer.getDisplayWidthBytes();
     const size_t planeBytes = static_cast<size_t>(gwBytes) * gh;
 
-    // Render one plane band-by-band into a whole-plane buffer without touching
-    // the controller, so it can run while the refresh is still in flight.
+    // Render one plane into a whole-plane buffer without touching the controller, so it can run
+    // while the refresh is still in flight. The buffer holds the whole plane, so one pass draws it
+    // (glyph culling against the band made the old 80-row bands cheap, but each band still walked
+    // every glyph of the page).
     auto renderPlaneToBuffer = [&](const bool lsbPlane, uint8_t* buf) -> bool {
       renderer.setRenderMode(lsbPlane ? GfxRenderer::GRAYSCALE_LSB : GfxRenderer::GRAYSCALE_MSB);
-      for (int y = 0; y < gh; y += STRIP_ROWS) {
-        if (lock.isStale()) return false;
-        const int rows = (gh - y < STRIP_ROWS) ? (gh - y) : STRIP_ROWS;
-        renderer.beginStripTarget(buf + static_cast<size_t>(y) * gwBytes, y, rows);
-        renderer.clearScreen(0x00);
-        const bool rendered = renderGrayscalePass();
-        renderer.endStripTarget();
-        if (!rendered) return false;
-      }
-      return true;
+      if (lock.isStale()) return false;
+      renderer.beginStripTarget(buf, 0, gh);
+      renderer.clearScreen(0x00);
+      const bool rendered = renderGrayscalePass();
+      renderer.endStripTarget();
+      return rendered;
     };
 
     // Tiered on heap pressure: two plane buffers hide both plane renders
@@ -2365,15 +2455,20 @@ void EpubReaderActivity::renderContents(std::unique_ptr<Page> page, const int or
       return ESP.getFreeHeap() >= planeBytes + PLANE_BUF_HEADROOM &&
              ESP.getMaxAllocHeap() >= planeBytes + PLANE_BUF_MAX_ALLOC_RESERVE;
     };
-    auto lsbPlaneBuf = (overlapRefresh && planeBufFits()) ? makeUniqueNoThrow<uint8_t[]>(planeBytes) : nullptr;
-    auto msbPlaneBuf = (lsbPlaneBuf && planeBufFits()) ? makeUniqueNoThrow<uint8_t[]>(planeBytes) : nullptr;
+    // X4C: both planes in PSRAM (kept for the book), for the async and the one-pass base alike.
+    uint8_t* const psramPlanes = psramGrayPlanePair(planeBytes);
+    auto internalLsb =
+        (!psramPlanes && overlapRefresh && planeBufFits()) ? makeUniqueNoThrow<uint8_t[]>(planeBytes) : nullptr;
+    auto internalMsb = (internalLsb && planeBufFits()) ? makeUniqueNoThrow<uint8_t[]>(planeBytes) : nullptr;
+    uint8_t* const lsbPlaneBuf = psramPlanes ? psramPlanes : internalLsb.get();
+    uint8_t* const msbPlaneBuf = psramPlanes ? psramPlanes + planeBytes : internalMsb.get();
 
     if (lsbPlaneBuf) {
-      if (!renderPlaneToBuffer(true, lsbPlaneBuf.get())) {
+      if (!renderPlaneToBuffer(true, lsbPlaneBuf)) {
         renderer.setRenderMode(GfxRenderer::BW);
         return;
       }
-      if (msbPlaneBuf && !renderPlaneToBuffer(false, msbPlaneBuf.get())) {
+      if (msbPlaneBuf && !renderPlaneToBuffer(false, msbPlaneBuf)) {
         renderer.setRenderMode(GfxRenderer::BW);
         return;
       }
@@ -2386,15 +2481,15 @@ void EpubReaderActivity::renderContents(std::unique_ptr<Page> page, const int or
       }
       const auto tWait = millis();
 
-      renderer.writeGrayscalePlaneStrip(true, lsbPlaneBuf.get(), 0, gh);
+      renderer.writeGrayscalePlaneStrip(true, lsbPlaneBuf, 0, gh);
       if (msbPlaneBuf) {
-        renderer.writeGrayscalePlaneStrip(false, msbPlaneBuf.get(), 0, gh);
+        renderer.writeGrayscalePlaneStrip(false, msbPlaneBuf, 0, gh);
       } else {
-        if (!renderPlaneToBuffer(false, lsbPlaneBuf.get())) {
+        if (!renderPlaneToBuffer(false, lsbPlaneBuf)) {
           renderer.setRenderMode(GfxRenderer::BW);
           return;
         }
-        renderer.writeGrayscalePlaneStrip(false, lsbPlaneBuf.get(), 0, gh);
+        renderer.writeGrayscalePlaneStrip(false, lsbPlaneBuf, 0, gh);
       }
       const auto tGrayWrite = millis();
 
@@ -2421,7 +2516,8 @@ void EpubReaderActivity::renderContents(std::unique_ptr<Page> page, const int or
       renderer.waitRefreshComplete();
       if (!scratch) {
         LOG_ERR("ERS", "OOM: grayscale strip scratch (%d bytes); skipping AA this page", gwBytes * STRIP_ROWS);
-        if (overlapRefresh) {
+        // One-pass base: still deferred; this cleanup commits it so the page reaches the panel.
+        if (overlapRefresh || combinedTextAa) {
           // The BW refresh ran the shadow-free async path, so controller RAM's
           // differential baseline was never rebuilt. Even with AA skipped it must
           // be re-synced from the intact BW framebuffer, or the next differential

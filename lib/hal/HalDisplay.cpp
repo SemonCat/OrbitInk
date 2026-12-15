@@ -139,6 +139,23 @@ void HalDisplay::writeGrayscalePlaneStrip(bool lsbPlane, const uint8_t* rows, ui
 
 bool HalDisplay::supportsStripGrayscale() const { return einkDisplay.supportsStripGrayscale(); }
 
+#if defined(ORBITINK_TARGET_X4C) && ORBITINK_TARGET_X4C
+void HalDisplay::setReaderRefresh(const bool reading) { einkDisplay.setReaderRefresh(reading); }
+
+void HalDisplay::setOverlayFullTone(const bool fullTone) { einkDisplay.setOverlayFullTone(fullTone); }
+
+bool HalDisplay::combinedTextGrayscale() const {
+  const auto caps = einkDisplay.grayscaleCapabilities(freeink::GrayscaleMode::Overlay);
+  return caps.supported() && caps.base == freeink::GrayscaleBase::Combined && caps.stripUploads;
+}
+#else
+void HalDisplay::setReaderRefresh(bool) {}
+
+void HalDisplay::setOverlayFullTone(bool) {}
+
+bool HalDisplay::combinedTextGrayscale() const { return false; }
+#endif
+
 uint16_t HalDisplay::getDisplayWidth() const { return einkDisplay.getDisplayWidth(); }
 
 uint16_t HalDisplay::getDisplayHeight() const { return einkDisplay.getDisplayHeight(); }
