@@ -684,6 +684,9 @@ BookOrbitCatalogClient::Error BookOrbitCatalogClient::Session::fetchBookDetail(c
           if (const char* hash = fileEntry["fileHash"] | static_cast<const char*>(nullptr)) {
             if (isLowerHex32(hash)) file.fileHash = hash;
           }
+          if (const char* version = fileEntry["contentVersion"] | static_cast<const char*>(nullptr)) {
+            if (strlen(version) <= MAX_VERSION_CHARS) file.contentVersion = version;
+          }
           out.files.push_back(std::move(file));
         }
       }

@@ -22,7 +22,9 @@
 #include "activities/reader/GlobalReadingStats.h"
 #include "components/UITheme.h"
 #include "fontIds.h"
+#include "CrossPointState.h"
 #include "util/BookCacheUtils.h"
+#include "util/BookOrbitLocalState.h"
 #include "util/BookOrbitStatsSync.h"
 #include "util/LowBatteryGuard.h"
 
@@ -99,9 +101,9 @@ void BookOrbitCatalogBrowserActivity::buildTools() {
     if (listHasBulkScope()) tools.push_back(Tool::DownloadList);
   }
   if (bulkHasJob()) {
-    const auto s = bulkJob->summary();
-    if (online && (s.pending > 0 || !bulkJob->planComplete())) tools.push_back(Tool::ResumeBulk);
-    if (online && s.failed + s.conflict + s.forbidden > 0) tools.push_back(Tool::RetryBulk);
+    // Only the summary is kept; the job itself is loaded again when an action needs it.
+    if (online && (bulkSummary.pending > 0 || !bulkPlanComplete)) tools.push_back(Tool::ResumeBulk);
+    if (online && bulkSummary.attention() > 0) tools.push_back(Tool::RetryBulk);
     tools.push_back(Tool::DiscardBulk);
   }
   tools.push_back(Tool::Dashboard);
@@ -128,7 +130,7 @@ const char* BookOrbitCatalogBrowserActivity::toolLabel(const Tool tool, std::str
     case Tool::ClearSelection: return tr(STR_BO_CLEAR_SELECTION);
     case Tool::DownloadList: return tr(STR_BO_DOWNLOAD_LIST);
     case Tool::ResumeBulk: {
-      const auto s = bulkJob ? bulkJob->summary() : BookOrbitBulk::Summary{};
+      const auto& s = bulkSummary;
       snprintf(buf, sizeof(buf), tr(STR_BO_RESUME_BULK), static_cast<unsigned>(s.total - s.pending),
                static_cast<unsigned>(s.total));
       scratch = buf;
@@ -221,7 +223,7 @@ void BookOrbitCatalogBrowserActivity::runTool(const Tool tool) {
       char buf[64];
       snprintf(buf, sizeof(buf), tr(STR_BO_DOWNLOAD_SELECTED), static_cast<unsigned>(selectedIds.size()));
       scope.label = buf;
-      startBulk(scope);
+      requestBulk(scope);
       return;
     }
     case Tool::DownloadList: {
@@ -247,20 +249,28 @@ void BookOrbitCatalogBrowserActivity::runTool(const Tool tool) {
       } else {
         scope.kind = BookOrbitBulk::ScopeKind::Search;
       }
-      startBulk(scope);
+      requestBulk(scope);
       return;
     }
     case Tool::ResumeBulk:
       planAndConfirmBulk();
       return;
     case Tool::RetryBulk:
-      if (bulkJob) bulkJob->retryFailed();
+      if (bulkHasJob() && bulkJob->load() && !bulkJob->retryFailed()) {
+        listNotice = tr(STR_BO_FILE_ERROR);
+        releaseBulk();
+        state = BrowserState::BROWSING;
+        break;
+      }
       planAndConfirmBulk();
       return;
     case Tool::DiscardBulk:
       // App-owned job files only; every downloaded book stays on the card and in the index.
-      if (bulkJob) bulkJob->discard();
+      if (bulkHasJob()) bulkJob->discard();
+      releaseBulk();
       bulkJob.reset();
+      bulkJobPresent = bulkJobResumable = false;
+      bulkLoadTried = true;
       state = BrowserState::BROWSING;
       break;
     case Tool::Snapshot:
@@ -276,7 +286,7 @@ void BookOrbitCatalogBrowserActivity::runTool(const Tool tool) {
       const auto stats = library ? library->rebuild() : BookOrbitLibrary::RebuildStats{};
       char buf[96];
       snprintf(buf, sizeof(buf), tr(STR_BO_REBUILT), static_cast<unsigned>(stats.total));
-      reloadLocalOrder();
+      invalidateLocalOrder();
       loadDownloaded(0);
       listNotice = stats.ok ? std::string(buf) : std::string(tr(STR_BO_FILE_ERROR));
       break;
@@ -302,7 +312,7 @@ class BookOrbitCatalogBrowserActivity::DevicePorts final : public BookOrbitBulk:
   }
 
   BOClient::Error download(const std::string& fileId, const std::string& dest, BOClient::TempVerifier verify,
-                           void* context) override {
+                           void* context, const bool clearReaderCache) override {
     // One TLS connection at a time on the X3: drop the idle catalog keep-alive first.
     a_.catalogSessionCache.clear();
     Storage.ensureDirectoryExists(BookOrbitLibrary::DOWNLOAD_DIR);
@@ -327,8 +337,13 @@ class BookOrbitCatalogBrowserActivity::DevicePorts final : public BookOrbitBulk:
           },
           &a_.cancelDownload, verify, context);
     }
-    if (result == BOClient::OK) clearBookCache(dest);
+    // Only ever asked for when no reading state is tied to `dest` (Runner, finding #8).
+    if (result == BOClient::OK && clearReaderCache) clearBookCache(dest);
     return result;
+  }
+
+  bool localStateAt(const std::string& path) override {
+    return BookOrbitLocalState::probe(path, APP_STATE.deferredProgress.forBook(path)).any();
   }
 
   bool freeBytes(uint64_t& out) override {
@@ -400,48 +415,97 @@ bool BookOrbitCatalogBrowserActivity::listHasBulkScope() const {
           !currentQuery.libraryId.empty() || !currentQuery.authorId.empty() || !currentQuery.searchText.empty());
 }
 
+// Loads this account's job once to learn what the tools list should offer, keeps only that
+// summary, and frees the per-book arrays again unless a run is active (review finding #2).
 bool BookOrbitCatalogBrowserActivity::bulkHasJob() {
-  if (!bulkJob && !bulkLoadTried) {
+  if (!bulkLoadTried) {
     bulkLoadTried = true;
+    bulkJobPresent = bulkJobResumable = bulkPlanComplete = false;
     const BookOrbitOwnerId owner = BookOrbitStats::currentOwner();
-    if (!owner.isZero()) {
-      bulkJob = makeUniqueNoThrow<BookOrbitBulk::Job>(owner, bookOrbitFirmwareSha256());
-      if (bulkJob && (!bulkJob->exists() || !bulkJob->load())) bulkJob.reset();
+    if (!owner.isZero() && !bulkJob) bulkJob = makeUniqueNoThrow<BookOrbitBulk::Job>(owner, bookOrbitFirmwareSha256());
+    if (bulkJob && bulkJob->exists() && bulkJob->load()) {
+      bulkJobPresent = true;
+      bulkSummary = bulkJob->summary();
+      bulkPlanComplete = bulkJob->planComplete();
+      bulkJobResumable = bulkJob->resumable();
+    } else if (bulkJob && bulkJob->exists()) {
+      bulkJobPresent = true;  // on the card but not loadable now (e.g. no memory): never replaced silently
+      bulkJobResumable = true;
     }
+    if (bulkJob && !bulkRunner) bulkJob->releaseMemory();
   }
-  return bulkJob != nullptr;
+  return bulkJobPresent && bulkJob != nullptr;
+}
+
+void BookOrbitCatalogBrowserActivity::releaseBulk() {
+  bulkRunner.reset();
+  bulkPorts.reset();
+  if (bulkJob) {
+    if (bulkJob->size() > 0 || bulkJob->planComplete()) {
+      bulkSummary = bulkJob->summary();
+      bulkPlanComplete = bulkJob->planComplete();
+      bulkJobResumable = bulkJob->resumable();
+    }
+    bulkJob->releaseMemory();
+  }
+}
+
+void BookOrbitCatalogBrowserActivity::consumeBackIfHeld() {
+  // The last gpio.update() (often inside a transfer callback) decides: a Back still down is
+  // swallowed when it is released; one already released was consumed with that update.
+  consumeBack = mappedInput.isPressed(MappedInputManager::Button::Back);
+}
+
+// A new batch replaces this account's job; when that job still has work, ask first.
+void BookOrbitCatalogBrowserActivity::requestBulk(const BookOrbitBulk::Scope& scope) {
+  bulkHasJob();
+  if (bulkJobPresent && bulkJobResumable) {
+    pendingScope = scope;
+    state = BrowserState::BULK_REPLACE;
+    requestUpdate();
+    return;
+  }
+  startBulk(scope);
 }
 
 void BookOrbitCatalogBrowserActivity::startBulk(const BookOrbitBulk::Scope& scope) {
   const BookOrbitOwnerId owner = BookOrbitStats::currentOwner();
   if (!library || owner.isZero()) return;
   bulkLoadTried = true;
-  bulkJob = makeUniqueNoThrow<BookOrbitBulk::Job>(owner, bookOrbitFirmwareSha256());
+  if (!bulkJob) bulkJob = makeUniqueNoThrow<BookOrbitBulk::Job>(owner, bookOrbitFirmwareSha256());
+  // create() stages the new job and switches only when it is complete: on failure the previous
+  // job (if any) is still there and still resumable.
   if (!bulkJob || !bulkJob->create(scope, nowSeconds())) {
-    bulkJob.reset();
     listNotice = tr(STR_BO_FILE_ERROR);
     state = BrowserState::BROWSING;
     requestUpdate();
     return;
   }
+  bulkJobPresent = true;
   selecting = false;
   selectedIds.clear();
   planAndConfirmBulk();
 }
 
 void BookOrbitCatalogBrowserActivity::planAndConfirmBulk() {
-  if (!bulkHasJob() || !library) return;
+  if (!library || !bulkHasJob()) return;
+  if (bulkJob->size() == 0 && !bulkJob->load() && bulkJob->exists()) {
+    finishBulk(tr(STR_BO_MEMORY_ERROR));
+    return;
+  }
   state = BrowserState::LOADING;
   statusMessage = tr(STR_BO_BULK_PLANNING);
   requestUpdate(true);
-  bulkStop = bulkLowBattery = bulkBackReleased = false;
+  bulkStop = bulkLowBattery = false;
   DevicePorts ports(*this);
   if (!bulkJob->planComplete()) {
     const auto r = BookOrbitBulk::plan(*bulkJob, ports);
     if (r.status != BookOrbitBulk::PlanStatus::Complete) {
       // The planned part stays on the card; 繼續下載 continues from its cursor.
+      const bool byBack = bulkStop;
       finishBulk(bulkLowBattery ? tr(STR_BO_LOW_BATTERY) : r.error == BOClient::OK ? tr(STR_BO_BULK_PAUSED)
                                                                                  : errorText(r.error));
+      if (byBack) consumeBackIfHeld();
       return;
     }
   }
@@ -453,12 +517,11 @@ void BookOrbitCatalogBrowserActivity::planAndConfirmBulk() {
 }
 
 void BookOrbitCatalogBrowserActivity::finishBulk(const std::string& message) {
-  bulkRunner.reset();
-  bulkPorts.reset();
   bulkMessage = message;
-  if (bulkJob) bulkSummary = bulkJob->summary();
+  if (bulkJob && bulkJob->size() > 0) bulkSummary = bulkJob->summary();
+  releaseBulk();
   localBookCount = library ? library->count() : 0;
-  std::vector<uint16_t>().swap(localOrder);  // the index changed: the downloaded view re-sorts
+  invalidateLocalOrder();  // the index changed: the downloaded view re-sorts
   markDownloadedBooks();
   state = BrowserState::BULK_SUMMARY;
   requestUpdate();
@@ -467,6 +530,10 @@ void BookOrbitCatalogBrowserActivity::finishBulk(const std::string& message) {
 void BookOrbitCatalogBrowserActivity::bulkStepOnce() {
   if (!bulkHasJob() || !library) {
     finishBulk("");
+    return;
+  }
+  if (!bulkRunner && bulkJob->size() == 0 && !bulkJob->load()) {
+    finishBulk(tr(STR_BO_MEMORY_ERROR));
     return;
   }
   if (!bulkPorts) bulkPorts = makeUniqueNoThrow<DevicePorts>(*this);
@@ -515,7 +582,7 @@ void BookOrbitCatalogBrowserActivity::bulkStepOnce() {
       } else {
         finishBulk(std::string(errorText(r.error)) + " / " + tr(STR_BO_BULK_PAUSED));
       }
-      consumeBack = bulkStop && !bulkBackReleased;  // the Back that paused the run is not also "leave this screen"
+      if (bulkStop) consumeBackIfHeld();  // the Back that paused the run is not also "leave this screen"
       return;
   }
 }
@@ -525,19 +592,39 @@ void BookOrbitCatalogBrowserActivity::renderBulk() {
   const int pageWidth = renderer.getScreenWidth();
   const int x = metrics.contentSidePadding;
   const int width = pageWidth - 2 * x;
-  const char* title = state == BrowserState::BULK_RUN ? tr(STR_BO_DOWNLOADING) : tr(STR_BO_BULK_CONFIRM);
+  const char* title = state == BrowserState::BULK_RUN       ? tr(STR_BO_DOWNLOADING)
+                      : state == BrowserState::BULK_REPLACE ? tr(STR_BO_BULK_REPLACE_TITLE)
+                                                            : tr(STR_BO_BULK_CONFIRM);
   GUI.drawHeader(renderer, Rect{0, metrics.topPadding, pageWidth, metrics.headerHeight}, title);
   std::vector<std::string> lines;
   char buf[160];
   const auto& s = bulkSummary;
-  if (bulkJob && !bulkJob->label().empty()) lines.push_back(bulkJob->label());
-  if (state == BrowserState::BULK_CONFIRM) {
+  if (state != BrowserState::BULK_REPLACE && bulkJob && !bulkJob->label().empty()) lines.push_back(bulkJob->label());
+  if (state == BrowserState::BULK_REPLACE) {
+    // What the confirmation would give up: the unfinished batch's position, never its books.
+    if (bulkJob && !bulkJob->label().empty()) lines.push_back(bulkJob->label());
+    snprintf(buf, sizeof(buf), tr(STR_BO_RESUME_BULK), static_cast<unsigned>(s.total - s.pending),
+             static_cast<unsigned>(s.total));
+    lines.push_back(buf);
+    lines.push_back(tr(STR_BO_BULK_REPLACE_INFO));
+    if (!pendingScope.label.empty()) lines.push_back(pendingScope.label);
+  } else if (state == BrowserState::BULK_CONFIRM) {
     const auto& p = bulkPreflight;
     snprintf(buf, sizeof(buf), tr(STR_BO_BULK_BOOKS), static_cast<unsigned>(s.total),
              static_cast<unsigned>(p.toDownload));
     lines.push_back(buf);
-    snprintf(buf, sizeof(buf), tr(STR_BO_BULK_LOCAL), static_cast<unsigned>(s.total - p.toDownload));
+    // Already here: finished or linked earlier, plus pending books whose indexed copy matches.
+    // Books needing attention or without an EPUB are counted on their own line, not here.
+    snprintf(buf, sizeof(buf), tr(STR_BO_BULK_LOCAL), static_cast<unsigned>(s.done + s.alreadyLocal + p.localMatches));
     lines.push_back(buf);
+    if (p.replacements > 0) {
+      snprintf(buf, sizeof(buf), tr(STR_BO_BULK_REPLACES), static_cast<unsigned>(p.replacements));
+      lines.push_back(buf);
+    }
+    if (p.keptForState > 0) {
+      snprintf(buf, sizeof(buf), tr(STR_BO_BULK_KEPT_STATE), static_cast<unsigned>(p.keptForState));
+      lines.push_back(buf);
+    }
     snprintf(buf, sizeof(buf), tr(STR_BO_BULK_SIZE), sizeText(s.pendingKnownBytes).c_str(),
              static_cast<unsigned>(s.pendingUnknownSizes));
     lines.push_back(buf);
@@ -565,8 +652,8 @@ void BookOrbitCatalogBrowserActivity::renderBulk() {
              static_cast<unsigned>(s.alreadyLocal));
     lines.push_back(buf);
   }
-  const size_t attention = s.failed + s.conflict + s.forbidden;
-  if (state != BrowserState::BULK_RUN && attention > 0) {
+  const size_t attention = s.attention();
+  if (state != BrowserState::BULK_RUN && state != BrowserState::BULK_REPLACE && attention > 0) {
     snprintf(buf, sizeof(buf), tr(STR_BO_BULK_ATTENTION), static_cast<unsigned>(attention));
     lines.push_back(buf);
   }
@@ -584,7 +671,10 @@ void BookOrbitCatalogBrowserActivity::renderBulk() {
   }
   const bool canStart = state == BrowserState::BULK_CONFIRM && bulkPreflight.spaceOk && bulkPreflight.indexOk &&
                         bulkPreflight.toDownload + bulkPreflight.summary.pending > 0;
-  const char* confirm = state == BrowserState::BULK_RUN ? "" : canStart ? tr(STR_BO_BULK_START) : tr(STR_DONE);
+  const char* confirm = state == BrowserState::BULK_RUN       ? ""
+                        : state == BrowserState::BULK_REPLACE ? tr(STR_BO_BULK_REPLACE)
+                        : canStart                            ? tr(STR_BO_BULK_START)
+                                                              : tr(STR_DONE);
   const auto labels = mappedInput.mapLabels(tr(STR_BACK), confirm, "", "");
   GUI.drawButtonHints(renderer, labels.btn1, labels.btn2, labels.btn3, labels.btn4);
   renderer.displayBuffer();
@@ -594,22 +684,24 @@ void BookOrbitCatalogBrowserActivity::renderBulk() {
 
 void BookOrbitCatalogBrowserActivity::refreshSnapshot() {
   if (!snapshot) return;
-  bulkStop = bulkLowBattery = bulkBackReleased = false;
+  bulkStop = bulkLowBattery = false;
   DevicePorts ports(*this);
   BookOrbitCatalogSnapshot::RefreshResult r;
   // A few pages per call so the screen can show progress; each call resumes the part's cursor.
-  for (;;) {
+  // Bounded overall: refresh() itself caps its requests, and so does this loop.
+  constexpr uint32_t CHUNK = 5;
+  for (uint32_t calls = 0; calls < BookOrbitCatalogSnapshot::MAX_REFRESH_PAGES / CHUNK + 2; ++calls) {
     char buf[96];
     snprintf(buf, sizeof(buf), tr(STR_BO_BULK_PLANNED), static_cast<unsigned>(snapshot->partCount()));
     state = BrowserState::LOADING;
     statusMessage = std::string(tr(STR_BO_SNAPSHOT_REFRESH)) + " / " + buf;
     requestUpdate(true);
-    r = BookOrbitCatalogSnapshot::refresh(*snapshot, ports, BookOrbitStats::statsDeviceId(), nowSeconds(), 5);
+    r = BookOrbitCatalogSnapshot::refresh(*snapshot, ports, BookOrbitStats::statsDeviceId(), nowSeconds(), CHUNK);
     if (!r.stopped || r.pages == 0 || bulkStop || bulkLowBattery || !linkUp()) break;
   }
   snapshotStatus = snapshot->status();
   snapshotOrderKey.clear();
-  std::vector<uint16_t>().swap(snapshotOrder);
+  snapshotOrder.release();
   char buf[96];
   if (r.complete || (r.error == BOClient::OK && !r.stopped && snapshotStatus.available)) {
     snprintf(buf, sizeof(buf), tr(STR_BO_SNAPSHOT_STATUS), dateText(snapshotStatus.savedAt).c_str(),
@@ -621,19 +713,21 @@ void BookOrbitCatalogBrowserActivity::refreshSnapshot() {
   } else {
     listNotice = bulkLowBattery ? tr(STR_BO_LOW_BATTERY) : tr(STR_BO_SNAPSHOT_PARTIAL);
   }
-  consumeBack = bulkStop && !bulkBackReleased;
+  if (bulkStop) consumeBackIfHeld();
   state = BrowserState::BROWSING;
   requestUpdate();
 }
 
 // ---- Dashboard ----------------------------------------------------------------------------------
 
+constexpr uint8_t MAX_DASHBOARD_ATTEMPTS = 3;
+
 void BookOrbitCatalogBrowserActivity::maybeRefreshDashboard() {
   if (dashboardTried || offline || !dashboardCache || state != BrowserState::BROWSING || !linkUp() ||
       millis() - browseIdleAt < 1500 || mappedInput.isPressed(MappedInputManager::Button::Back)) {
     return;
   }
-  dashboardTried = true;  // once per online session
+  dashboardTried = true;  // once per online session, unless a key press aborts it (below)
   BookOrbitDashboard::Data cached;
   dashboardCache->load(cached);
   constexpr uint32_t MAX_AGE_SECONDS = 15 * 60;
@@ -662,6 +756,10 @@ void BookOrbitCatalogBrowserActivity::maybeRefreshDashboard() {
   } source(*this);
   const BOClient::Error e = BookOrbitDashboard::refresh(*dashboardCache, source, nowSeconds(), dashboardData);
   if (e == BOClient::NETWORK_ERROR) catalogSessionCache.clear();
+  // A key press is not a failure: try again at the next idle period, a few times per session,
+  // so an active reader still gets fresh rows (review finding #5).
+  if (e == BOClient::ABORTED && ++dashboardAttempts < MAX_DASHBOARD_ATTEMPTS) dashboardTried = false;
+  browseIdleAt = millis();
   LOG_INF("BOCatalog", "Dashboard refresh: %s", BOClient::errorString(e));
 }
 

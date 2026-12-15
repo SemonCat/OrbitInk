@@ -39,7 +39,8 @@
 class BookOrbitCatalogBrowserActivity final : public Activity {
  public:
   enum class BrowserState { CHECK_WIFI, WIFI_SELECTION, LOADING, BROWSING, DETAIL, DOWNLOADING, ERROR, SEARCH_INPUT,
-                            OPTIONS, READ_STATUS, RATING, TOOLS, BULK_CONFIRM, BULK_RUN, BULK_SUMMARY, DASHBOARD };
+                            OPTIONS, READ_STATUS, RATING, TOOLS, BULK_CONFIRM, BULK_RUN, BULK_SUMMARY, DASHBOARD,
+                            BULK_REPLACE };
   // Settings: the original BookOrbit settings action (Back returns there). Home / HomeSearch: the
   // BookOrbit Home's library entry points (Back returns to Home's 書庫 tile).
   enum class EntryMode { Settings, Home, HomeSearch };
@@ -139,15 +140,17 @@ class BookOrbitCatalogBrowserActivity final : public Activity {
   // Downloaded view: offline sort/search over the SD index (ordinals, at most 8 KiB).
   BookOrbitLibrary::Sort localSort = BookOrbitLibrary::Sort::Recent;
   std::string localSearch;
-  std::vector<uint16_t> localOrder;
+  BookOrbitBounded::OrdinalList localOrder;  // freed when another list is shown
+  bool localOrderStale = true;  // any index change invalidates ordinals (a replacement moves records)
   std::vector<uint8_t> downloadedPresent;  // parallel to `downloaded`: the file is on the card
   bool searchingLocal = false;
   void reloadLocalOrder();
+  void invalidateLocalOrder();
 
   // Offline catalog snapshot.
   std::unique_ptr<BookOrbitCatalogSnapshot::Store> snapshot;
   BookOrbitCatalogSnapshot::Status snapshotStatus;
-  std::vector<uint16_t> snapshotOrder;
+  BookOrbitBounded::OrdinalList snapshotOrder;
   std::string snapshotOrderKey;  // search text snapshotOrder was built for
   bool fromSnapshot = false;
   bool loadSnapshotPage(const BookOrbitCatalogClient::BookQuery& request, BookOrbitCatalogClient::BookPage& out);
@@ -166,8 +169,16 @@ class BookOrbitCatalogBrowserActivity final : public Activity {
   std::string bulkCurrentTitle;
   bool bulkStop = false;
   bool bulkLowBattery = false;
-  bool bulkBackReleased = false;  // the pausing Back was already consumed as a release
   bool bulkLoadTried = false;
+  // What the tools list shows about this account's job without keeping it loaded (finding #2).
+  bool bulkJobPresent = false;
+  bool bulkJobResumable = false;
+  bool bulkPlanComplete = false;
+  BookOrbitBulk::Scope pendingScope;  // the new batch awaiting 取代 confirmation (finding #4)
+  void requestBulk(const BookOrbitBulk::Scope& scope);
+  void releaseBulk();  // frees the loaded job and runner when no run is active
+  // After an action stopped by Back: swallow that Back's release only if it has not happened yet.
+  void consumeBackIfHeld();
   // Device services for the bulk runner and the snapshot refresh (network, SD, battery, Back).
   class DevicePorts;
   std::unique_ptr<DevicePorts> bulkPorts;
@@ -183,6 +194,7 @@ class BookOrbitCatalogBrowserActivity final : public Activity {
   std::unique_ptr<BookOrbitDashboard::Cache> dashboardCache;
   BookOrbitDashboard::Data dashboardData;
   bool dashboardTried = false;
+  uint8_t dashboardAttempts = 0;  // aborted refreshes are retried on the next idle, at most 3 times
   struct DashboardRow {
     std::string label;
     std::string value;
@@ -257,5 +269,13 @@ class BookOrbitCatalogBrowserActivity final : public Activity {
   void performSearch(const std::string& query);
   void reportSessionError(BookOrbitCatalogClient::Error error);
   void renderDetail(int pageWidth, int pageHeight);
+  // Also covers planning, BULK_RUN and the snapshot refresh (review finding #6): the
+  // low-battery guard, not the inactivity timer, ends a long run.
   bool preventAutoSleep() override { return true; }
+  bool pendingPrepare = false;  // finding #3: migration/rebuild runs after its status is drawn
+  unsigned long pendingPrepareAt = 0;
+  void runPendingPrepare();
+  // Finding #8: true (with detailError set) when downloading `file` to `dest` could lose or
+  // mis-apply local reading state; `keepState` when identical bytes may keep it.
+  bool readingStateBlocks(const BookOrbitCatalogClient::BookFile& file, const std::string& dest, bool& keepState);
 };

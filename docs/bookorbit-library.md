@@ -244,3 +244,28 @@ Tools → 閱讀動態 lists the same data and opens any book.
 Limits: no PIO/firmware build or device run in this lane; free space comes from the SDK's 20-second
 cached cluster count; sort order for CJK is code point order; the snapshot stores the first EPUB file
 only; dashboard rows are capped at six books.
+
+### Review fixes (2026-12-15)
+
+- **Local reading state is never replaced implicitly.** `BookOrbitLocalState::probe` reports
+  state tied to an EPUB path: `progress.bin`, `stats.bin`, `sync_position.json` and any `bosync_*`
+  entry in the reader cache (with their `.tmp`/`.bak` sidecars), the bookmarks file, and a pending
+  progress upload. Any probe failure, or a cache directory with more than 512 entries, counts as
+  state. Bulk and single downloads decide before any file moves. An older copy with state is kept
+  with its state and reported (需處理); a path whose file is gone but whose state remains may be
+  filled only by bytes proved identical by hash, and then the cache is not cleared.
+- **No loops after I/O failures.** Every checkpoint write is checked; a failed one pauses the run.
+  Index lookups report I/O errors instead of "not found", so an upsert never appends a duplicate.
+  Planning and snapshot refreshes stop at a page cap and on a repeated cursor. A server error moves
+  the book behind the others (at most 3 attempts) instead of stopping the run.
+- **Bounded memory.** Per-book job state uses fallible fixed-capacity arrays (6 KiB at 1,024 books),
+  the planning seen-set is dropped once planning completes, index rebuild finds duplicates through
+  the sidecars on the card, the snapshot drops re-fetched pages with a 256-id window, and ordinal
+  lists are allocated without exceptions. The library frees the job, ordinal lists and dashboard
+  rows when they are idle.
+- **No silent loss of an unfinished batch.** Starting a new batch while one has work asks 取代未完成的
+  下載？ first, and the new job is staged beside the old one, so a failed creation keeps the old
+  job and its checkpoints.
+- **Responsiveness.** A legacy migration or sidecar rebuild shows 正在更新本機書庫索引 (with a count)
+  before it runs. Free space is read once per run while the margin lasts. A dashboard refresh
+  aborted by a key press is retried on the next idle, up to 3 times per session.

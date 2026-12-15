@@ -27,6 +27,7 @@
 #include "fontIds.h"
 #include "util/BookCacheUtils.h"
 #include "util/BookOrbitCatalogBrowserPolicy.h"
+#include "util/BookOrbitLocalState.h"
 #include "util/BookOrbitStatsSync.h"
 #include "util/InputReleaseGuard.h"
 
@@ -211,20 +212,55 @@ void BookOrbitCatalogBrowserActivity::onEnter() {
     snapshot = makeUniqueNoThrow<BookOrbitCatalogSnapshot::Store>(owner, bookOrbitFirmwareSha256());
     dashboardCache = makeUniqueNoThrow<BookOrbitDashboard::Cache>(owner, bookOrbitFirmwareSha256());
     if (!library || !catalogCache) LOG_ERR("BOCatalog", "OOM: library stores");
-    // Migrates a legacy index or rebuilds a lost one from identity sidecars before anything reads it.
-    if (library && !library->prepare()) LOG_ERR("BOCatalog", "Library index unavailable this session");
     if (snapshot) snapshotStatus = snapshot->status();
   }
   localSort = BookOrbitLibrary::Sort::Recent;
   localSearch.clear();
-  localOrder.clear();
-  searchingLocal = selecting = fromSnapshot = dashboardTried = bulkStop = false;
+  localOrder.release();
+  localOrderStale = true;
+  searchingLocal = selecting = fromSnapshot = dashboardTried = bulkStop = bulkLowBattery = false;
+  dashboardAttempts = 0;
+  bulkLoadTried = bulkJobPresent = bulkJobResumable = bulkPlanComplete = false;
+  pendingScope = BookOrbitBulk::Scope{};
   selectedIds.clear();
-  snapshotOrder.clear();
+  snapshotOrder.release();
   snapshotOrderKey.clear();
+  // A legacy migration or a rebuild from sidecars can take a while on SPI SD: draw its status
+  // first and run it from the next loop turn (review finding #3).
+  pendingPrepare = library && library->prepareNeedsWork();
+  if (pendingPrepare) {
+    pendingPrepareAt = millis();
+    state = BrowserState::LOADING;
+    statusMessage = tr(STR_BO_MIGRATING);
+    requestUpdate(true);
+    return;
+  }
+  if (library && !library->prepare()) LOG_ERR("BOCatalog", "Library index unavailable this session");
   statusMessage = tr(STR_CHECKING_WIFI);
   requestUpdate();
 
+  checkAndConnectWifi();
+}
+
+void BookOrbitCatalogBrowserActivity::runPendingPrepare() {
+  pendingPrepare = false;
+  struct Progress {
+    static void update(void* context, const size_t books) {
+      auto* self = static_cast<BookOrbitCatalogBrowserActivity*>(context);
+      char buf[64];
+      snprintf(buf, sizeof(buf), tr(STR_BO_MIGRATING_COUNT), static_cast<unsigned>(books));
+      self->statusMessage = buf;
+      self->requestUpdate(true);
+    }
+  };
+  if (library) {
+    library->setProgress(&Progress::update, this);
+    // Idempotent and restartable: a power cut here re-runs it, reusing every sidecar written so far.
+    if (!library->prepare()) LOG_ERR("BOCatalog", "Library index unavailable this session");
+    library->setProgress(nullptr, nullptr);
+  }
+  statusMessage = tr(STR_CHECKING_WIFI);
+  requestUpdate();
   checkAndConnectWifi();
 }
 
@@ -236,16 +272,22 @@ void BookOrbitCatalogBrowserActivity::onExit() {
   std::vector<uint8_t>().swap(booksDownloaded);
   std::vector<BOClient::FacetEntry>().swap(facets);
   std::vector<BookOrbitLibrary::Entry>().swap(downloaded);
+  invalidateLocalOrder();  // idle buffer: rebuilt when the downloaded list is shown again
   navigationHistory.clear();
   library.reset();
   catalogCache.reset();
   coverCache.reset();
   snapshot.reset();
   dashboardCache.reset();
+  releaseBulk();  // the runner and ports go before the job and library they point into
   bulkJob.reset();
-  std::vector<uint16_t>().swap(localOrder);
-  std::vector<uint16_t>().swap(snapshotOrder);
+  bulkLoadTried = bulkJobPresent = false;
+  pendingPrepare = false;
+  localOrder.release();
+  snapshotOrder.release();
   std::vector<std::string>().swap(selectedIds);
+  std::vector<DashboardRow>().swap(dashboardRows);
+  dashboardData = BookOrbitDashboard::Data{};
 
   if (WiFi.getMode() != WIFI_MODE_NULL) {
     WiFi.disconnect(false);
@@ -343,6 +385,11 @@ void BookOrbitCatalogBrowserActivity::moveSelection(int delta) {
 }
 
 void BookOrbitCatalogBrowserActivity::loop() {
+  if (pendingPrepare) {
+    // Give the render task a moment to put the status on screen before the SD work starts.
+    if (millis() - pendingPrepareAt >= 250) runPendingPrepare();
+    return;
+  }
   if (state == BrowserState::WIFI_SELECTION || state == BrowserState::SEARCH_INPUT) return;
   if (InputReleaseGuard::consumeInitialRelease(mappedInput, MappedInputManager::Button::Back, backReleasePending)) {
     return;
@@ -371,18 +418,34 @@ void BookOrbitCatalogBrowserActivity::loop() {
     return;
   }
 
+  if (state == BrowserState::BULK_REPLACE) {
+    // 取代未完成的下載? Back keeps the old job untouched; Confirm replaces it (finding #4).
+    if (mappedInput.wasReleased(MappedInputManager::Button::Back)) {
+      pendingScope = BookOrbitBulk::Scope{};
+      state = BrowserState::BROWSING;
+      requestUpdate();
+    } else if (mappedInput.wasReleased(MappedInputManager::Button::Confirm)) {
+      const BookOrbitBulk::Scope scope = std::move(pendingScope);
+      pendingScope = BookOrbitBulk::Scope{};
+      startBulk(scope);
+    }
+    return;
+  }
+
   if (state == BrowserState::BULK_CONFIRM || state == BrowserState::BULK_SUMMARY) {
     if (mappedInput.wasReleased(MappedInputManager::Button::Back)) {
-      state = BrowserState::BROWSING;  // the job stays on the card; 繼續下載 resumes it
+      releaseBulk();  // the job stays on the card; 繼續下載 resumes it
+      state = BrowserState::BROWSING;
       requestUpdate();
     } else if (mappedInput.wasReleased(MappedInputManager::Button::Confirm)) {
       if (state == BrowserState::BULK_CONFIRM && bulkPreflight.spaceOk && bulkPreflight.indexOk &&
           bulkPreflight.toDownload + bulkPreflight.summary.pending > 0) {
-        bulkStop = bulkLowBattery = bulkBackReleased = false;
+        bulkStop = bulkLowBattery = false;
         bulkMessage.clear();
         state = BrowserState::BULK_RUN;
         requestUpdate(true);
       } else {
+        releaseBulk();
         state = BrowserState::BROWSING;
         requestUpdate();
       }
@@ -392,7 +455,7 @@ void BookOrbitCatalogBrowserActivity::loop() {
 
   if (state == BrowserState::BULK_RUN) {
     // A Back released between two books pauses before the next one starts.
-    if (mappedInput.wasReleased(MappedInputManager::Button::Back)) bulkStop = bulkBackReleased = true;
+    if (mappedInput.wasReleased(MappedInputManager::Button::Back)) bulkStop = true;  // this release is consumed here
     bulkStepOnce();  // one book per loop turn; Back is also polled inside the transfer
     return;
   }
@@ -576,7 +639,8 @@ std::string ratingDisplayText(int ratingHalves) {
 void BookOrbitCatalogBrowserActivity::render(RenderLock&&) {
   renderer.clearScreen();
   if (state == BrowserState::BROWSING && isBookBrowse()) { renderLibrary(); return; }
-  if (state == BrowserState::BULK_CONFIRM || state == BrowserState::BULK_RUN || state == BrowserState::BULK_SUMMARY) {
+  if (state == BrowserState::BULK_CONFIRM || state == BrowserState::BULK_RUN || state == BrowserState::BULK_SUMMARY ||
+      state == BrowserState::BULK_REPLACE) {
     renderBulk();
     return;
   }
@@ -984,6 +1048,7 @@ void BookOrbitCatalogBrowserActivity::loadRoot() {
   std::vector<uint8_t>().swap(booksDownloaded);
   std::vector<BOClient::FacetEntry>().swap(facets);
   std::vector<BookOrbitLibrary::Entry>().swap(downloaded);
+  invalidateLocalOrder();  // idle buffer: rebuilt when the downloaded list is shown again
   currentPage = 0;
   currentPageHasNext = false;
   selectorIndex = 0;
@@ -1049,6 +1114,7 @@ void BookOrbitCatalogBrowserActivity::loadBooks(const int page) {
   std::vector<BOClient::Section>().swap(sections);
   std::vector<BOClient::FacetEntry>().swap(facets);
   std::vector<BookOrbitLibrary::Entry>().swap(downloaded);
+  invalidateLocalOrder();  // idle buffer: rebuilt when the downloaded list is shown again
   markDownloadedBooks();
   coverAttempts.assign(books.size(), 0);
   browseIdleAt = millis();
@@ -1071,7 +1137,7 @@ bool BookOrbitCatalogBrowserActivity::loadSnapshotPage(const BOClient::BookQuery
   }
   const std::string key = std::string("\x01") + request.searchText;
   if (snapshotOrderKey != key) {
-    std::vector<uint16_t>().swap(snapshotOrder);
+    snapshotOrder.release();
     if (!snapshot->ordered(request.searchText, snapshotOrder)) return false;
     snapshotOrderKey = key;
   }
@@ -1147,17 +1213,29 @@ void BookOrbitCatalogBrowserActivity::loadFacets(const int page) {
 }
 
 void BookOrbitCatalogBrowserActivity::reloadLocalOrder() {
-  std::vector<uint16_t>().swap(localOrder);
+  localOrder.release();
+  localOrderStale = false;
   bool degraded = false;
-  if (library) library->ordered(localSort, localSearch, localOrder, &degraded);
+  if (library && !library->ordered(localSort, localSearch, localOrder, &degraded) && library->count() > 0) {
+    // No memory (or no readable index) for the order: say so instead of "no downloaded books".
+    listNotice = tr(STR_BO_MEMORY_ERROR);
+    localOrderStale = true;
+  }
   if (degraded) LOG_ERR("BOCatalog", "Downloaded books shown in index order (no sort memory)");
+}
+
+// Any index change can move records (a replacement rewrites the index), so ordinals taken
+// before it must never be read again (review: stale order).
+void BookOrbitCatalogBrowserActivity::invalidateLocalOrder() {
+  localOrder.release();
+  localOrderStale = true;
 }
 
 void BookOrbitCatalogBrowserActivity::loadDownloaded(const int page) {
   requestedPage = page;
   listKind = ListKind::DOWNLOADED;
   localBookCount = library ? library->count() : 0;
-  if (localOrder.empty()) reloadLocalOrder();
+  if (localOrderStale) reloadLocalOrder();
   const size_t pageSize = BOClient::PAGE_SIZE;
   const size_t first = static_cast<size_t>(page) * pageSize;
   std::vector<BookOrbitLibrary::Entry> rows;
@@ -1365,9 +1443,11 @@ void BookOrbitCatalogBrowserActivity::resolveLocalCopy() {
       linked.sizeBytes = static_cast<uint32_t>(std::min<uint64_t>(file.sizeBytes, UINT32_MAX));
       linked.downloadedAt = nowEpochSeconds();
       linked.series = detail.seriesName;
+      linked.contentVersion = file.contentVersion;
       linked.seriesIndex = detail.seriesIndex;
       linked.hashVerified = true;
       if (library->upsert(linked) == BookOrbitLibrary::Upsert::Ok) LOG_INF("BOCatalog", "Re-linked a verified local copy");
+      invalidateLocalOrder();
       detailLocalPath = path;
       return;
     }
@@ -1405,6 +1485,12 @@ void BookOrbitCatalogBrowserActivity::downloadFile(const int fileIndex) {
       requestUpdate();
       return;
     }
+  }
+  // Finding #8: decided before any file moves. The original EPUB and its state stay as they are.
+  bool keepState = false;
+  if (readingStateBlocks(file, dest, keepState)) {
+    requestUpdate();
+    return;
   }
 
   state = BrowserState::DOWNLOADING;
@@ -1448,7 +1534,9 @@ void BookOrbitCatalogBrowserActivity::downloadFile(const int fileIndex) {
   }
 
   if (result == BOClient::OK) {
-    clearBookCache(dest);
+    // No reading state is tied to `dest` here (checked above), so only rebuildable caches go; with
+    // keepState the verified bytes are the ones the state was made from, so the cache stays.
+    if (!keepState) clearBookCache(dest);
     BookOrbitLibrary::Entry entry;
     entry.bookId = detail.id;
     entry.fileId = file.id;
@@ -1460,10 +1548,11 @@ void BookOrbitCatalogBrowserActivity::downloadFile(const int fileIndex) {
     entry.downloadedAt = nowEpochSeconds();
     entry.series = detail.seriesName;
     entry.seriesIndex = detail.seriesIndex;
+    entry.contentVersion = file.contentVersion;
     entry.hashVerified = verify.hashChecked;
     if (library->upsert(entry) != BookOrbitLibrary::Upsert::Ok) LOG_ERR("BOCatalog", "Downloaded, but could not index the book");
     detailLocalPath = dest;
-    std::vector<uint16_t>().swap(localOrder);  // the downloaded view re-sorts with this book
+    invalidateLocalOrder();  // the downloaded view re-sorts with this book
     buildDetailRows();
     detailSelectorIndex = 0;  // 開啟閱讀
   } else {
@@ -1475,10 +1564,27 @@ void BookOrbitCatalogBrowserActivity::downloadFile(const int fileIndex) {
       offline = true;
       buildDetailRows();
     }
-    consumeBack = cancelDownload;
+    if (cancelDownload) consumeBackIfHeld();
   }
   state = BrowserState::DETAIL;
   requestUpdate();
+}
+
+bool BookOrbitCatalogBrowserActivity::readingStateBlocks(const BOClient::BookFile& file, const std::string& dest,
+                                                         bool& keepState) {
+  keepState = false;
+  const auto probe = BookOrbitLocalState::probe(dest, APP_STATE.deferredProgress.forBook(dest));
+  if (!probe.any()) return false;
+  // State whose file is gone may be inherited only by bytes proved identical to the indexed copy.
+  BookOrbitLibrary::Entry e;
+  if (!Storage.exists(dest.c_str()) && !file.fileHash.empty() && library && library->find(detail.id, e) &&
+      e.path == dest && e.fileHash == file.fileHash) {
+    keepState = true;
+    return false;
+  }
+  LOG_INF("BOCatalog", "Local reading state is tied to this path; not replacing the book");
+  detailError = tr(STR_BO_LOCAL_STATE_KEPT);
+  return true;
 }
 
 void BookOrbitCatalogBrowserActivity::openLocalBook(const std::string& path) {
@@ -1576,6 +1682,15 @@ void BookOrbitCatalogBrowserActivity::applyChoice() {
 void BookOrbitCatalogBrowserActivity::returnFromDetail() {
   detailError.clear();
   localBookCount = library ? library->count() : 0;
+  if (listKind == ListKind::DOWNLOADED && localOrderStale) {
+    // The index changed while the detail was open: re-sort before any ordinal is read again.
+    const int savedIndex = selectorIndex;
+    loadDownloaded(currentPage);
+    selectorIndex = std::max(0, std::min(savedIndex, static_cast<int>(displayCount()) - 1));
+    detailChanged = false;
+    requestUpdate();
+    return;
+  }
   markDownloadedBooks();
   for (auto& book : books) if (book.id == detail.id) {
     book.readStatus = detail.readStatus;

@@ -905,6 +905,18 @@ TEST_F(BookOrbitCatalogClientTest, FetchBookDetailParsesNumericIdsAndOnlyAWellFo
   EXPECT_TRUE(detail.files[2].fileHash.empty());
 }
 
+TEST_F(BookOrbitCatalogClientTest, FetchBookDetailKeepsABoundedFileContentVersion) {
+  const std::string tooLong(Client::MAX_VERSION_CHARS + 1, 'v');
+  auto session = makeJsonSession({{200, R"({"id":7,"title":"Dune","files":[
+      {"id":70,"format":"epub","contentVersion":"2026-12-01T10:00:00.000Z"},
+      {"id":71,"format":"epub","contentVersion":")" + tooLong + R"("}]})"}});
+  Client::BookDetail detail;
+  ASSERT_EQ(session->fetchBookDetail("7", "dev1", detail), Client::OK);
+  ASSERT_EQ(detail.files.size(), 2u);
+  EXPECT_EQ(detail.files[0].contentVersion, "2026-12-01T10:00:00.000Z");
+  EXPECT_TRUE(detail.files[1].contentVersion.empty()) << "identity is never truncated";
+}
+
 // ---- fetchBookDetail --------------------------------------------------------------------------
 
 TEST_F(BookOrbitCatalogClientTest, FetchBookDetailFiltersToEpubOnlyCaseInsensitively) {

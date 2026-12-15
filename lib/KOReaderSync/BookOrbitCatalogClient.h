@@ -128,6 +128,9 @@ class BookOrbitCatalogClient {
     // Server's KOReader partial MD5 of the streamed bytes (32 lowercase hex), or empty when the
     // server did not send one. Used to verify a pre-existing local copy before linking it.
     std::string fileHash;
+    // Server's opaque contentVersion for this file (3.11.0), or empty when absent or longer than
+    // MAX_VERSION_CHARS. Recorded in the library index so a later bulk run can tell versions apart.
+    std::string contentVersion;
   };
 
   /** Full detail for one book (GET .../plugin/catalog/books/{id}). */
