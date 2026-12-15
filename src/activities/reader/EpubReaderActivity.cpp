@@ -1012,6 +1012,9 @@ void EpubReaderActivity::onReaderMenuConfirm(EpubReaderMenuActivity::MenuAction 
                                if (section) {
                                  cachedSpineIndex = currentSpineIndex;
                                  cachedChapterTotalPageCount = section->pageCount;
+                                 reflowVisibleOffset = section->pageHasText(section->currentPage).value_or(false)
+                                                           ? section->getVisibleTextOffsetForPage(section->currentPage)
+                                                           : std::nullopt;
                                  nextPageNumber = section->currentPage;
                                }
                                section.reset();
@@ -1124,6 +1127,9 @@ void EpubReaderActivity::applyOrientation(const uint8_t orientation) {
     if (section) {
       cachedSpineIndex = currentSpineIndex;
       cachedChapterTotalPageCount = section->pageCount;
+      reflowVisibleOffset = section->pageHasText(section->currentPage).value_or(false)
+                                ? section->getVisibleTextOffsetForPage(section->currentPage)
+                                : std::nullopt;
       nextPageNumber = section->currentPage;
     }
 
@@ -1158,6 +1164,9 @@ void EpubReaderActivity::toggleAutoPageTurn(const uint8_t selectedPageTurnOption
     if (section) {
       cachedSpineIndex = currentSpineIndex;
       cachedChapterTotalPageCount = section->pageCount;
+      reflowVisibleOffset = section->pageHasText(section->currentPage).value_or(false)
+                                ? section->getVisibleTextOffsetForPage(section->currentPage)
+                                : std::nullopt;
       nextPageNumber = section->currentPage;
     }
     section.reset();
@@ -1824,6 +1833,19 @@ bool EpubReaderActivity::applyDeferredReposition() {
   // Only remap when the chapter actually re-paginated (e.g. after a settings change). A plain
   // resume has identical pagination, so section->pageCount == cachedChapterTotalPageCount and
   // nothing moves.
+  const auto offset = reflowVisibleOffset;
+  reflowVisibleOffset.reset();
+  if (currentSpineIndex == cachedSpineIndex && offset) {
+    // Exact: the page of the new layout whose LUT range holds the old page's first text.
+    if (const auto page = section->getPageForVisibleTextOffset(*offset)) {
+      cachedChapterTotalPageCount = 0;
+      if (*page != section->currentPage) {
+        section->currentPage = *page;
+        return true;
+      }
+      return false;
+    }
+  }
   if (currentSpineIndex == cachedSpineIndex && section->pageCount != cachedChapterTotalPageCount) {
     const float progress = static_cast<float>(section->currentPage) / static_cast<float>(cachedChapterTotalPageCount);
     int newPage = static_cast<int>(progress * static_cast<float>(section->pageCount));
@@ -2563,6 +2585,14 @@ CrossPointPosition EpubReaderActivity::getCurrentPosition() const {
   if (paragraphIndex.has_value()) {
     localPos.paragraphIndex = *paragraphIndex;
     localPos.hasParagraphIndex = true;
+  }
+  // Same page-start anchor headless sync reads from the section file (ProgressSyncPosition).
+  if (section && currentPage >= 0 && currentPage < section->pageCount &&
+      section->pageHasText(static_cast<uint16_t>(currentPage)).value_or(false)) {
+    if (const auto offset = section->getVisibleTextOffsetForPage(static_cast<uint16_t>(currentPage))) {
+      localPos.visibleTextOffset = *offset;
+      localPos.hasVisibleTextOffset = true;
+    }
   }
   return localPos;
 }

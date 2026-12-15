@@ -44,6 +44,9 @@ class EpubReaderActivity final : public Activity {
   bool imageResidueCleanupPending = false;
   int cachedSpineIndex = 0;
   int cachedChapterTotalPageCount = 0;
+  // Page-start visible-text offset captured before a reflow (settings/orientation), so the new
+  // layout reopens on the page showing the same text. Repositioning never stamps a new reading time.
+  std::optional<uint32_t> reflowVisibleOffset;
   unsigned long lastPageTurnTime = 0UL;
   unsigned long pageTurnDuration = 0UL;
   // Reading-stats timing: entirely no-op when !SETTINGS.shouldTrackReadingStats() -- see
