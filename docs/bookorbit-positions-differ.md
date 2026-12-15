@@ -18,12 +18,18 @@ short "Jump" (跳轉) so it fits the value column; the question on screen offers
 Only when BookOrbit holds a **newer** reading event for the open book than this device
 (the existing origin-time rules decide that, unchanged) and that event is at **another place**.
 "Ahead" and "behind" are measured in this device's own layout: the chapter first, then the page
-within the chapter once it is laid out (chapter fractions when the saved page is from an older
-layout). Percentages and times never decide the direction.
+within the chapter once it is laid out. When the saved page count differs from the finished
+layout (a count estimated while the chapter was still being laid out, or an older layout), the
+local page is placed through the page start the reader recorded for that very event
+(`page_start.bin`, layout-independent); only without one are the chapter fractions compared.
+Percentages and times never decide the direction.
 
 Not affected, as before:
 
 - This device has no position for the book: BookOrbit's position is simply resumed.
+- The local position is another known account's reading event (account switched on this
+  device): it is held for that account and the configured account's position is applied, as
+  before. Another account's place never keeps out or asks about this account's position.
 - A BookOrbit web reset: always applied.
 - The same event (equal time), our own push echoed back, the same page: the existing echo, tie
   and same-page rules apply.
@@ -48,6 +54,8 @@ The 3.11.0 wire format is unchanged: no new request, field or endpoint.
   - Stay here: kept, as above.
   - Back: no answer. Nothing changes and BookOrbit's position stays staged; the next open asks
     again. The reader asks at most once per open.
+  - A page turned before the question appears or is answered is a newer local event: the
+    question is withdrawn (an answer then changes nothing) and the page is pushed normally.
 
 ## Triggers
 
@@ -58,6 +66,19 @@ The 3.11.0 wire format is unchanged: no new request, field or endpoint.
 | Manual "Sync now" | applied | "Kept your place" + direction | asked on the sync screen |
 
 No prompt is ever shown on close, sleep or timer wakes.
+
+Manual "Sync now" reports what actually happened on this device:
+
+- "Progress applied" only when progress.bin now holds BookOrbit's position.
+- When BookOrbit's position is in the chapter this device is on but that chapter is not laid out
+  here (incomplete or outdated layout), nothing can be compared or applied from the sync screen:
+  it shows "Not applied yet / Decided when you open the book" (尚未套用 / 開啟這本書時再決定) and
+  the position stays staged; the reader lays the chapter out on open and then follows the
+  setting (Jump, Ask, Stay). After answering Jump in that state it shows "Not applied yet /
+  Applied when you open the book" (開啟這本書時套用), and the open applies it without asking again.
+- An answer that cannot be saved is reported ("Could not save your choice" / 無法儲存你的選擇):
+  Stay then changed nothing (still staged, asked again); Jump still applies if this session
+  reaches the book, otherwise it is asked again.
 
 ## How a kept event is re-evaluated (no lock-out)
 

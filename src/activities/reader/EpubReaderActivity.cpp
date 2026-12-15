@@ -418,6 +418,9 @@ void EpubReaderActivity::armPositionChoice() {
 void EpubReaderActivity::openPositionChoice() {
   positionChoiceShown = true;
   positionChoicePending = false;
+  // A page turned since the question was armed is on disk first, so pendingChoice() sees the
+  // newer local event and the stale question is not shown.
+  flushPendingProgress();
   ProgressSyncDeferred::PositionChoice choice;
   // A page turned since (a newer local event) or a newer staged event cleared the question.
   if (!ProgressSyncDeferred::pendingChoice(epub->getPath(), choice)) return;
@@ -432,7 +435,9 @@ void EpubReaderActivity::openPositionChoice() {
         // A page turned before the question is a newer local event: on disk first, so the apply
         // below sees it and never jumps over it.
         flushPendingProgress();
-        if (!ProgressSyncDeferred::answer(epub->getPath(), jump)) {
+        // NotSaved: Jump still applies this session; Stay changed nothing (logged, still staged).
+        if (ProgressSyncDeferred::answer(epub->getPath(), jump) == ProgressSyncDeferred::AnswerResult::NotAwaiting ||
+            !APP_STATE.deferredProgress.userChoseJump) {
           requestUpdate();
           return;
         }

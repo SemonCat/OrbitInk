@@ -57,9 +57,12 @@ struct PositionChoice {
 bool pendingChoice(const std::string& path, PositionChoice& out);
 
 // The reader's answer to pendingChoice(). Jump: remembered with the staged event, which the next
-// apply then moves to (once its chapter is laid out). Stay: kept as above, answered. False when
-// nothing is awaiting an answer for this book any more, or the answer could not be saved.
-bool answer(const std::string& path, bool jump);
+// apply then moves to (once its chapter is laid out). Stay: kept as above, answered.
+//   NotAwaiting: nothing awaits an answer for this book any more (nothing changed).
+//   NotSaved: Jump is remembered for this session only (state.json not written); Stay changed
+//             nothing (the handoff stays staged and the question is still open).
+enum class AnswerResult : uint8_t { NotAwaiting, Saved, NotSaved };
+AnswerResult answer(const std::string& path, bool jump);
 
 // Direction of the last Kept result (for the manual sync message).
 PositionDifferencePolicy::Direction lastKeptDirection();

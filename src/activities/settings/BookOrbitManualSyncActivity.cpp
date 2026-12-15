@@ -46,18 +46,32 @@ void BookOrbitManualSyncActivity::askPositionChoice() {
   startActivityForResult(std::make_unique<PositionChoiceActivity>(renderer, mappedInput, choice),
                          [this](const ActivityResult& answer) {
                            using Result = BookOrbitAutoSync::SyncNowResult;
+                           using ProgressSyncDeferred::AnswerResult;
+                           const std::string& path = APP_STATE.openEpubPath;
                            if (answer.isCancelled) {
                              choiceDismissed = true;
+                           } else if (!std::get<PositionChoiceResult>(answer.data).jump) {
+                             const auto saved = ProgressSyncDeferred::answer(path, false);
+                             result = saved == AnswerResult::Saved      ? Result::KEPT_LOCAL
+                                      : saved == AnswerResult::NotSaved ? Result::CHOICE_SAVE_FAILED
+                                                                        : Result::LOCAL_LOAD_FAILED;
                            } else {
-                             const bool jump = std::get<PositionChoiceResult>(answer.data).jump;
-                             if (!ProgressSyncDeferred::answer(APP_STATE.openEpubPath, jump)) {
+                             const auto saved = ProgressSyncDeferred::answer(path, true);
+                             DeferredProgress pending;
+                             if (saved == AnswerResult::NotAwaiting) {
                                result = Result::LOCAL_LOAD_FAILED;
-                             } else if (!jump) {
-                               result = Result::KEPT_LOCAL;
+                             } else if (ProgressSyncDeferred::applyForBook(path, renderer)) {
+                               result = Result::PULLED;  // progress.bin now holds BookOrbit's position
+                             } else if (ProgressSyncDeferred::lastApplyResult() ==
+                                        ProgressSyncDeferred::ApplyResult::SamePosition) {
+                               result = Result::ALREADY_SYNCED;
+                             } else if (ProgressSyncDeferred::pendingForBook(path, pending)) {
+                               // Not applied here (its chapter is not laid out): applied at the next
+                               // open -- unless the answer could not be saved, which is said so.
+                               result = saved == AnswerResult::Saved ? Result::PULL_PENDING
+                                                                     : Result::CHOICE_SAVE_FAILED;
                              } else {
-                               // Applied now, or left staged as the reader's choice for its open.
-                               ProgressSyncDeferred::applyForBook(APP_STATE.openEpubPath, renderer);
-                               result = Result::PULLED;
+                               result = Result::LOCAL_LOAD_FAILED;
                              }
                            }
                            refreshBookState();
@@ -133,6 +147,19 @@ void BookOrbitManualSyncActivity::render(RenderLock&&) {
                                         : tr(STR_BOOKORBIT_IS_BEHIND),
                                     true, EpdFontFamily::BOLD);
         }
+        break;
+      case Result::PULL_PENDING: {
+        DeferredProgress pending;
+        const bool chosen = ProgressSyncDeferred::pendingForBook(APP_STATE.openEpubPath, pending) &&
+                            pending.userChoseJump;
+        renderer.drawCenteredText(UI_10_FONT_ID, top, tr(STR_POSITION_PENDING), true, EpdFontFamily::BOLD);
+        renderer.drawCenteredText(UI_10_FONT_ID, top + height + 10,
+                                  chosen ? tr(STR_POSITION_PENDING_JUMP) : tr(STR_POSITION_PENDING_DECIDE));
+        break;
+      }
+      case Result::CHOICE_SAVE_FAILED:
+        renderer.drawCenteredText(UI_10_FONT_ID, top, tr(STR_SYNC_FAILED_MSG), true, EpdFontFamily::BOLD);
+        renderer.drawCenteredText(UI_10_FONT_ID, top + height + 10, tr(STR_POSITION_SAVE_FAILED));
         break;
       case Result::CHRONOLOGY_UNAVAILABLE:
         renderer.drawCenteredText(UI_10_FONT_ID, top, tr(STR_SYNC_FAILED_MSG), true, EpdFontFamily::BOLD);

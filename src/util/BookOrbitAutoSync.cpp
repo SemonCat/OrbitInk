@@ -840,22 +840,23 @@ SyncNowResult syncNow(const std::string& epubPath, GfxRenderer& renderer, std::s
   // "When positions differ" decides here as on every trigger; this screen reports Stay and asks
   // for Ask (BookOrbitManualSyncActivity), it never jumps past the settings.
   if (applyDeferred && !ProgressSyncDeferred::applyForBook(epubPath, renderer)) {
-    if (ProgressSyncDeferred::lastApplyResult() == ProgressSyncDeferred::ApplyResult::Kept) {
+    using ProgressSyncDeferred::ApplyResult;
+    const ApplyResult applied = ProgressSyncDeferred::lastApplyResult();
+    if (applied == ApplyResult::Kept || applied == ApplyResult::AwaitingChoice) {
       KOReaderAutoSync::recordProviderSuccess(true);
-      return SyncNowResult::KEPT_LOCAL;
-    }
-    if (ProgressSyncDeferred::lastApplyResult() == ProgressSyncDeferred::ApplyResult::AwaitingChoice) {
-      KOReaderAutoSync::recordProviderSuccess(true);
-      return SyncNowResult::CHOICE_NEEDED;
+      return applied == ApplyResult::Kept ? SyncNowResult::KEPT_LOCAL : SyncNowResult::CHOICE_NEEDED;
     }
     // The staged record was this event on its own page: nothing moved, and the record is now
     // remembered as equivalent. A success with nothing to change, never a load failure.
-    if (ProgressSyncDeferred::lastApplyResult() == ProgressSyncDeferred::ApplyResult::SamePosition) {
+    if (applied == ApplyResult::SamePosition) {
       KOReaderAutoSync::recordProviderSuccess(true);
       return SyncNowResult::ALREADY_SYNCED;
     }
+    // Still staged and unapplied (its chapter is not laid out here): never reported as applied.
     DeferredProgress pending;
     if (!ProgressSyncDeferred::pendingForBook(epubPath, pending)) return SyncNowResult::LOCAL_LOAD_FAILED;
+    KOReaderAutoSync::recordProviderSuccess(true);
+    return SyncNowResult::PULL_PENDING;
   }
   if (applyDeferred) {
     result = SyncNowResult::PULLED;

@@ -103,9 +103,13 @@ class Epub {
     if (pageStarts_.size() <= static_cast<size_t>(spineIndex)) pageStarts_.resize(spineIndex + 1);
     pageStarts_[spineIndex] = std::move(starts);
   }
+  // Page starts every Epub instance falls back to (code that opens its own Epub, e.g. the deferred
+  // apply); a test that sets it resets it.
+  inline static std::vector<std::vector<uint32_t>> defaultPageStarts;
   std::optional<uint16_t> pageForOffset(int spineIndex, uint32_t offset) const {
-    if (static_cast<size_t>(spineIndex) >= pageStarts_.size() || pageStarts_[spineIndex].empty()) return std::nullopt;
-    const auto& starts = pageStarts_[spineIndex];
+    const auto& all = pageStarts_.empty() ? defaultPageStarts : pageStarts_;
+    if (static_cast<size_t>(spineIndex) >= all.size() || all[spineIndex].empty()) return std::nullopt;
+    const auto& starts = all[spineIndex];
     uint16_t page = 0;
     for (size_t i = 0; i < starts.size() && starts[i] <= offset; ++i) {
       if (i == 0 || starts[i] > starts[page]) page = static_cast<uint16_t>(i);

@@ -26,6 +26,7 @@
 #include "LowBatteryGuardStub.h"
 #include "ProgressSyncDeferred.h"
 #include "ProgressSyncNetwork.h"
+#include "PageStartRecord.h"
 #include "ProgressSyncPosition.h"
 #include "BookOrbitSyncStateStore.h"
 
@@ -38,6 +39,7 @@ class SyncRepair : public testing::Test {
     HalStorage::resetTestFiles();
     APP_STATE = {};
     Epub::defaultCachedPages.reset();
+    Epub::defaultPageStarts.clear();
     Epub::compatibleLayout = true;
     Epub::partialLayout = false;
     WiFi = {};
@@ -1575,7 +1577,7 @@ TEST_F(PositionsDiffer, AskHoldsUnappliedOnEveryTriggerUntilTheReaderAnswers) {
   EXPECT_FLOAT_EQ(choice.remotePercentage, 0.5f);
   EXPECT_FLOAT_EQ(choice.localPercentage, 0.25f);  // page 1 of 2 in chapter 0 of 2 equal chapters
   // Jump: remembered with the event (also across a reboot) and applied.
-  ASSERT_TRUE(ProgressSyncDeferred::answer("/book.epub", true));
+  ASSERT_EQ(ProgressSyncDeferred::answer("/book.epub", true), ProgressSyncDeferred::AnswerResult::Saved);
   EXPECT_TRUE(APP_STATE.deferredProgress.userChoseJump);
   EXPECT_FALSE(ProgressSyncDeferred::pendingChoice("/book.epub", choice));
   EXPECT_EQ(ProgressSyncDeferred::readerSpine(book), 1);
@@ -1595,14 +1597,15 @@ TEST_F(PositionsDiffer, AskAnsweredStayKeepsAndBackLeavesItForTheNextOpen) {
   EXPECT_TRUE(APP_STATE.deferredProgress.valid());
   EXPECT_FALSE(APP_STATE.deferredProgress.userChoseJump);
   // Stay: kept, answered; no write.
-  ASSERT_TRUE(ProgressSyncDeferred::answer("/book.epub", false));
+  ASSERT_EQ(ProgressSyncDeferred::answer("/book.epub", false), ProgressSyncDeferred::AnswerResult::Saved);
   EXPECT_FALSE(APP_STATE.deferredProgress.valid());
   EXPECT_EQ(EpubReaderUtils::saves, 0);
   EXPECT_EQ(EpubReaderUtils::spine, 1);
   PositionDifferencePolicy::Kept kept;
   ASSERT_TRUE(BookOrbitSyncStateStore::loadKept("/cache", std::string(32, 'c'), std::string(32, 'a'), kept));
   EXPECT_TRUE(kept.answered);
-  EXPECT_FALSE(ProgressSyncDeferred::answer("/book.epub", true)) << "answered once; nothing left to answer";
+  EXPECT_EQ(ProgressSyncDeferred::answer("/book.epub", true), ProgressSyncDeferred::AnswerResult::NotAwaiting)
+      << "answered once; nothing left to answer";
 }
 
 TEST_F(PositionsDiffer, TheSameChapterIsDecidedByPageOnceMapped) {
@@ -1627,7 +1630,7 @@ TEST_F(PositionsDiffer, ANewerLocalTurnBeatsAWaitingQuestion) {
   EXPECT_FALSE(ProgressSyncDeferred::applyForBook("/book.epub", renderer));
   EXPECT_FALSE(APP_STATE.deferredProgress.valid()) << "the newer local event wins and is pushed normally";
   EXPECT_FALSE(ProgressSyncDeferred::pendingChoice("/book.epub", choice));
-  EXPECT_FALSE(ProgressSyncDeferred::answer("/book.epub", true));
+  EXPECT_EQ(ProgressSyncDeferred::answer("/book.epub", true), ProgressSyncDeferred::AnswerResult::NotAwaiting);
 }
 
 TEST_F(PositionsDiffer, NoLocalPlaceAWebResetAndTheSameEventIgnoreTheSettings) {
@@ -1679,8 +1682,26 @@ TEST(SyncReaderContract, PositionsDifferIsAskedOnlyInTheForegroundOncePerOpen) {
   EXPECT_EQ(sync.find("keptStillHolds(", syncNowAt), std::string::npos);
   const std::string reader = read("src/activities/reader/EpubReaderActivity.cpp");
   EXPECT_NE(reader.find("if (positionChoiceShown) return;  // once per open"), std::string::npos);
-  EXPECT_NE(reader.find("flushPendingProgress();\n        if (!ProgressSyncDeferred::answer("), std::string::npos)
+  const size_t flushAt = reader.find("flushPendingProgress();", reader.find("void EpubReaderActivity::openPositionChoice()"));
+  ASSERT_NE(flushAt, std::string::npos);
+  EXPECT_LT(flushAt, reader.find("ProgressSyncDeferred::answer(", reader.find("void EpubReaderActivity::openPositionChoice()")))
       << "a page turned before the answer is on disk before any jump";
+  // Manual sync reports PULLED only when progress.bin changed; a staged, unapplied position is
+  // PULL_PENDING (never "applied"), Stay/Ask are KEPT_LOCAL/CHOICE_NEEDED.
+  const size_t applyAt = sync.find("if (applyDeferred && !ProgressSyncDeferred::applyForBook(epubPath, renderer)) {");
+  ASSERT_NE(applyAt, std::string::npos);
+  const std::string unapplied = sync.substr(applyAt, sync.find("\n  }\n", applyAt) - applyAt);
+  EXPECT_EQ(unapplied.find("PULLED"), std::string::npos);
+  EXPECT_NE(unapplied.find("return SyncNowResult::PULL_PENDING;"), std::string::npos);
+  EXPECT_NE(unapplied.find("SyncNowResult::KEPT_LOCAL"), std::string::npos);
+  EXPECT_NE(unapplied.find("SyncNowResult::CHOICE_NEEDED"), std::string::npos);
+  const std::string manual = read("src/activities/settings/BookOrbitManualSyncActivity.cpp");
+  const size_t pulledAt = manual.find("result = Result::PULLED;");
+  ASSERT_NE(pulledAt, std::string::npos);
+  EXPECT_NE(manual.rfind("if (ProgressSyncDeferred::applyForBook(path, renderer)) {", pulledAt), std::string::npos)
+      << "after a Jump answer, PULLED only when the apply changed progress.bin";
+  EXPECT_NE(manual.find("Result::PULL_PENDING"), std::string::npos);
+  EXPECT_NE(manual.find("Result::CHOICE_SAVE_FAILED"), std::string::npos);
   const std::string prompt = read("src/activities/util/PositionChoiceActivity.cpp");
   EXPECT_NE(prompt.find("STR_POSITION_STAY, StrId::STR_POSITION_JUMP}"), std::string::npos);
   EXPECT_NE(prompt.find("options, 2, 0,"), std::string::npos) << "Stay preselected";
@@ -1693,4 +1714,128 @@ TEST(SyncReaderContract, PositionsDifferIsAskedOnlyInTheForegroundOncePerOpen) {
   EXPECT_EQ(prompt.find("finish();", prompt.find("popup.show(")), prompt.find("finish();", loopAt))
       << "finish() is called from the idle check only";
   EXPECT_NE(prompt.find("mappedInput.isPressed(button) || mappedInput.wasReleased(button)"), std::string::npos);
+}
+
+TEST_F(PositionsDiffer, TheSameChapterWithoutItsLayoutStaysStagedUnappliedAndUndecided) {
+  // Parent's manual-sync case: same chapter, incomplete/outdated layout. Nothing can be decided or
+  // applied here; the handoff stays for the reader (manual sync: PULL_PENDING, never "applied").
+  for (const uint8_t ask : {uint8_t{1}, uint8_t{2}}) {
+    SetUp();
+    SETTINGS.bookOrbitWhenAhead = ask;
+    SETTINGS.bookOrbitWhenBehind = ask;
+    localAt(1, 0, 20, 1800000000 - 600);
+    ASSERT_TRUE(ProgressSyncDeferred::stage(remote()));  // interior anchor in chapter 2 (spine 1)
+    Epub::defaultCachedPages = 20;
+    Epub::partialLayout = true;
+    EXPECT_FALSE(ProgressSyncDeferred::applyForBook("/book.epub", renderer));
+    EXPECT_EQ(ProgressSyncDeferred::lastApplyResult(), ProgressSyncDeferred::ApplyResult::NotApplied);
+    EXPECT_TRUE(APP_STATE.deferredProgress.valid());
+    EXPECT_EQ(EpubReaderUtils::saves, 0);
+    ProgressSyncDeferred::PositionChoice choice;
+    EXPECT_FALSE(ProgressSyncDeferred::pendingChoice("/book.epub", choice));
+    // Once laid out (the reader's open), the page decides: ahead of page 0 -> asked or kept.
+    Epub::partialLayout = false;
+    EXPECT_FALSE(ProgressSyncDeferred::applyForBook("/book.epub", renderer));
+    EXPECT_EQ(ProgressSyncDeferred::lastApplyResult(), ask == 1 ? ProgressSyncDeferred::ApplyResult::AwaitingChoice
+                                                                 : ProgressSyncDeferred::ApplyResult::Kept);
+    EXPECT_EQ(EpubReaderUtils::saves, 0);
+  }
+}
+
+TEST_F(PositionsDiffer, AnAnswerThatCannotBeSavedIsReportedAndChangesNothingItCannotKeep) {
+  SETTINGS.bookOrbitWhenAhead = 1;
+  localAt(0, 1, 2, 1800000000 - 600);
+  ASSERT_TRUE(ProgressSyncDeferred::stage(chapterStart(1)));
+  EXPECT_FALSE(ProgressSyncDeferred::applyForBook("/book.epub", renderer));
+  APP_STATE.saveWorks = false;
+  EXPECT_EQ(ProgressSyncDeferred::answer("/book.epub", false), ProgressSyncDeferred::AnswerResult::NotSaved);
+  EXPECT_TRUE(APP_STATE.deferredProgress.valid()) << "Stay not saved: still staged, nothing changed";
+  ProgressSyncDeferred::PositionChoice choice;
+  EXPECT_TRUE(ProgressSyncDeferred::pendingChoice("/book.epub", choice)) << "and still awaiting an answer";
+  EXPECT_EQ(ProgressSyncDeferred::answer("/book.epub", true), ProgressSyncDeferred::AnswerResult::NotSaved);
+  EXPECT_TRUE(APP_STATE.deferredProgress.userChoseJump) << "Jump still applies this session";
+  APP_STATE.saveWorks = true;
+  EXPECT_TRUE(ProgressSyncDeferred::applyForBook("/book.epub", renderer));
+  EXPECT_EQ(EpubReaderUtils::spine, 1);
+}
+
+// Review fe64733 P2-1: the local page was saved with an ESTIMATED count while its chapter was still
+// being laid out (page 1 of 2) and the remote maps into the finished layout (page 4 of 73). The page
+// start recorded for that very event places it at page 1 of the finished layout: BookOrbit is AHEAD
+// (Jump). The chapter fraction (1/2 against 4/73) would have called it behind; it is only the last
+// resort, when no recorded page start exists.
+TEST_F(PositionsDiffer, ASavedEstimateIsPlacedByItsRecordedPageStartNotByFraction) {
+  std::vector<uint32_t> starts(73);
+  for (uint32_t i = 0; i < 73; ++i) starts[i] = i;
+  Epub::defaultPageStarts = {{}, starts};
+  Epub::defaultCachedPages = 73;
+  const uint64_t localTs = 1800000000 - 600;
+  localAt(1, 1, 2, localTs);
+  ASSERT_TRUE(PageStartRecord::savePageStart("/cache", PageStartRecord::PageStart{1, 1, 2, localTs, 1}));
+  ASSERT_TRUE(ProgressSyncDeferred::stage(remote()));  // p[2]/text().1: offset 4 -> page 4 of 73
+  EXPECT_TRUE(ProgressSyncDeferred::applyForBook("/book.epub", renderer)) << "ahead: Jump (default)";
+  EXPECT_EQ(EpubReaderUtils::spine, 1);
+  EXPECT_EQ(EpubReaderUtils::page, 4);
+  EXPECT_EQ(EpubReaderUtils::pages, 73);
+
+  // The same saved place without a recorded page start: the fraction decides (behind -> Stay).
+  SetUp();
+  Epub::defaultPageStarts = {{}, starts};
+  Epub::defaultCachedPages = 73;
+  localAt(1, 1, 2, localTs);
+  ASSERT_TRUE(ProgressSyncDeferred::stage(remote()));
+  EXPECT_FALSE(ProgressSyncDeferred::applyForBook("/book.epub", renderer));
+  EXPECT_EQ(ProgressSyncDeferred::lastApplyResult(), ProgressSyncDeferred::ApplyResult::Kept);
+  EXPECT_EQ(EpubReaderUtils::saves, 0);
+
+  // Equal counts compare pages directly; the same page is "same" (applied as before, no choice).
+  SetUp();
+  Epub::defaultPageStarts = {{}, starts};
+  Epub::defaultCachedPages = 73;
+  SETTINGS.bookOrbitWhenAhead = 2;
+  SETTINGS.bookOrbitWhenBehind = 2;
+  localAt(1, 4, 73, localTs);
+  ASSERT_TRUE(ProgressSyncDeferred::stage(remote()));
+  EXPECT_TRUE(ProgressSyncDeferred::applyForBook("/book.epub", renderer)) << "same page: no direction to keep";
+  EXPECT_EQ(EpubReaderUtils::page, 4);
+}
+
+// Review fe64733 P2-2: progress.bin holds account A's reading event; the configured account B's newer
+// remote is behind it. A's place is not B's to keep or ask about: B's remote is applied as before
+// this setting existed, after A's event is held for A (never shown to or uploaded by B).
+TEST_F(PositionsDiffer, AnotherAccountsLocalPlaceNeverDecidesStayOrAsk) {
+  for (const uint8_t behind : {uint8_t{1}, uint8_t{2}}) {
+    SetUp();
+    SETTINGS.bookOrbitWhenBehind = behind;
+    localEventOfA(1800000000 - 600);
+    EpubReaderUtils::spine = 1;  // A read further, into chapter 2
+    ASSERT_TRUE(ProgressSyncDeferred::stage(chapterStart(0)));  // B's newer place: chapter 1
+    auto book = std::make_shared<Epub>("/book.epub", "/cache");
+    EXPECT_EQ(ProgressSyncDeferred::readerSpine(book), 0) << "the reader goes to B's place";
+    ProgressSyncDeferred::PositionChoice choice;
+    EXPECT_FALSE(ProgressSyncDeferred::pendingChoice("/book.epub", choice));
+    EXPECT_TRUE(ProgressSyncDeferred::applyForBook("/book.epub", renderer));
+    EXPECT_EQ(EpubReaderUtils::spine, 0);
+    EXPECT_EQ(BookOrbitSyncState::ownerHexOf(EpubReaderUtils::owner), std::string(32, 'c'));
+    BookOrbitSyncState::LocalSnapshot held;
+    ASSERT_TRUE(BookOrbitSyncStateStore::loadHeld("/cache", kAccountA, std::string(32, 'a'), held));
+    EXPECT_EQ(held.spine, 1) << "A's place is held for A";
+    EXPECT_FALSE(HalStorage::hasTestFile(kKeptFile));
+  }
+}
+
+// Below-threshold review note: a page turned after the question was armed makes the question stale.
+TEST_F(PositionsDiffer, ALateLocalTurnWithdrawsTheQuestionBeforeItIsShownOrAnswered) {
+  SETTINGS.bookOrbitWhenAhead = 1;
+  localAt(0, 0, 2, 1800000000 - 600);
+  ASSERT_TRUE(ProgressSyncDeferred::stage(chapterStart(1)));
+  EXPECT_FALSE(ProgressSyncDeferred::applyForBook("/book.epub", renderer));
+  EpubReaderUtils::timestamp = 1800000000 - 30;  // the reader turned a page (still older than BookOrbit)
+  EpubReaderUtils::page = 1;
+  ProgressSyncDeferred::PositionChoice choice;
+  EXPECT_FALSE(ProgressSyncDeferred::pendingChoice("/book.epub", choice)) << "not shown";
+  EXPECT_EQ(ProgressSyncDeferred::answer("/book.epub", false), ProgressSyncDeferred::AnswerResult::NotAwaiting);
+  EXPECT_EQ(ProgressSyncDeferred::answer("/book.epub", true), ProgressSyncDeferred::AnswerResult::NotAwaiting);
+  EXPECT_FALSE(APP_STATE.deferredProgress.userChoseJump);
+  EXPECT_FALSE(HalStorage::hasTestFile(kKeptFile)) << "nothing kept for a comparison that no longer holds";
 }

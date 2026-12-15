@@ -17,6 +17,7 @@
 #include "ProgressMapper.h"
 #include "BookOrbitSyncStateStore.h"
 #include "ProgressSyncNetwork.h"
+#include "PageStartRecord.h"
 #include "ProgressSyncPosition.h"
 #include "activities/reader/EpubReaderUtils.h"
 #include "components/UITheme.h"
@@ -139,6 +140,24 @@ struct Awaiting {
 Awaiting awaiting;
 Direction keptDirection = Direction::Unknown;
 
+// The local place is another known account's reading event (recorded with it or claimed by it):
+// not this account's to keep or ask about. Such an event is held for its own account before the
+// apply replaces it (holdBeforeReplace), exactly as before this setting existed.
+bool localOfAnotherAccount(const std::string& cachePath, const DeferredProgress& deferred, const int spine,
+                           const int page, const int pages, const uint64_t timestamp, const bool legacy,
+                           const ProgressRecord::Owner& owner) {
+  BookOrbitSyncState::LocalSnapshot local;
+  local.has = true;
+  local.timestamp = timestamp;
+  local.legacy = legacy;
+  local.spine = static_cast<uint16_t>(spine);
+  local.page = static_cast<uint16_t>(page);
+  local.pages = static_cast<uint16_t>(pages);
+  local.owner = owner;
+  const std::string eventOwner = BookOrbitSyncStateStore::eventOwner(cachePath, local);
+  return !eventOwner.empty() && eventOwner != deferred.owner;
+}
+
 float localPercentage(const std::shared_ptr<Epub>& epub, const int spine, const int page, const int pages) {
   const auto fraction = ProgressSyncPosition::chapterProgress({spine, page, pages}, epub->getSpineItemsCount());
   return fraction ? epub->calculateProgress(spine, *fraction) : 0.0f;
@@ -245,10 +264,13 @@ std::optional<int> readerSpine(const std::shared_ptr<Epub>& epub) {
     return std::nullopt;
   }
   if (!ownerMatches(deferred)) return std::nullopt;  // another or unknown account: keep, never apply
+  awaiting = {};  // decided afresh below with the current settings and local place
   int spine = 0, page = 0, pages = 0;
   uint64_t timestamp = 0;
   bool legacy = false;
-  const bool hadLocal = EpubReaderUtils::loadProgress(epub->getCachePath(), spine, page, pages, timestamp, legacy);
+  ProgressRecord::Owner localOwner;
+  const bool hadLocal =
+      EpubReaderUtils::loadProgress(epub->getCachePath(), spine, page, pages, timestamp, legacy, localOwner);
   if (hadLocal) {
     if (timestamp > deferred.timestamp) {
       persistClear();
@@ -263,7 +285,8 @@ std::optional<int> readerSpine(const std::shared_ptr<Epub>& epub) {
   // (Unknown) is laid out first and decided by page in applyForBook().
   const bool hasLocal = hadLocal && spine >= 0 && spine < epub->getSpineItemsCount() && page >= 0;
   if (deferred.provider == 2 &&
-      PositionDifferencePolicy::applies(hasLocal, deferred.bookOrbitReset, legacy, timestamp, deferred.timestamp)) {
+      PositionDifferencePolicy::applies(hasLocal, deferred.bookOrbitReset, legacy, timestamp, deferred.timestamp) &&
+      !localOfAnotherAccount(epub->getCachePath(), deferred, spine, page, pages, timestamp, legacy, localOwner)) {
     const Direction direction = PositionDifferencePolicy::byChapter(spine, target);
     switch (positionStep(deferred, direction)) {
       case Step::Keep:
@@ -290,11 +313,25 @@ ApplyResult lastApplyResult() { return lastApply; }
 PositionDifferencePolicy::Direction lastKeptDirection() { return keptDirection; }
 
 namespace {
+// The question is still the one asked: same staged event, and the local event it was compared
+// with is still the one in progress.bin (a page turned since is a newer local event: no question,
+// no answer -- it is pushed normally and the next apply drops the older staged remote).
 bool stillAwaiting(const std::string& path) {
   const DeferredProgress& deferred = APP_STATE.deferredProgress;
-  return awaiting.active && awaiting.path == path && deferred.provider == 2 && deferred.forBook(path) &&
-         ownerMatches(deferred) && deferred.timestamp == awaiting.timestamp && deferred.xpath == awaiting.xpath &&
-         !deferred.userChoseJump;
+  if (!awaiting.active || awaiting.path != path || deferred.provider != 2 || !deferred.forBook(path) ||
+      !ownerMatches(deferred) || deferred.timestamp != awaiting.timestamp || deferred.xpath != awaiting.xpath ||
+      deferred.userChoseJump) {
+    return false;
+  }
+  int spine = 0, page = 0, pages = 0;
+  uint64_t timestamp = 0;
+  bool legacy = false;
+  if (!EpubReaderUtils::loadProgress(awaiting.cachePath, spine, page, pages, timestamp, legacy) ||
+      timestamp != awaiting.localTimestamp || legacy != awaiting.localLegacy) {
+    awaiting = {};
+    return false;
+  }
+  return true;
 }
 }  // namespace
 
@@ -304,19 +341,22 @@ bool pendingChoice(const std::string& path, PositionChoice& out) {
   return true;
 }
 
-bool answer(const std::string& path, const bool jump) {
-  if (!stillAwaiting(path)) return false;
+AnswerResult answer(const std::string& path, const bool jump) {
+  if (!stillAwaiting(path)) return AnswerResult::NotAwaiting;
   if (!jump) {
     return keepStaged(APP_STATE.deferredProgress, awaiting.cachePath, awaiting.choice.direction, /*answered=*/true,
-                      awaiting.localTimestamp, awaiting.localLegacy);
+                      awaiting.localTimestamp, awaiting.localLegacy)
+               ? AnswerResult::Saved
+               : AnswerResult::NotSaved;
   }
   // Remembered with the event in memory at once (the reader applies it this session); persisted so
-  // a later apply after a reboot does not ask again. A failed save only means it would ask again.
+  // a later apply after a reboot does not ask again.
   APP_STATE.deferredProgress.userChoseJump = true;
-  if (!APP_STATE.saveToFile()) LOG_ERR("SyncDef", "Could not persist the Jump answer; applying it this session");
   awaiting = {};
   LOG_INF("SyncDef", "Reader chose to jump to BookOrbit's position");
-  return true;
+  if (APP_STATE.saveToFile()) return AnswerResult::Saved;
+  LOG_ERR("SyncDef", "Could not persist the Jump answer; it applies this session only");
+  return AnswerResult::NotSaved;
 }
 
 BookOrbitSyncStateStore::RestoreResult restoreHeldForCurrentAccount(const std::string& cachePath,
@@ -359,6 +399,9 @@ bool applyForBookImpl(const std::string& path, GfxRenderer& renderer) {
     LOG_INF("SyncDef", "Keeping deferred progress of another or unknown BookOrbit account unapplied");
     return false;
   }
+  // A question from an earlier call is only still open if this call asks it again (current
+  // settings, current local place); a call that cannot decide yet never leaves a stale one.
+  awaiting = {};
 
   // Headless timer pulls only stage raw progress and never reach this function. Once a renderer is
   // initialized, release retained glyph transients before EPUB/layout work; every caller has
@@ -408,7 +451,9 @@ bool applyForBookImpl(const std::string& path, GfxRenderer& renderer) {
   const bool positionPolicy =
       deferred.provider == 2 &&
       PositionDifferencePolicy::applies(hasLocal, deferred.bookOrbitReset, localLegacy, localTimestamp,
-                                        deferred.timestamp);
+                                        deferred.timestamp) &&
+      !localOfAnotherAccount(epub->getCachePath(), deferred, localSpine, localPage, localPages, localTimestamp,
+                             localLegacy, localOwner);
   const auto settle = [&](const Direction direction, const int remoteSpine) {
     switch (positionStep(deferred, direction)) {
       case Step::Keep:
@@ -463,11 +508,32 @@ bool applyForBookImpl(const std::string& path, GfxRenderer& renderer) {
     return false;
   }
 
-  if (positionPolicy && chapterDirection == Direction::Unknown &&
-      settle(PositionDifferencePolicy::byPage(localSpine, localPage, localPages, mapped->spineIndex,
-                                              mapped->pageNumber, mapped->totalPages),
-             mapped->spineIndex)) {
-    return false;
+  if (positionPolicy && chapterDirection == Direction::Unknown) {
+    // The local page in the layout the remote was just mapped into. A saved count that differs
+    // (an estimate saved while the chapter was still being laid out, or an older layout) is
+    // resolved through the page start the reader recorded for this very event, which does not
+    // depend on layout; the chapter fraction is only the last resort.
+    int localPageNow = localPage;
+    int localPagesNow = localPages;
+    if (mapped->spineIndex == localSpine && mapped->totalPages > 0 && localPages != mapped->totalPages) {
+      const auto start = PageStartRecord::loadPageStart(epub->getCachePath(), static_cast<uint16_t>(localSpine),
+                                                        static_cast<uint16_t>(localPage),
+                                                        static_cast<uint16_t>(localPages), localTimestamp);
+      if (start && (*start & PageStartRecord::NO_TEXT_FLAG) == 0 && renderSpec) {
+        Section localSection(epub, localSpine, renderer);
+        if (localSection.loadSectionFile(*renderSpec) && !localSection.isPartial()) {
+          if (const auto page = localSection.getPageForVisibleTextOffset(*start)) {
+            localPageNow = *page;
+            localPagesNow = mapped->totalPages;
+          }
+        }
+      }
+    }
+    if (settle(PositionDifferencePolicy::byPage(localSpine, localPageNow, localPagesNow, mapped->spineIndex,
+                                                mapped->pageNumber, mapped->totalPages),
+               mapped->spineIndex)) {
+      return false;
+    }
   }
 
   if (hasLocal && localTimestamp == deferred.timestamp) {
