@@ -1573,7 +1573,7 @@ void BookOrbitCatalogBrowserActivity::downloadFile(const int fileIndex) {
 bool BookOrbitCatalogBrowserActivity::readingStateBlocks(const BOClient::BookFile& file, const std::string& dest,
                                                          bool& keepState) {
   keepState = false;
-  const auto probe = BookOrbitLocalState::probe(dest, APP_STATE.deferredProgress.forBook(dest));
+  const auto probe = BookOrbitLocalState::probe(dest, APP_STATE.syncStateNamesPath(dest));
   if (!probe.any()) return false;
   // State whose file is gone may be inherited only by bytes proved identical to the indexed copy.
   BookOrbitLibrary::Entry e;

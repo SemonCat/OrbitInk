@@ -9,10 +9,15 @@
 //                                     /stats.bin          per-book reading stats
 //                                     /sync_position.json BookOrbit position-sync state
 //                                     /bosync_*           BookOrbit owner/edition sync records
-//                                                         (bosync_<owner>_<doc>.json,
-//                                                         bosync_claim.json, and their .tmp/.bak)
+//                                                         (bosync_<owner>_<doc>.json, incl. a
+//                                                         remembered equivalent remote;
+//                                                         bosync_claim.json; another account's
+//                                                         held reading event,
+//                                                         bosync_held_<owner>_<doc>.json; and
+//                                                         their .tmp/.bak)
 // and the bookmarks file by a path-derived name (/.crosspoint/bookmarks/<flat path>.json); the
-// deferred progress upload in CrossPointState also names a path. clearBookCache() removes that
+// deferred progress handoff and the standing reset marker in CrossPointState also name a path
+// (CrossPointState::syncStateNamesPath, passed in as `deferredPending`). clearBookCache() removes that
 // whole cache directory recursively, and new bytes at the same path would inherit the rest.
 //
 // So a download that would put DIFFERENT bytes at a path with any of this state is refused before
@@ -27,7 +32,7 @@ struct Probe {
   bool syncPosition = false;
   bool syncRecords = false;  // any bosync_* entry, whatever account or edition it names
   bool bookmarks = false;
-  bool deferred = false;  // an unsent progress upload names this path
+  bool deferred = false;  // a staged remote position or a standing reset marker names this path
   bool unknown = false;   // a probe failed: treated as state present
   bool any() const { return progress || stats || syncPosition || syncRecords || bookmarks || deferred || unknown; }
 };

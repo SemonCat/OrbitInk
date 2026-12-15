@@ -595,7 +595,14 @@ INSTANTIATE_TEST_SUITE_P(EveryKindOfState, ReplaceStateTest,
                          ::testing::Values("/progress.bin", "/stats.bin", "/sync_position.json", "bookmarks",
                                            "/progress.bin.bak",
                                            "/bosync_0123456789abcdef0123456789abcdef_fedcba9876543210fedcba9876543210.json",
-                                           "/bosync_claim.json", "/bosync_claim.json.tmp"));
+                                           "/bosync_claim.json", "/bosync_claim.json.tmp",
+                                           // Reader+sync integration: progress.bin's own atomic sidecar,
+                                           // and another account's held reading event (review #5) with
+                                           // its sidecars, each as the only state at the path.
+                                           "/progress.bin.tmp",
+                                           "/bosync_held_0123456789abcdef0123456789abcdef_fedcba9876543210fedcba9876543210.json",
+                                           "/bosync_held_0123456789abcdef0123456789abcdef_fedcba9876543210fedcba9876543210.json.tmp",
+                                           "/bosync_held_0123456789abcdef0123456789abcdef_fedcba9876543210fedcba9876543210.json.bak"));
 
 TEST_F(BulkTest, AnOlderCopyWithoutReadingStateIsReplacedAndOnlyItsRebuildableCacheCleared) {
   series(1);
@@ -1033,3 +1040,29 @@ TEST_F(JobSwitchTest, RepeatedFailedAndSuccessfulSwitchesStayWithinTwoGeneration
   expectUnrelatedUntouched();
 }
 }  // namespace
+
+// Reader+sync integration: when proved-identical bytes inherit the state, every sync-lane recovery
+// file survives byte for byte -- the owner-tagged progress record, the per-account sync record
+// (with its remembered equivalent remote), another account's held event and the claim.
+TEST_F(BulkTest, ProvedIdenticalBytesKeepOwnerTaggedProgressAndEveryHeldRecoveryFile) {
+  series(1);
+  auto l = lib();
+  const std::string path = dest(ports.books[0]);
+  ASSERT_EQ(l->upsert(indexed(ports.books[0], path, ports.books[0].content, "v")), BookOrbitLibrary::Upsert::Ok);
+  const std::string cache = BookOrbitLocalState::cachePathFor(path);
+  std::vector<uint8_t> owned(31, 0x5a);  // ProgressRecord::OWNED_SIZE: position, time, tag, owner
+  const std::vector<std::pair<std::string, std::vector<uint8_t>>> state = {
+      {cache + "/progress.bin", owned},
+      {cache + "/bosync_aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa_dddddddddddddddddddddddddddddddd.json", bytesOf("{equiv}")},
+      {cache + "/bosync_held_bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb_dddddddddddddddddddddddddddddddd.json", bytesOf("{held}")},
+      {cache + "/bosync_claim.json", bytesOf("{claim}")},
+  };
+  for (const auto& [name, bytes] : state) testStorage().files[name] = bytes;
+  auto j = job();
+  ASSERT_TRUE(j->create(seriesScope(), 1));
+  ASSERT_EQ(plan(*j, ports).status, PlanStatus::Complete);
+  EXPECT_EQ(runAll(*j, *l), StepStatus::Finished);
+  EXPECT_EQ(j->state(0), ItemState::Done);
+  EXPECT_TRUE(ports.clears.empty());
+  for (const auto& [name, bytes] : state) EXPECT_EQ(testStorage().files[name], bytes) << name;
+}

@@ -968,3 +968,32 @@ TEST(SyncRepairSource, BothSyncEntriesRestoreHeldEventsBeforeTheLocalReadAndNetw
     from = load + 1;
   }
 }
+
+// Reader+sync+library integration: a standing reset marker (its ACK still owed) names a path just
+// like a staged remote, so the library's replacement guard counts both as local reading state.
+TEST(SyncRepairSource, LibraryReplacementGuardsCountTheResetMarkerAndTheStagedRemote) {
+  const auto read = [](const char* path) {
+    std::ifstream file(std::string(REPO_ROOT) + path);
+    std::stringstream buffer;
+    buffer << file.rdbuf();
+    return buffer.str();
+  };
+  const std::string state = read("/src/CrossPointState.h");
+  const size_t helper = state.find("bool syncStateNamesPath(const std::string& path) const {");
+  ASSERT_NE(helper, std::string::npos);
+  const std::string body = state.substr(helper, state.find('}', helper) - helper);
+  EXPECT_NE(body.find("deferredProgress.forBook(path)"), std::string::npos);
+  EXPECT_NE(body.find("bookOrbitResetPath == path"), std::string::npos);
+  for (const char* caller : {"/src/activities/browser/BookOrbitCatalogBrowserActivity.cpp",
+                             "/src/activities/browser/BookOrbitLibraryPhase2.cpp"}) {
+    const std::string src = read(caller);
+    size_t at = 0, probes = 0;
+    while ((at = src.find("BookOrbitLocalState::probe(", at)) != std::string::npos) {
+      ++probes;
+      const std::string call = src.substr(at, src.find(';', at) - at);
+      EXPECT_NE(call.find("APP_STATE.syncStateNamesPath("), std::string::npos) << caller << ": " << call;
+      ++at;
+    }
+    EXPECT_GT(probes, 0u) << caller;
+  }
+}

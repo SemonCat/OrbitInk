@@ -343,7 +343,7 @@ class BookOrbitCatalogBrowserActivity::DevicePorts final : public BookOrbitBulk:
   }
 
   bool localStateAt(const std::string& path) override {
-    return BookOrbitLocalState::probe(path, APP_STATE.deferredProgress.forBook(path)).any();
+    return BookOrbitLocalState::probe(path, APP_STATE.syncStateNamesPath(path)).any();
   }
 
   bool freeBytes(uint64_t& out) override {

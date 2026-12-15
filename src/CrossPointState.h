@@ -31,6 +31,12 @@ class CrossPointState : public PersistableStore<CrossPointState> {
   uint64_t bookOrbitResetTimestamp = 0;
   bool bookOrbitResetAcknowledged = false;
   std::string bookOrbitResetOwner;  // BookOrbitOwnerId hex of the account that applied the reset; empty = pre-1215
+  // Sync state held here that names this EPUB path: an unsent/unapplied remote position, or a
+  // standing BookOrbit reset whose acknowledgement is still owed. BookOrbitLocalState::probe()
+  // counts it as local reading state, so a download never puts different bytes under it.
+  bool syncStateNamesPath(const std::string& path) const {
+    return deferredProgress.forBook(path) || (!bookOrbitResetPath.empty() && bookOrbitResetPath == path);
+  }
   uint16_t recentSleepImages[SLEEP_RECENT_COUNT] = {};  // circular buffer of recent wallpaper indices
   uint8_t recentSleepPos = 0;                           // next write slot
   uint8_t recentSleepFill = 0;                          // valid entries (0..SLEEP_RECENT_COUNT)

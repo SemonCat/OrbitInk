@@ -33,7 +33,7 @@ TEST_F(LocalStateTest, AFreshPathOrOnlyRebuildableCachesHoldNoState) {
 
 TEST_F(LocalStateTest, ProgressStatsSyncPositionAndTheirSidecarsAreState) {
   for (const char* name : {"/progress.bin", "/stats.bin", "/sync_position.json", "/progress.bin.bak",
-                           "/stats.bin.tmp", "/sync_position.json.bak"}) {
+                           "/progress.bin.tmp", "/stats.bin.tmp", "/sync_position.json.bak"}) {
     testStorage().reset();
     put(cache() + "/book.bin");
     put(cache() + name);
@@ -56,6 +56,9 @@ TEST_F(LocalStateTest, ABookOrbitSyncRecordAloneIsState) {
       "/bosync_claim.json",
       "/bosync_claim.json.tmp",
       "/bosync_ffffffffffffffffffffffffffffffff_00000000000000000000000000000000.json.bak",
+      // Reader+sync integration (review #5): another account's held reading event.
+      "/bosync_held_0123456789abcdef0123456789abcdef_fedcba9876543210fedcba9876543210.json",
+      "/bosync_held_0123456789abcdef0123456789abcdef_fedcba9876543210fedcba9876543210.json.tmp",
   };
   for (const char* name : records) {
     testStorage().reset();
