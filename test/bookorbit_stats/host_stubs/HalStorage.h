@@ -34,10 +34,24 @@ class Print {
   virtual size_t write(const uint8_t*, size_t) { return 0; }
 };
 
+// Thrown by the stub when a test's power-loss budget runs out: the operation that would have
+// been next never happens, and the in-memory card keeps exactly what was written before it.
+struct SimulatedPowerLoss {};
+
 // The whole in-memory filesystem, plus injectable failure switches so error paths are testable.
 struct TestStorageState {
   std::map<std::string, std::vector<uint8_t>> files;
   bool failWrites = false;     // every write() reports a short write
+  std::set<std::string> failWritePaths;  // write() to these exact paths reports a short write
+  // Power loss after this many more mutating operations (write, rename, remove, open-for-write);
+  // -1 = never. Each mutating call counts one.
+  long mutationsBeforePowerLoss = -1;
+  long mutations = 0;
+  void mutating() {
+    mutations++;
+    if (mutationsBeforePowerLoss == 0) throw SimulatedPowerLoss{};
+    if (mutationsBeforePowerLoss > 0) mutationsBeforePowerLoss--;
+  }
   bool failOpenWrite = false;  // openFileForWrite/open-for-write returns a closed handle
   bool failOpenRead = false;   // openFileForRead fails even though the file exists
   // Paths whose tri-state probe must report an I/O error rather than present/absent. This models
@@ -74,10 +88,17 @@ struct TestStorageState {
   // Fail directory enumeration after this many successfully returned entries. The directory
   // handle keeps an error bit so callers can distinguish this from clean end-of-directory.
   size_t failDirectoryReadAfter = SIZE_MAX;
+  // getSpace(): whether the card reports its free clusters, and what it reports.
+  bool spaceKnown = true;
+  uint64_t totalBytes = 32ull * 1024 * 1024 * 1024;
+  uint64_t freeBytes = 16ull * 1024 * 1024 * 1024;
 
   void reset() {
     files.clear();
     failWrites = false;
+    failWritePaths.clear();
+    mutationsBeforePowerLoss = -1;
+    mutations = 0;
     failOpenWrite = false;
     failOpenRead = false;
     failPathProbes.clear();
@@ -92,6 +113,9 @@ struct TestStorageState {
     directoriesKnown.clear();
     failOpenDir = false;
     failDirectoryReadAfter = SIZE_MAX;
+    spaceKnown = true;
+    totalBytes = 32ull * 1024 * 1024 * 1024;
+    freeBytes = 16ull * 1024 * 1024 * 1024;
   }
 };
 
@@ -183,7 +207,8 @@ class HalFile : public Print {
   }
 
   size_t write(const void* buf, size_t count) {
-    if (!open_ || !writable_ || testStorage().failWrites) return 0;
+    if (open_ && writable_) testStorage().mutating();
+    if (!open_ || !writable_ || testStorage().failWrites || testStorage().failWritePaths.count(path_) != 0) return 0;
     auto& bytes = testStorage().files[path_];
     if (pos_ + count > bytes.size()) bytes.resize(pos_ + count);
     memcpy(bytes.data() + pos_, buf, count);
@@ -224,6 +249,14 @@ class HalStorage {
   // The in-memory map has no real directories; recording the call is enough for the queue's
   // "make sure the stats directory exists" step, and lets open(path) below recognize an existing
   // but still-empty directory (see BookOrbitMigration.cpp's scan).
+  bool getSpace(uint64_t& total, uint64_t& free) {
+    total = free = 0;
+    if (!testStorage().spaceKnown) return false;
+    total = testStorage().totalBytes;
+    free = testStorage().freeBytes;
+    return true;
+  }
+
   bool ensureDirectoryExists(const char* path) {
     testStorage().directoriesEnsured.push_back(path);
     testStorage().directoriesKnown.insert(path);
@@ -245,12 +278,14 @@ class HalStorage {
   }
 
   bool remove(const char* path) {
+    testStorage().mutating();
     if (testStorage().failRemoves) return false;
     return testStorage().files.erase(path) != 0;
   }
 
   bool rename(const char* oldPath, const char* newPath) {
     auto& state = testStorage();
+    state.mutating();
     state.renameCount++;
     if (state.failRenames) return false;
     if (state.failRenameAt != 0 && state.renameCount == state.failRenameAt) return false;
@@ -264,6 +299,7 @@ class HalStorage {
 
   HalFile open(const char* path, oflag_t oflag) {
     const bool writable = (oflag & O_WRONLY) != 0;
+    if (writable) testStorage().mutating();
     if (writable && testStorage().failOpenWrite) return HalFile{};
     if (!writable && !exists(path)) return HalFile{};
     if (writable && !exists(path) && (oflag & O_CREAT) == 0) return HalFile{};
@@ -294,6 +330,7 @@ class HalStorage {
   }
 
   bool openFileForWrite(const char*, const std::string& path, HalFile& file) {
+    testStorage().mutating();
     if (testStorage().failOpenWrite) return false;
     file = HalFile{path, true, false};
     return true;

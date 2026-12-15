@@ -6,8 +6,11 @@
 #include <vector>
 
 #include "activities/Activity.h"
+#include "util/BookOrbitBulkDownload.h"
 #include "util/BookOrbitCatalogBrowserPolicy.h"
 #include "util/BookOrbitCatalogCache.h"
+#include "util/BookOrbitCatalogSnapshot.h"
+#include "util/BookOrbitDashboardCache.h"
 #include "util/BookOrbitLibraryStore.h"
 #include "util/BookOrbitCoverCache.h"
 #include "util/ButtonNavigator.h"
@@ -27,21 +30,27 @@
  * Exits while WiFi is up still reboot to defragment the heap (as before), but now to where the
  * user was going: the reader for 開啟閱讀, Home's 書庫 tile for Back.
  *
- * Deliberately does NOT implement (see docs/bookorbit-feature-matrix.md):
- *   - Dashboard scrollers, manifest/cursor bulk download.
+ * Phase 2 (docs/bookorbit-library.md): the downloaded view browses, sorts and searches the
+ * owner-scoped SD index offline; an optional catalog snapshot lists 僅有書目 books offline; books
+ * can be selected (or a whole series/collection/smart scope/list taken) for a resumable foreground
+ * bulk download with a storage preflight; and the Journal Home's dashboard cache is refreshed
+ * here, once online, without blocking navigation. Highlights/annotations are out of scope.
  */
 class BookOrbitCatalogBrowserActivity final : public Activity {
  public:
   enum class BrowserState { CHECK_WIFI, WIFI_SELECTION, LOADING, BROWSING, DETAIL, DOWNLOADING, ERROR, SEARCH_INPUT,
-                            OPTIONS, READ_STATUS, RATING, TOOLS };
+                            OPTIONS, READ_STATUS, RATING, TOOLS, BULK_CONFIRM, BULK_RUN, BULK_SUMMARY, DASHBOARD,
+                            BULK_REPLACE };
   // Settings: the original BookOrbit settings action (Back returns there). Home / HomeSearch: the
   // BookOrbit Home's library entry points (Back returns to Home's 書庫 tile).
   enum class EntryMode { Settings, Home, HomeSearch };
 
+  // `openBookId`: Home's dashboard shelf asks for one book's detail once the library is ready.
+  // Defined beside DevicePorts (BookOrbitLibraryPhase2.cpp), which members hold by unique_ptr.
   explicit BookOrbitCatalogBrowserActivity(GfxRenderer& renderer, MappedInputManager& mappedInput,
-                                           EntryMode entryMode = EntryMode::Settings)
-      : Activity("BookOrbitCatalogBrowser", renderer, mappedInput), buttonNavigator(), entryMode(entryMode) {}
+                                           EntryMode entryMode = EntryMode::Settings, std::string openBookId = {});
 
+  ~BookOrbitCatalogBrowserActivity() override;  // defined beside DevicePorts (BookOrbitLibraryPhase2.cpp)
   void onEnter() override;
   void onExit() override;
   void loop() override;
@@ -71,6 +80,7 @@ class BookOrbitCatalogBrowserActivity final : public Activity {
 
   ButtonNavigator buttonNavigator;
   EntryMode entryMode;
+  std::string pendingBookId;  // open this book's detail once the first list is ready
   BrowserState state = BrowserState::LOADING;
   ListKind listKind = ListKind::ROOT;
   FacetKind facetKind = FacetKind::NONE;
@@ -116,6 +126,85 @@ class BookOrbitCatalogBrowserActivity final : public Activity {
   // Non-empty while the shown list came from the offline cache: "YYYY/MM/DD" of when it was saved.
   std::string offlineSavedDate;
   bool pendingSearch = false;  // HomeSearch: open search once the root is ready
+
+  // ---- Phase 2 -------------------------------------------------------------------------------
+  enum class Tool : uint8_t {
+    View, Search, Options, Local, Locations, Parent, Retry, Exit, SelectMode, DownloadSelected, ClearSelection,
+    DownloadList, ResumeBulk, RetryBulk, DiscardBulk, Snapshot, Dashboard, RebuildIndex
+  };
+  std::vector<Tool> tools;  // rebuilt by openTools() for the current list
+  void buildTools();
+  const char* toolLabel(Tool tool, std::string& scratch) const;
+  void runTool(Tool tool);
+
+  // Downloaded view: offline sort/search over the SD index (ordinals, at most 8 KiB).
+  BookOrbitLibrary::Sort localSort = BookOrbitLibrary::Sort::Recent;
+  std::string localSearch;
+  BookOrbitBounded::OrdinalList localOrder;  // freed when another list is shown
+  bool localOrderStale = true;  // any index change invalidates ordinals (a replacement moves records)
+  std::vector<uint8_t> downloadedPresent;  // parallel to `downloaded`: the file is on the card
+  bool searchingLocal = false;
+  void reloadLocalOrder();
+  void invalidateLocalOrder();
+
+  // Offline catalog snapshot.
+  std::unique_ptr<BookOrbitCatalogSnapshot::Store> snapshot;
+  BookOrbitCatalogSnapshot::Status snapshotStatus;
+  BookOrbitBounded::OrdinalList snapshotOrder;
+  std::string snapshotOrderKey;  // search text snapshotOrder was built for
+  bool fromSnapshot = false;
+  bool loadSnapshotPage(const BookOrbitCatalogClient::BookQuery& request, BookOrbitCatalogClient::BookPage& out);
+  void refreshSnapshot();
+
+  // Selection and bulk download.
+  bool selecting = false;
+  std::vector<std::string> selectedIds;
+  bool isSelected(const std::string& id) const;
+  void toggleSelected(const std::string& id);
+  bool listHasBulkScope() const;
+  std::unique_ptr<BookOrbitBulk::Job> bulkJob;
+  BookOrbitBulk::Preflight bulkPreflight;
+  BookOrbitBulk::Summary bulkSummary;
+  std::string bulkMessage;
+  std::string bulkCurrentTitle;
+  bool bulkStop = false;
+  bool bulkLowBattery = false;
+  bool bulkLoadTried = false;
+  // What the tools list shows about this account's job without keeping it loaded (finding #2).
+  bool bulkJobPresent = false;
+  bool bulkJobResumable = false;
+  bool bulkPlanComplete = false;
+  BookOrbitBulk::Scope pendingScope;  // the new batch awaiting 取代 confirmation (finding #4)
+  void requestBulk(const BookOrbitBulk::Scope& scope);
+  void releaseBulk();  // frees the loaded job and runner when no run is active
+  // After an action stopped by Back: swallow that Back's release only if it has not happened yet.
+  void consumeBackIfHeld();
+  // Device services for the bulk runner and the snapshot refresh (network, SD, battery, Back).
+  class DevicePorts;
+  std::unique_ptr<DevicePorts> bulkPorts;
+  std::unique_ptr<BookOrbitBulk::Runner> bulkRunner;
+  bool bulkHasJob();
+  void startBulk(const BookOrbitBulk::Scope& scope);
+  void planAndConfirmBulk();
+  void bulkStepOnce();
+  void finishBulk(const std::string& message);
+  void renderBulk();
+
+  // Dashboard: refreshed once per online session after the first list, shown from tools.
+  std::unique_ptr<BookOrbitDashboard::Cache> dashboardCache;
+  BookOrbitDashboard::Data dashboardData;
+  bool dashboardTried = false;
+  uint8_t dashboardAttempts = 0;  // aborted refreshes are retried on the next idle, at most 3 times
+  struct DashboardRow {
+    std::string label;
+    std::string value;
+    int row = -1;  // BookOrbitDashboard::Row, or -1 for a summary line
+    size_t index = 0;
+  };
+  std::vector<DashboardRow> dashboardRows;
+  void maybeRefreshDashboard();
+  void openDashboard();
+  void openDashboardBook(const BookOrbitCatalogClient::DashboardBook& book);
 
   // Owner-scoped stores, created on entry when BookOrbit credentials exist (null otherwise).
   std::unique_ptr<BookOrbitLibrary::Store> library;
@@ -180,5 +269,13 @@ class BookOrbitCatalogBrowserActivity final : public Activity {
   void performSearch(const std::string& query);
   void reportSessionError(BookOrbitCatalogClient::Error error);
   void renderDetail(int pageWidth, int pageHeight);
+  // Also covers planning, BULK_RUN and the snapshot refresh (review finding #6): the
+  // low-battery guard, not the inactivity timer, ends a long run.
   bool preventAutoSleep() override { return true; }
+  bool pendingPrepare = false;  // finding #3: migration/rebuild runs after its status is drawn
+  unsigned long pendingPrepareAt = 0;
+  void runPendingPrepare();
+  // Finding #8: true (with detailError set) when downloading `file` to `dest` could lose or
+  // mis-apply local reading state; `keepState` when identical bytes may keep it.
+  bool readingStateBlocks(const BookOrbitCatalogClient::BookFile& file, const std::string& dest, bool& keepState);
 };

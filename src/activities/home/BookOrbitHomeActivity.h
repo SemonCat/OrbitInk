@@ -6,6 +6,7 @@
 #include "RecentBooksStore.h"
 #include "activities/Activity.h"
 #include "activities/ActivityManager.h"
+#include "util/BookOrbitLibraryStore.h"
 #include "util/ButtonNavigator.h"
 
 /**
@@ -43,6 +44,12 @@ class BookOrbitHomeActivity final : public Activity {
     RecentBook book;
     float percent = -1.0f;
     bool downloaded = false;  // a BookOrbit library copy for the current account
+    // Journal only: a book from the cached dashboard (continue elsewhere / next in series / want /
+    // recently added) filling a slot local books left free. book.path is set only when this
+    // account has the file; otherwise activating it opens the book's library detail.
+    bool remote = false;
+    std::string bookId;
+    const char* sourceLabel = nullptr;
   };
 
   const HomeMenuItem initialMenuItem;
@@ -55,6 +62,7 @@ class BookOrbitHomeActivity final : public Activity {
   bool firstRenderDone = false;
   bool coverPassDone = false;
   bool journal = false;
+  std::string stripSummary;  // Journal strip: goal / streak (cached dashboard) and local reading time
   // Journal cover boxes from the last layout, and whether a thumbnail generation was already
   // attempted for each shown slot (never retried within one Home visit).
   struct CoverBox {
@@ -84,6 +92,9 @@ class BookOrbitHomeActivity final : public Activity {
   void drawRow(const Shown& s, int x, int y, int w, int h, bool focused);
   void drawTile(const char* label, int x, int y, int w, int h, bool focused);
   void renderJournal();
+  // Journal: fills free slots from the cached dashboard (never the network) and builds the strip
+  // summary. `library` may be null (no account); `localIds` are the shown books' BookOrbit ids.
+  void loadDashboardShelf(BookOrbitLibrary::Store* library, const std::vector<std::string>& localIds);
   bool loadNextJournalCover();
   // Draws the slot's exact-box thumbnail centered in `box` when one exists, else a ruled placeholder.
   void drawJournalCover(int slot, int x, int y, int w, int h);

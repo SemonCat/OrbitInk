@@ -32,15 +32,19 @@
  * for this codebase's own host-testable KOSyncTransport abstraction and RAM ceiling, not a port of
  * either source's own implementation.
  *
- * Deliberately NOT implemented, because no verified field-level wire contract is usable from this
- * device (see docs/bookorbit-feature-matrix.md for the full per-item reasoning):
- *   - Dashboard scrollers (GET .../dashboard, .../dashboard/discover, .../dashboard/sections/:type)
- *     and bulk manifest download (GET .../manifest). Both routes and response shapes ARE now
- *     verified (gated behind Capabilities::hasCatalogDashboardSections /
- *     ::hasCatalogBulkManifest, which this client still never queries), but the aggregate dashboard
- *     response mixes three book lists with widget objects too large for this client's bounded-body
- *     accumulation strategy, and the manifest's cursor/restart contract needs a durable local
- *     checkpoint store this codebase does not yet have -- a prerequisite gap, not a contract gap.
+ * Phase 2 (BookOrbit 3.11.0 field shapes read from packages/types/src/koreader.ts and
+ * dto/koreader-catalog-query.dto.ts, clean-room as above):
+ *   - GET .../manifest: cursor-paged bulk enumeration with per-file size, contentVersion and
+ *     fileHash, streamed one item at a time (fetchManifest).
+ *   - GET .../dashboard?section=<type> for the widgets only (goal, streak, continue reading),
+ *     with every large list and widget dropped while streaming, and
+ *     GET .../dashboard/sections/:type for one book row at a time (fetchDashboard*).
+ *   Durable cursor checkpoints and dashboard caching live in src/util (BookOrbitBulkDownload,
+ *   BookOrbitDashboardCache); this client keeps no state between calls.
+ * Not implemented: .../dashboard/discover and the aggregate response's yearly heatmap, finished
+ * list and achievements, which the device does not show. Highlights and annotations are out of
+ * scope for this firmware: the dashboard's highlightOfTheDay is dropped unread while it streams,
+ * and no annotation or highlight endpoint is ever requested.
  *
  * Base URL: BookOrbitCredentialStore::getBaseUrl(), the same "/api/v1/koreader" base every other
  * BookOrbitSyncClient request uses -- catalog routes are additional endpoints on the same
@@ -67,6 +71,8 @@ class BookOrbitCatalogClient {
     BAD_REQUEST,  // server rejected the request shape (400/413/422)
     FILE_ERROR,   // local SD write/rename failure (download only)
     ABORTED,      // caller-provided AbortCallback returned true mid-transfer
+    FORBIDDEN,    // 403: this account may not see or fetch the resource (permission, not auth)
+    VERIFY_FAILED,  // download only: the fetched temp file failed the caller's size/hash check
   };
 
   static const char* errorString(Error error);
@@ -122,6 +128,9 @@ class BookOrbitCatalogClient {
     // Server's KOReader partial MD5 of the streamed bytes (32 lowercase hex), or empty when the
     // server did not send one. Used to verify a pre-existing local copy before linking it.
     std::string fileHash;
+    // Server's opaque contentVersion for this file (3.11.0), or empty when absent or longer than
+    // MAX_VERSION_CHARS. Recorded in the library index so a later bulk run can tell versions apart.
+    std::string contentVersion;
   };
 
   /** Full detail for one book (GET .../plugin/catalog/books/{id}). */
@@ -183,6 +192,92 @@ class BookOrbitCatalogClient {
   // of a page is kept up to the catalog DTO's own page-size maximum, because the next request asks
   // for the server's next page: dropping the tail of this one would make it unreachable.
   static constexpr int MAX_FACET_PAGE_ITEMS = 100;
+
+  /**
+   * GET .../plugin/catalog/manifest filters (KoreaderCatalogManifestQueryDto). Empty strings mean
+   * "no filter". `ids` (at most MAX_MANIFEST_IDS) selects exact books. The server binds a cursor to
+   * the user and the normalized filter, so a cursor is only ever sent back with the same query.
+   */
+  struct ManifestQuery {
+    std::string cursor;
+    std::vector<std::string> ids;  // numeric book ids
+    std::string searchText;
+    std::string readStatus;
+    std::string libraryId;
+    std::string collectionId;
+    std::string smartScopeId;
+    std::string author;
+    std::string seriesId;
+    std::string deviceId;
+    int size = MANIFEST_PAGE_SIZE;
+  };
+  static constexpr int MANIFEST_PAGE_SIZE = 20;
+  static constexpr size_t MAX_MANIFEST_IDS = 200;
+  static constexpr size_t MAX_CURSOR_CHARS = 512;  // the DTO's MaxLength
+  static constexpr size_t MAX_VERSION_CHARS = 39;  // fits BookOrbitLibrary::VERSION_BYTES with NUL
+
+  /** One EPUB file of a manifest book. sizeKnown/fileHash empty mean "no evidence". */
+  struct ManifestFile {
+    std::string id;
+    uint64_t sizeBytes = 0;
+    bool sizeKnown = false;
+    std::string contentVersion;  // opaque; empty when absent or too long to be identity
+    std::string fileHash;        // 32 lowercase hex, else empty
+    bool original = true;        // downloadVariant "original" (else a server-built variant)
+  };
+
+  struct ManifestBook {
+    std::string id;
+    std::string title;
+    std::string authors;
+    std::string seriesName;
+    std::string seriesIndex;
+    std::vector<ManifestFile> files;  // EPUB only, server order
+  };
+
+  struct ManifestPage {
+    std::vector<ManifestBook> items;
+    bool hasNext = false;
+    std::string nextCursor;
+    std::string manifestVersion;
+    bool restartRequired = false;  // the cursor contract changed: start the enumeration again
+  };
+
+  /** One book of a dashboard row (a KoreaderCatalogBookListItem subset). */
+  struct DashboardBook {
+    std::string id;
+    std::string title;
+    std::string authors;
+    std::string seriesName;
+    std::string seriesIndex;
+    std::string readStatus;
+    float progressPercent = -1.0f;
+    bool hasCover = false;
+  };
+  static constexpr size_t MAX_DASHBOARD_BOOKS = 6;
+
+  /** The widgets of GET .../dashboard (KoreaderCatalogDashboardResponse) this device shows. */
+  struct DashboardWidgets {
+    bool hasGoal = false;
+    int goalBooks = -1;  // -1 = no goal set
+    int completedBooks = 0;
+    int goalYear = 0;
+    bool hasStreak = false;
+    int currentStreak = 0;
+    int longestStreak = 0;
+    uint8_t lastSevenDays = 0;  // bit i = day i of the server's seven, oldest first
+    uint32_t totalBooks = 0;
+    std::vector<DashboardBook> continueReading;  // at most MAX_DASHBOARD_BOOKS
+  };
+
+  // The configurable dashboard rows (KOREADER_DASHBOARD_SECTION_TYPE) this device asks for.
+  static constexpr const char* SECTION_UP_NEXT = "up-next-in-series";
+  static constexpr const char* SECTION_RECENTLY_ADDED = "recently-added";
+  static constexpr const char* SECTION_WANT_TO_READ = "want-to-read";
+
+  // Verifies a fully fetched download temp file before it may replace anything. Returning false
+  // discards the temp file and fails the download with VERIFY_FAILED.
+  using TempVerifier = bool (*)(void* context, const std::string& tmpPath);
 
   /** Outcome of one fetch-to-file attempt, as reported by a FileFetcher (see below). */
   struct FetchOutcome {
@@ -303,10 +398,32 @@ class BookOrbitCatalogClient {
      * verified, so an interrupted download restarts from the beginning rather than risking a
      * silently-corrupt partial file being treated as valid (see docs/bookorbit-feature-matrix.md).
      * On any failure, destPath is left exactly as it was before the call (never partially
-     * overwritten) and all temporary files this call created are removed.
+     * overwritten) and all temporary files this call created are removed. When `verify` is set it
+     * runs on the complete temp file BEFORE any existing destination is staged aside; a false
+     * result discards the temp and returns VERIFY_FAILED, so an unverified body never replaces
+     * (or even moves) a file already on the card.
      */
     Error downloadFile(const std::string& fileId, const std::string& destPath,
-                       const ProgressCallback& progress = nullptr, bool* cancelFlag = nullptr);
+                       const ProgressCallback& progress = nullptr, bool* cancelFlag = nullptr,
+                       TempVerifier verify = nullptr, void* verifyContext = nullptr);
+
+    /**
+     * GET .../plugin/catalog/manifest, one page. Items stream one at a time; non-EPUB files are
+     * dropped. A 400 (cursor does not match the query) is BAD_REQUEST; restartRequired is
+     * reported in `out`, never acted on here.
+     */
+    Error fetchManifest(const ManifestQuery& query, ManifestPage& out, const AbortCallback& shouldAbort = nullptr);
+
+    /**
+     * GET .../plugin/catalog/dashboard?section=<sectionType>. Only the widgets and up to
+     * MAX_DASHBOARD_BOOKS continue-reading books are kept; every other list is dropped as it
+     * streams. Naming a section keeps the server from also building the legacy Discover row.
+     */
+    Error fetchDashboardWidgets(DashboardWidgets& out, const AbortCallback& shouldAbort = nullptr);
+
+    /** GET .../plugin/catalog/dashboard/sections/:type: one row, at most MAX_DASHBOARD_BOOKS. */
+    Error fetchDashboardSection(const char* sectionType, std::vector<DashboardBook>& out,
+                                const AbortCallback& shouldAbort = nullptr);
 
     int lastHttpCode() const { return lastHttpCode_; }
 

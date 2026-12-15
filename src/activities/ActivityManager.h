@@ -124,7 +124,8 @@ class ActivityManager {
   void goToBrowser();
   // BookOrbit library (BookOrbitCatalogBrowserActivity) entered from the BookOrbit Home; `search`
   // opens straight into search once the library root is available.
-  void goToBookOrbitLibrary(bool search = false);
+  // `bookId`: open that book's detail once the library is ready (Home's dashboard shelf).
+  void goToBookOrbitLibrary(bool search = false, const std::string& bookId = std::string());
   // Picker shown when OPDS servers are configured (File Transfer + OPDS Browser). When none are
   // configured, HomeActivity's Transfer & Sync row calls goToFileTransfer() directly instead --
   // see HomeActivity::onTransferAndSyncOpen.

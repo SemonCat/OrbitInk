@@ -40,6 +40,7 @@ Error categorizeStatus(const int httpCode) {
   if (httpCode == 404 || httpCode == 405 || httpCode == 501) return Error::UNSUPPORTED;
   if (httpCode == 400 || httpCode == 413 || httpCode == 422) return Error::BAD_REQUEST;
   if (httpCode == 401) return Error::AUTH_FAILED;
+  if (httpCode == 403) return Error::FORBIDDEN;
   return Error::SERVER_ERROR;
 }
 
@@ -307,6 +308,10 @@ const char* BookOrbitCatalogClient::errorString(Error error) {
       return "Could not save file to SD card";
     case ABORTED:
       return "Cancelled";
+    case FORBIDDEN:
+      return "Not allowed for this account";
+    case VERIFY_FAILED:
+      return "Downloaded file failed verification";
   }
   return "Unknown error";
 }
@@ -679,6 +684,9 @@ BookOrbitCatalogClient::Error BookOrbitCatalogClient::Session::fetchBookDetail(c
           if (const char* hash = fileEntry["fileHash"] | static_cast<const char*>(nullptr)) {
             if (isLowerHex32(hash)) file.fileHash = hash;
           }
+          if (const char* version = fileEntry["contentVersion"] | static_cast<const char*>(nullptr)) {
+            if (strlen(version) <= MAX_VERSION_CHARS) file.contentVersion = version;
+          }
           out.files.push_back(std::move(file));
         }
       }
@@ -836,7 +844,8 @@ BookOrbitCatalogClient::Error BookOrbitCatalogClient::Session::setRating(const s
 BookOrbitCatalogClient::Error BookOrbitCatalogClient::Session::downloadFile(const std::string& fileId,
                                                                             const std::string& destPath,
                                                                             const ProgressCallback& progress,
-                                                                            bool* cancelFlag) {
+                                                                            bool* cancelFlag, TempVerifier verify,
+                                                                            void* verifyContext) {
   lastHttpCode_ = 0;
   if (!fileFetcher_) {
     LOG_ERR("BOCatalog", "No file fetcher configured for this session");
@@ -943,6 +952,17 @@ BookOrbitCatalogClient::Error BookOrbitCatalogClient::Session::downloadFile(cons
     return result;
   }
 
+  // Verify the complete temp BEFORE anything at dest is touched: a body that fails the caller's
+  // size/hash evidence never moves, let alone replaces, the file already on the card.
+  if (verify && !verify(verifyContext, tmpPath)) {
+    LOG_ERR("BOCatalog", "Downloaded file failed verification; keeping the existing destination");
+    if (!discardOwnedDownloadTemp(tmpPath, markerPath)) {
+      LOG_ERR("BOCatalog", "Could not clean up a download that failed verification");
+    }
+    logOutcome("GET /plugin/catalog/files/:id/download", lastHttpCode_, VERIFY_FAILED);
+    return VERIFY_FAILED;
+  }
+
   // Promote tmp -> dest, staging any pre-existing file at dest aside as .bak first (same ordering
   // as BookOrbitStatsQueue::promoteReplacement, and for the same reason: at every instant at least
   // one of dest/.bak is a complete file, so a rename failure or power loss here never leaves this
@@ -981,4 +1001,275 @@ BookOrbitCatalogClient::Error BookOrbitCatalogClient::Session::downloadFile(cons
 
   logOutcome("GET /plugin/catalog/files/:id/download", lastHttpCode_, OK);
   return OK;
+}
+
+// ---- Phase 2: bulk manifest and dashboard -------------------------------------------------------
+
+namespace {
+
+constexpr size_t MAX_MANIFEST_PAGE_BODY = 8192;  // envelope + one streamed item
+constexpr size_t MAX_DASHBOARD_BODY = 6144;      // widgets + one streamed continue-reading item
+constexpr size_t MAX_SECTION_BODY = 4096;        // envelope + one streamed book
+constexpr const char* MANIFEST_DROPPED_KEYS[] = {"delivery",          "downloadUrl",
+                                                 "devicePath",        "formats",
+                                                 "selection",         "requestedVariant",
+                                                 "sourceMediaOverlayAvailable", "narrationPlaybackAvailable"};
+constexpr const char* DASHBOARD_DROPPED_KEYS[] = {
+    "sections",    "discover",    "section",     "browseCounts", "readingYear", "yearAgo",
+    "finishedThisYear", "achievements", "thumbnailUrl", "detailUrl", "formats", "addedAt",
+    "updatedAt",   "lastReadAt",  "username",    "displayName",  "note",        "chapterTitle",
+    "createdAt",   "finishedOn",  "seriesId",  "highlightOfTheDay"};
+constexpr const char* SECTION_DROPPED_KEYS[] = {"thumbnailUrl", "detailUrl", "formats",   "addedAt",
+                                                "updatedAt",    "lastReadAt", "finishedOn", "seriesId"};
+
+bool isDigitsId(const std::string& s) {
+  return !s.empty() && s.size() <= 20 && s.find_first_not_of("0123456789") == std::string::npos;
+}
+
+bool parseDashboardBook(const char* data, const size_t len, BookOrbitCatalogClient::DashboardBook& out,
+                        bool& invalid) {
+  JsonDocument item;
+  if (deserializeJson(item, data, len) || !item.is<JsonObjectConst>()) {
+    invalid = true;
+    return false;
+  }
+  const auto entry = item.as<JsonObjectConst>();
+  const std::string id = jsonId(entry["id"]);
+  const char* title = entry["title"] | static_cast<const char*>(nullptr);
+  if (id.empty() || !title) return false;
+  out = BookOrbitCatalogClient::DashboardBook{};
+  out.id = id;
+  out.title = boundedString(title, MAX_TITLE_CHARS);
+  if (entry["authors"].is<JsonArrayConst>()) out.authors = joinBoundedList(entry["authors"], MAX_AUTHORS_CHARS);
+  if (const char* series = entry["seriesName"] | static_cast<const char*>(nullptr)) {
+    out.seriesName = boundedString(series, MAX_SERIES_CHARS);
+    out.seriesIndex = seriesIndexText(entry["seriesIndex"]);
+  }
+  if (const char* rs = entry["readStatus"] | static_cast<const char*>(nullptr)) {
+    out.readStatus = boundedString(rs, MAX_STATUS_CHARS);
+  }
+  if (entry["progressPercentage"].is<float>()) {
+    const float pct = entry["progressPercentage"].as<float>();
+    if (pct >= 0.0f && pct <= 100.0f) out.progressPercent = pct;
+  }
+  out.hasCover = entry["hasCover"] | false;
+  return true;
+}
+
+}  // namespace
+
+BookOrbitCatalogClient::Error BookOrbitCatalogClient::Session::fetchManifest(const ManifestQuery& query,
+                                                                             ManifestPage& out,
+                                                                             const AbortCallback& shouldAbort) {
+  out = ManifestPage{};
+  lastHttpCode_ = 0;
+  if (!BOOKORBIT_STORE.hasCredentials()) return NO_CREDENTIALS;
+  if (query.cursor.size() > MAX_CURSOR_CHARS || query.ids.size() > MAX_MANIFEST_IDS || query.size < 1 ||
+      query.size > 200) {
+    return BAD_REQUEST;
+  }
+  std::string ids;
+  for (const auto& id : query.ids) {
+    if (!isDigitsId(id)) return BAD_REQUEST;
+    if (!ids.empty()) ids += ',';
+    ids += id;
+  }
+  char sizeBuf[12];
+  snprintf(sizeBuf, sizeof(sizeBuf), "%d", query.size);
+  // format=epub: this reader opens EPUB only, so the server never lists other books at all.
+  const std::string url = buildQueryUrl("/plugin/catalog/manifest", {{"size", sizeBuf},
+                                                                     {"format", "epub"},
+                                                                     {"cursor", query.cursor},
+                                                                     {"ids", ids},
+                                                                     {"q", query.searchText},
+                                                                     {"readStatus", query.readStatus},
+                                                                     {"libraryId", query.libraryId},
+                                                                     {"collectionId", query.collectionId},
+                                                                     {"smartScopeId", query.smartScopeId},
+                                                                     {"author", query.author},
+                                                                     {"seriesId", query.seriesId},
+                                                                     {"deviceId", query.deviceId}});
+  if (heapTooLowForRequest()) return LOW_MEMORY;
+  if (!transport_->begin(url)) return NETWORK_ERROR;
+  applyBookOrbitAuthHeaders(*transport_);
+
+  std::string body;
+  auto dropper = makeDropper(MANIFEST_DROPPED_KEYS, body, MAX_MANIFEST_PAGE_BODY);
+  bool invalidItem = false;
+  dropper.setItemSink([&](const char* data, size_t len) {
+    if (out.items.size() >= 200) return;
+    JsonDocument item;
+    if (deserializeJson(item, data, len) || !item.is<JsonObjectConst>()) {
+      invalidItem = true;
+      return;
+    }
+    const auto entry = item.as<JsonObjectConst>();
+    ManifestBook book;
+    book.id = jsonId(entry["id"]);
+    const char* title = entry["title"] | static_cast<const char*>(nullptr);
+    if (book.id.empty() || !title) return;
+    book.title = boundedString(title, MAX_TITLE_CHARS);
+    if (entry["authors"].is<JsonArrayConst>()) book.authors = joinBoundedList(entry["authors"], MAX_AUTHORS_CHARS);
+    if (const char* series = entry["seriesName"] | static_cast<const char*>(nullptr)) {
+      book.seriesName = boundedString(series, MAX_SERIES_CHARS);
+      book.seriesIndex = seriesIndexText(entry["seriesIndex"]);
+    }
+    for (JsonObjectConst f : entry["files"].as<JsonArrayConst>()) {
+      const char* format = f["format"] | static_cast<const char*>(nullptr);
+      ManifestFile file;
+      file.id = jsonId(f["id"]);
+      if (file.id.empty() || !format || !caseInsensitiveEquals(format, "epub")) continue;
+      if (f["sizeBytes"].is<uint64_t>()) {
+        file.sizeBytes = f["sizeBytes"].as<uint64_t>();
+        file.sizeKnown = true;
+      }
+      if (const char* version = f["contentVersion"] | static_cast<const char*>(nullptr)) {
+        if (strlen(version) <= MAX_VERSION_CHARS) file.contentVersion = version;
+      }
+      if (const char* hash = f["fileHash"] | static_cast<const char*>(nullptr)) {
+        if (isLowerHex32(hash)) file.fileHash = hash;
+      }
+      const char* variant = f["downloadVariant"] | "original";
+      file.original = strcmp(variant, "original") == 0;
+      book.files.push_back(std::move(file));
+    }
+    out.items.push_back(std::move(book));
+  });
+  const int httpCode = transport_->sendRequest(
+      "GET", nullptr, 0,
+      [&dropper](const uint8_t* data, size_t len) {
+        dropper.feed(data, len);
+        return true;
+      },
+      shouldAbort);
+  lastHttpCode_ = httpCode;
+  Error result = categorizeStatus(httpCode);
+  if (result == OK) {
+    JsonDocument doc;
+    const DeserializationError error = deserializeJson(doc, body.c_str());
+    if (error || invalidItem || dropper.truncated() || !doc["items"].is<JsonArrayConst>() ||
+        !doc["hasNext"].is<bool>()) {
+      result = JSON_ERROR;
+    } else {
+      out.hasNext = doc["hasNext"].as<bool>();
+      out.restartRequired = doc["restartRequired"] | false;
+      if (const char* cursor = doc["nextCursor"] | static_cast<const char*>(nullptr)) out.nextCursor = cursor;
+      if (const char* version = doc["manifestVersion"] | static_cast<const char*>(nullptr)) {
+        out.manifestVersion = boundedString(version, MAX_VERSION_CHARS);
+      }
+      // A next page needs a cursor that fits the request bound; anything else cannot be resumed.
+      if (out.hasNext && (out.nextCursor.empty() || out.nextCursor.size() > MAX_CURSOR_CHARS)) result = JSON_ERROR;
+    }
+  }
+  if (result != OK) out = ManifestPage{};
+  logOutcome("GET /plugin/catalog/manifest", httpCode, result);
+  return result;
+}
+
+BookOrbitCatalogClient::Error BookOrbitCatalogClient::Session::fetchDashboardWidgets(DashboardWidgets& out,
+                                                                                     const AbortCallback& shouldAbort) {
+  out = DashboardWidgets{};
+  lastHttpCode_ = 0;
+  if (!BOOKORBIT_STORE.hasCredentials()) return NO_CREDENTIALS;
+  const std::string url = buildQueryUrl("/plugin/catalog/dashboard", {{"section", SECTION_UP_NEXT}});
+  if (heapTooLowForRequest()) return LOW_MEMORY;
+  if (!transport_->begin(url)) return NETWORK_ERROR;
+  applyBookOrbitAuthHeaders(*transport_);
+  std::string body;
+  auto dropper = makeDropper(DASHBOARD_DROPPED_KEYS, body, MAX_DASHBOARD_BODY);
+  bool invalidItem = false;
+  dropper.setItemSink(
+      [&](const char* data, size_t len) {
+        DashboardBook book;
+        if (out.continueReading.size() < MAX_DASHBOARD_BOOKS && parseDashboardBook(data, len, book, invalidItem)) {
+          out.continueReading.push_back(std::move(book));
+        }
+      },
+      "continueReading");
+  const int httpCode = transport_->sendRequest(
+      "GET", nullptr, 0,
+      [&dropper](const uint8_t* data, size_t len) {
+        dropper.feed(data, len);
+        return true;
+      },
+      shouldAbort);
+  lastHttpCode_ = httpCode;
+  Error result = categorizeStatus(httpCode);
+  if (result == OK) {
+    JsonDocument doc;
+    const DeserializationError error = deserializeJson(doc, body.c_str());
+    if (error || invalidItem || dropper.truncated() || !doc.is<JsonObjectConst>()) {
+      result = JSON_ERROR;
+    } else {
+      out.totalBooks = doc["totalBooks"] | 0u;
+      const JsonVariantConst goal = doc["readingGoal"];
+      if (goal.is<JsonObjectConst>() && goal["completedBooks"].is<int>()) {
+        out.hasGoal = true;
+        out.goalBooks = goal["goalBooks"].is<int>() ? goal["goalBooks"].as<int>() : -1;
+        out.completedBooks = goal["completedBooks"].as<int>();
+        out.goalYear = goal["year"] | 0;
+      }
+      const JsonVariantConst streak = doc["readingStreak"];
+      if (streak.is<JsonObjectConst>() && streak["currentStreak"].is<int>()) {
+        out.hasStreak = true;
+        out.currentStreak = streak["currentStreak"].as<int>();
+        out.longestStreak = streak["longestStreak"] | 0;
+        int bit = 0;
+        for (JsonVariantConst day : streak["lastSevenDays"].as<JsonArrayConst>()) {
+          if (bit >= 7) break;
+          if (day.as<bool>()) out.lastSevenDays |= static_cast<uint8_t>(1u << bit);
+          bit++;
+        }
+      }
+    }
+  }
+  if (result != OK) out = DashboardWidgets{};
+  logOutcome("GET /plugin/catalog/dashboard", httpCode, result);
+  return result;
+}
+
+BookOrbitCatalogClient::Error BookOrbitCatalogClient::Session::fetchDashboardSection(
+    const char* sectionType, std::vector<DashboardBook>& out, const AbortCallback& shouldAbort) {
+  out.clear();
+  lastHttpCode_ = 0;
+  if (!BOOKORBIT_STORE.hasCredentials()) return NO_CREDENTIALS;
+  if (sectionType == nullptr || (strcmp(sectionType, SECTION_UP_NEXT) != 0 &&
+                                 strcmp(sectionType, SECTION_RECENTLY_ADDED) != 0 &&
+                                 strcmp(sectionType, SECTION_WANT_TO_READ) != 0)) {
+    return BAD_REQUEST;
+  }
+  const std::string url = BOOKORBIT_STORE.getBaseUrl() + "/plugin/catalog/dashboard/sections/" + sectionType;
+  if (heapTooLowForRequest()) return LOW_MEMORY;
+  if (!transport_->begin(url)) return NETWORK_ERROR;
+  applyBookOrbitAuthHeaders(*transport_);
+  std::string body;
+  auto dropper = makeDropper(SECTION_DROPPED_KEYS, body, MAX_SECTION_BODY);
+  bool invalidItem = false;
+  dropper.setItemSink(
+      [&](const char* data, size_t len) {
+        DashboardBook book;
+        if (out.size() < MAX_DASHBOARD_BOOKS && parseDashboardBook(data, len, book, invalidItem)) {
+          out.push_back(std::move(book));
+        }
+      },
+      "books");
+  const int httpCode = transport_->sendRequest(
+      "GET", nullptr, 0,
+      [&dropper](const uint8_t* data, size_t len) {
+        dropper.feed(data, len);
+        return true;
+      },
+      shouldAbort);
+  lastHttpCode_ = httpCode;
+  Error result = categorizeStatus(httpCode);
+  if (result == OK) {
+    JsonDocument doc;
+    const DeserializationError error = deserializeJson(doc, body.c_str());
+    if (error || invalidItem || dropper.truncated() || !doc["section"]["books"].is<JsonArrayConst>()) {
+      result = JSON_ERROR;
+    }
+  }
+  if (result != OK) out.clear();
+  logOutcome("GET /plugin/catalog/dashboard/sections/:type", httpCode, result);
+  return result;
 }
