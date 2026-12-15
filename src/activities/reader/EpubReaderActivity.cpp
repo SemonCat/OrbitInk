@@ -696,6 +696,7 @@ void EpubReaderActivity::loop() {
         onGoHome();
         return;
       case EndOfBookOptions::Action::LastPage:
+        readingNavigationPending = true;  // the user chose to go back to the last page
         currentSpineIndex = std::max(epub->getSpineItemsCount() - 1, 0);
         nextPageNumber = 0;
         pendingPageJump = std::numeric_limits<uint16_t>::max();
@@ -804,6 +805,7 @@ void EpubReaderActivity::loop() {
     if (nextTriggered) {
       onGoHome();
     } else {
+      readingNavigationPending = true;  // a page-back press from the end screen
       currentSpineIndex = epub->getSpineItemsCount() - 1;
       nextPageNumber = 0;
       pendingPageJump = std::numeric_limits<uint16_t>::max();
@@ -825,6 +827,8 @@ void EpubReaderActivity::loop() {
     // outgoing page's dwell has to be closed here or its time lands on whatever the skip
     // arrives at -- and, for stats, at that page's position rather than the one actually read.
     leaveCurrentPageForStats();
+    // A chapter skip is a deliberate navigation (a reading event once it lands), like a page turn.
+    readingNavigationPending = true;
 
     if (!nextTriggered && section && section->currentPage > 0) {
       section->currentPage = 0;
@@ -2493,6 +2497,9 @@ void EpubReaderActivity::restoreSavedPosition() {
   leaveCurrentPageForStats();
   if (footnoteDepth <= 0) return;
   footnoteDepth--;
+  // Page turns inside the footnote are not reading; returning to the origin must not carry their
+  // intent onto it (which would stamp the origin, or a first open's page 0, as a new event).
+  if (footnoteDepth == 0) readingNavigationPending = false;
   const auto& pos = savedPositions[footnoteDepth];
   LOG_DBG("ERS", "Restoring position [%d]: spine %d, page %d", footnoteDepth, pos.spineIndex, pos.pageNumber);
 

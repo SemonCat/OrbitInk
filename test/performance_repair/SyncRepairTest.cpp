@@ -1009,26 +1009,84 @@ TEST(SyncRepairSource, FirstOpenIsNotAnEventAndTheReturningRestartRunsTheOpenSyn
     buffer << file.rdbuf();
     return buffer.str();
   };
+  // Every needle must be present; a missing one fails instead of comparing npos.
+  const auto at = [](const std::string& text, const std::string& needle, const size_t from = 0) {
+    const size_t found = text.find(needle, from);
+    EXPECT_NE(found, std::string::npos) << "missing: " << needle;
+    return found;
+  };
+  const auto body = [&](const std::string& text, const std::string& signature) {
+    const size_t begin = at(text, signature);
+    if (begin == std::string::npos) return std::string();
+    return text.substr(begin, at(text, "\n}\n", begin) - begin);
+  };
   const std::string reader = read("/src/activities/reader/EpubReaderActivity.cpp");
   EXPECT_EQ(reader.find("if (!hadSavedProgress) readingNavigationPending = true;"), std::string::npos);
-  const size_t save = reader.find("bool EpubReaderActivity::saveProgress(int spineIndex, int currentPage, int pageCount) {");
-  ASSERT_NE(save, std::string::npos);
-  const std::string body = reader.substr(save, reader.find("\n}\n", save) - save);
-  EXPECT_LT(body.find("mayPersist(positionEstablished)"), body.find("EpubReaderUtils::saveProgress("));
+  const std::string save =
+      body(reader, "bool EpubReaderActivity::saveProgress(int spineIndex, int currentPage, int pageCount) {");
+  const size_t gate = at(save, "if (!ReadingPositionPolicy::mayPersist(positionEstablished)) return true;");
+  const size_t write = at(save, "EpubReaderUtils::saveProgress(");
+  EXPECT_LT(gate, write);
   size_t writers = 0;
-  for (size_t at = reader.find("EpubReaderUtils::saveProgress("); at != std::string::npos;
-       at = reader.find("EpubReaderUtils::saveProgress(", at + 1)) {
+  for (size_t w = reader.find("EpubReaderUtils::saveProgress("); w != std::string::npos;
+       w = reader.find("EpubReaderUtils::saveProgress(", w + 1)) {
     ++writers;
   }
   EXPECT_EQ(writers, 1u) << "a second direct progress.bin writer in the reader would bypass the gate";
+
   const std::string main = read("/src/main.cpp");
-  const size_t restart = main.find("void silentRestartToReaderWithSync() {");
-  ASSERT_NE(restart, std::string::npos);
-  const std::string fn = main.substr(restart, main.find("\n}\n", restart) - restart);
-  EXPECT_LT(fn.find("silentRestartTo(SILENT_REBOOT_TARGET_READER_OPEN_SYNC"), fn.find("syncBeforeEnteringReader"));
-  EXPECT_NE(fn.find("if (!deepSleepInProgress)"), std::string::npos);
+  const std::string restart = body(main, "void silentRestartToReaderWithSync() {");
+  const size_t reboot = at(restart, "silentRestartTo(SILENT_REBOOT_TARGET_READER_OPEN_SYNC");
+  const size_t notSleeping = at(restart, "if (!deepSleepInProgress) {");
+  const size_t queue = at(restart, "activityManager.syncBeforeEnteringReader(APP_STATE.openEpubPath);");
+  EXPECT_LT(reboot, notSleeping);
+  EXPECT_LT(notSleeping, queue);
+
   const std::string am = read("/src/activities/ActivityManager.cpp");
-  EXPECT_LT(am.find("if (!pendingReaderSyncPath.empty()) {"), am.find("currentActivity->onEnter();\n\n      // onEnter may request"));
+  const std::string queueFn = body(am, "void ActivityManager::syncBeforeEnteringReader(const std::string& path) {");
+  const size_t onlyReader = at(queueFn, "!pendingActivity || !pendingActivity->isReaderActivity()) return;");
+  const size_t queued = at(queueFn, "pendingReaderSyncPath = path;");
+  EXPECT_LT(onlyReader, queued);
+  // loop(): the old activity exits (where the restart queues the path), then the queued path is
+  // synced, then the reader enters.
+  const size_t exits = at(am, "exitActivity(lock);");
+  const size_t moved = at(am, "currentActivity = std::move(pendingActivity);", exits);
+  const size_t synced = at(am, "BookOrbitAutoSync::syncOnOpen(path, renderer);", moved);
+  const size_t enters = at(am, "currentActivity->onEnter();", synced);
+  EXPECT_LT(exits, moved);
+  EXPECT_LT(moved, synced);
+  EXPECT_LT(synced, enters);
+}
+
+// Review 0fe1934: chapter skip and the end-of-book returns are deliberate navigation (they set
+// the intent before moving); returning from a footnote drops the footnote's page-turn intent.
+TEST(SyncRepairSource, EveryDeliberateMoveSetsTheIntentAndFootnotesDoNotLeakIt) {
+  std::ifstream file(std::string(REPO_ROOT) + "/src/activities/reader/EpubReaderActivity.cpp");
+  std::stringstream buffer;
+  buffer << file.rdbuf();
+  const std::string src = buffer.str();
+  // The intent is set immediately before the move, in the same block.
+  for (const char* needle :
+       {"case EndOfBookOptions::Action::LastPage:\n        readingNavigationPending = true;  // the user chose to go "
+        "back to the last page\n        currentSpineIndex = std::max(epub->getSpineItemsCount() - 1, 0);",
+        "readingNavigationPending = true;  // a page-back press from the end screen\n      currentSpineIndex = "
+        "epub->getSpineItemsCount() - 1;"}) {
+    EXPECT_NE(src.find(needle), std::string::npos) << needle;
+  }
+  const size_t skip = src.find("if (longPress && SETTINGS.longPressButtonBehavior == SETTINGS.CHAPTER_SKIP) {");
+  ASSERT_NE(skip, std::string::npos);
+  const size_t intent = src.find("readingNavigationPending = true;", skip);
+  const size_t firstMove = src.find("section->currentPage = 0;", skip);
+  const size_t secondMove = src.find("currentSpineIndex++;", skip);
+  ASSERT_NE(intent, std::string::npos);
+  ASSERT_NE(firstMove, std::string::npos);
+  ASSERT_NE(secondMove, std::string::npos);
+  EXPECT_LT(intent, firstMove);
+  EXPECT_LT(intent, secondMove);
+  const size_t restore = src.find("void EpubReaderActivity::restoreSavedPosition() {");
+  ASSERT_NE(restore, std::string::npos);
+  const std::string restoreBody = src.substr(restore, src.find("\n}\n", restore) - restore);
+  EXPECT_NE(restoreBody.find("if (footnoteDepth == 0) readingNavigationPending = false;"), std::string::npos);
 }
 
 // Review 4ed173d: every Wi-Fi start in the firmware sits behind a successful
