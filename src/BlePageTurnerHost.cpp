@@ -140,12 +140,13 @@ bool saveConfig() {
 }
 
 bool setEnabled(const bool enabled) {
+  // Radio down before any flash write: the X3 controller runs from flash (CONFIG_BT_CTRL_RUN_IN_FLASH_ONLY).
+  if (!enabled) bleturner::switchOff();
   pageTurnerConfig.enabled = enabled ? 1 : 0;
   saveConfig();
 #if PAGETURNER_DEVICE
   if (!writeKeepFlag(enabled)) LOG_ERR("BLE", "Could not record the boot-time memory decision");
 #endif
-  if (!enabled) bleturner::switchOff();
   return !enabled || memoryReservedThisBoot();
 }
 

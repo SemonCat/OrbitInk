@@ -34,6 +34,9 @@
 #define CONFIG_BT_NIMBLE_MSYS_2_BLOCK_COUNT 12
 #undef CONFIG_BT_NIMBLE_TRANSPORT_ACL_FROM_LL_COUNT
 #define CONFIG_BT_NIMBLE_TRANSPORT_ACL_FROM_LL_COUNT 8
+// Prepared (long) writes only ever reach our own GATT server, which no remote writes to: one entry
+// instead of 64 (756 B of static RAM on the X3).
+#define MYNEWT_VAL_BLE_ATT_SVR_MAX_PREP_ENTRIES (1)
 #undef CONFIG_BT_CTRL_BLE_MAX_ACT
 #define CONFIG_BT_CTRL_BLE_MAX_ACT 4
 #undef CONFIG_BT_CTRL_BLE_MAX_ACT_EFF
