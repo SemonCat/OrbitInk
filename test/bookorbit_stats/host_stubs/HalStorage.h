@@ -74,6 +74,10 @@ struct TestStorageState {
   // Fail directory enumeration after this many successfully returned entries. The directory
   // handle keeps an error bit so callers can distinguish this from clean end-of-directory.
   size_t failDirectoryReadAfter = SIZE_MAX;
+  // getSpace(): whether the card reports its free clusters, and what it reports.
+  bool spaceKnown = true;
+  uint64_t totalBytes = 32ull * 1024 * 1024 * 1024;
+  uint64_t freeBytes = 16ull * 1024 * 1024 * 1024;
 
   void reset() {
     files.clear();
@@ -92,6 +96,9 @@ struct TestStorageState {
     directoriesKnown.clear();
     failOpenDir = false;
     failDirectoryReadAfter = SIZE_MAX;
+    spaceKnown = true;
+    totalBytes = 32ull * 1024 * 1024 * 1024;
+    freeBytes = 16ull * 1024 * 1024 * 1024;
   }
 };
 
@@ -224,6 +231,14 @@ class HalStorage {
   // The in-memory map has no real directories; recording the call is enough for the queue's
   // "make sure the stats directory exists" step, and lets open(path) below recognize an existing
   // but still-empty directory (see BookOrbitMigration.cpp's scan).
+  bool getSpace(uint64_t& total, uint64_t& free) {
+    total = free = 0;
+    if (!testStorage().spaceKnown) return false;
+    total = testStorage().totalBytes;
+    free = testStorage().freeBytes;
+    return true;
+  }
+
   bool ensureDirectoryExists(const char* path) {
     testStorage().directoriesEnsured.push_back(path);
     testStorage().directoriesKnown.insert(path);
