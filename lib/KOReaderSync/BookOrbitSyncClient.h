@@ -1,4 +1,5 @@
 #pragma once
+#include <cmath>
 #include <cstdint>
 #include <memory>
 #include <string>
@@ -52,7 +53,45 @@ struct BookOrbitProgress {
 //   looser: a record the server
 //   kept instead of ours (a dropped late push) has another path, an older time or another
 //   percentage, and stays unconfirmed.
-bool readbackConfirms(const BookOrbitProgress& sent, const BookOrbitProgress& selected);
+inline bool readbackConfirms(const BookOrbitProgress& sent, const BookOrbitProgress& selected) {
+  constexpr double kFloatNoise = 0.000001;
+  if (sent.progress.empty() || selected.progress != sent.progress) return false;
+  if (!std::isfinite(sent.percentage) || !std::isfinite(selected.percentage)) return false;
+  if (!selected.document.empty() && selected.document != sent.document) return false;
+  if (selected.isSharedWebRecord()) {
+    if (selected.timestamp < sent.timestamp) return false;  // stale: not the record our push made
+    // 3.11 stores koreader*100 rounded to two decimals and serves it back /100: a four-decimal
+    // value within half a unit of what we sent. Both conditions, so neither an arbitrary nearby
+    // percentage nor a value that is not on 3.11's grid passes. The half-unit band (rather than
+    // recomputing the rounding here) tolerates a tie decided differently by the server's double
+    // parse of our JSON number.
+    const double served = static_cast<double>(selected.percentage);
+    const double grid = served * 10000.0;
+    if (std::fabs(grid - std::round(grid)) > 0.01) return false;
+    return std::fabs(served - static_cast<double>(sent.percentage)) <= 0.00005 + kFloatNoise;
+  }
+  return selected.timestamp == sent.timestamp &&
+         std::fabs(static_cast<double>(selected.percentage) - static_cast<double>(sent.percentage)) <= kFloatNoise;
+}
+
+// Is `remote` 3.11's shared web echo of the push older firmware (5c88962) made for this very local
+// event? That firmware sent a paragraph-start anchor (.../p[k]); 3.11 later serves it from
+// reading_progress at server time, newer than the event, and resolving it maps to the paragraph
+// START, possibly pages back. Narrow evidence, all required: `oldAnchor` (what that firmware
+// pushed for this event, recomputed from the same layout) is non-empty; the remote is the shared
+// web record and not a web reset; and readbackConfirms() holds for that push -- the exact anchor,
+// the same document, a time at or after the event, the four-decimal-rounded percentage. A web
+// reread, another anchor, another percentage or an older record is not it.
+inline bool sharedEchoOfOldPush(const std::string& document, const std::string& oldAnchor, const float oldPercentage,
+                         const uint64_t eventTimestamp, const BookOrbitProgress& remote) {
+  if (oldAnchor.empty() || !remote.isSharedWebRecord() || remote.isWebReset() || eventTimestamp == 0) return false;
+  BookOrbitProgress sent;
+  sent.document = document;
+  sent.progress = oldAnchor;
+  sent.percentage = oldPercentage;
+  sent.timestamp = static_cast<int64_t>(eventTimestamp);
+  return readbackConfirms(sent, remote);
+}
 
 /**
  * HTTP client for the BookOrbit-specific API surface: authentication/test-connection, progress

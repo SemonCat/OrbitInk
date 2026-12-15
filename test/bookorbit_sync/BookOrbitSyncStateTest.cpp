@@ -177,3 +177,38 @@ TEST(BookOrbitSyncState, EquivalentRemoteRoundTripsAndOlderRecordsStillDecode) {
   ASSERT_TRUE(decode(encode(r), back));  // a record written before this field
   EXPECT_TRUE(back.equivalentXpath.empty());
 }
+
+// Review 4ed173d #3: an equivalence remembered for the shared echo (served at server time, after
+// the event) still matches that exact record; any other remote or a new local event does not.
+TEST(BookOrbitSyncState, AnEchoAtServerTimeStaysEquivalentButNothingElseDoes) {
+  Record r;
+  r.owner = std::string(32, 'c');
+  r.document = std::string(32, 'a');
+  r.state = State::Verified;
+  r.local.has = true;
+  r.local.timestamp = 1800000000;
+  r.equivalentXpath = "/body/DocFragment[3]/body/p[7]";
+  r.equivalentTimestamp = 1800003000;
+  EXPECT_TRUE(remoteKnownEquivalent(&r, r.owner, r.document, r.local, r.equivalentXpath, 1800003000));
+  EXPECT_FALSE(remoteKnownEquivalent(&r, r.owner, r.document, r.local, r.equivalentXpath, 1800003060))
+      << "a newer record at the same anchor (a web reread) is a pull";
+  EXPECT_FALSE(remoteKnownEquivalent(&r, r.owner, r.document, r.local, "/body/DocFragment[3]/body/p[2]", 1800003000));
+  LocalSnapshot reread = r.local;
+  reread.timestamp = 1800004000;
+  EXPECT_FALSE(remoteKnownEquivalent(&r, r.owner, r.document, reread, r.equivalentXpath, 1800003000));
+}
+
+TEST(BookOrbitSyncState, OnlyOwnerlessTimestampedEventsAreOlderFirmwareEvents) {
+  LocalSnapshot l;
+  l.has = true;
+  l.timestamp = 1800000000;
+  EXPECT_TRUE(savedByOlderFirmware(l));
+  l.owner.known = true;  // saved by this firmware (an account or "no account")
+  EXPECT_FALSE(savedByOlderFirmware(l));
+  l.owner = {};
+  l.owner.damaged = true;
+  EXPECT_FALSE(savedByOlderFirmware(l));
+  l.owner = {};
+  l.legacy = true;  // 4/6-byte record: no event time, handled by decideLegacy
+  EXPECT_FALSE(savedByOlderFirmware(l));
+}

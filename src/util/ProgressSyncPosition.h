@@ -26,6 +26,25 @@ SavedProgressPosition resolve(const std::shared_ptr<Epub>& epub, CrossPointPosit
 // The exact page start the reader showed for a saved event: <epub cache>/page_start.bin, written
 // atomically beside progress.bin while the chapter's layout is incomplete (or its cache was just
 // cleared). Matches only the same spine, page, page count and event time.
+// What 5c88962 pushed for this saved position, proved from that firmware's OWN files only, for the
+// upgrade echo check (BookOrbitAutoSync, review 4ed173d #3). Never used for rendering or as a
+// current LUT. In order:
+//   1. its sync_position.json (cache v3): the exact anchor and percentage it pushed, accepted only
+//      when the key is exactly <document>:<spine>:<page>:<count>:<FNV-1a of the first 64 bytes of
+//      the section file now on the card> -- the same position on the same (old) layout. Must be
+//      read before resolve() rewrites that file.
+//   2. its section file (v34 exactly, not its partial, v35 or v36), read-only and bounds-checked:
+//      a finished page count equal to the saved one, then paragraphIndexForPage(page - 1) and the
+//      paragraph-start XPath it produced (the paragraph resolver is unchanged since).
+// Empty when neither proves it (e.g. the book was reopened and re-laid out since the upgrade).
+struct LegacyPush {
+  std::string xpath;
+  float percentage = 0.0f;
+  bool fromCache = false;  // (1); otherwise (2), whose percentage the caller supplies
+};
+std::optional<LegacyPush> legacyPushedAnchor(const std::shared_ptr<Epub>& epub, const CrossPointPosition& position,
+                                             const std::string& binaryDocument);
+
 struct PageStart {
   uint16_t spine = 0;
   uint16_t page = 0;

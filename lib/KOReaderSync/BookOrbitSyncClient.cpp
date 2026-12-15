@@ -427,27 +427,6 @@ BookOrbitSyncClient::Error BookOrbitSyncClient::Session::updateProgress(const Bo
   return result;
 }
 
-bool readbackConfirms(const BookOrbitProgress& sent, const BookOrbitProgress& selected) {
-  constexpr double kFloatNoise = 0.000001;
-  if (sent.progress.empty() || selected.progress != sent.progress) return false;
-  if (!std::isfinite(sent.percentage) || !std::isfinite(selected.percentage)) return false;
-  if (!selected.document.empty() && selected.document != sent.document) return false;
-  if (selected.isSharedWebRecord()) {
-    if (selected.timestamp < sent.timestamp) return false;  // stale: not the record our push made
-    // 3.11 stores koreader*100 rounded to two decimals and serves it back /100: a four-decimal
-    // value within half a unit of what we sent. Both conditions, so neither an arbitrary nearby
-    // percentage nor a value that is not on 3.11's grid passes. The half-unit band (rather than
-    // recomputing the rounding here) tolerates a tie decided differently by the server's double
-    // parse of our JSON number.
-    const double served = static_cast<double>(selected.percentage);
-    const double grid = served * 10000.0;
-    if (std::fabs(grid - std::round(grid)) > 0.01) return false;
-    return std::fabs(served - static_cast<double>(sent.percentage)) <= 0.00005 + kFloatNoise;
-  }
-  return selected.timestamp == sent.timestamp &&
-         std::fabs(static_cast<double>(selected.percentage) - static_cast<double>(sent.percentage)) <= kFloatNoise;
-}
-
 BookOrbitSyncClient::Error BookOrbitSyncClient::Session::updateProgressAndVerify(
     const BookOrbitProgress& progress, const AbortCallback& shouldAbort, BookOrbitProgress* selectedOut) {
   const Error put = updateProgress(progress, shouldAbort);

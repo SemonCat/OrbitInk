@@ -9,6 +9,7 @@
 #include <cstring>
 
 #include "AtomicFileReplace.h"
+#include "ChapterXPathResolver.h"
 
 namespace ProgressSyncPosition {
 namespace {
@@ -28,6 +29,81 @@ uint8_t pageStartChecksum(const uint8_t* data, size_t len) {
   return sum;
 }
 }  // namespace
+
+namespace {
+// 5c88962's section format, for legacyPushedAnchor() only (git show 5c88962:lib/Epub/Epub/
+// SectionMetadata.h): version 34, a 37-byte header (no paragraph-indent byte), page count at
+// HEADER - 18, paragraph LUT offset at HEADER - 8.
+constexpr uint8_t V34_VERSION = 34;
+constexpr uint32_t V34_HEADER = 37;
+constexpr int V3_CACHE_VERSION = 3;
+
+uint32_t sectionLayoutHash(HalFile& section) {
+  uint32_t layout = 2166136261U;
+  if (!section || !section.seekSet(0)) return layout;
+  uint8_t header[64];
+  const int count = section.read(header, sizeof(header));
+  for (int i = 0; i < count; ++i) layout = (layout ^ header[i]) * 16777619U;
+  return layout;
+}
+
+std::optional<uint16_t> v34ParagraphForPage(HalFile& f, const uint16_t savedCount, const uint16_t page) {
+  uint8_t version = 0;
+  uint16_t count = 0;
+  uint32_t lut = 0;
+  uint16_t lutCount = 0;
+  uint16_t paragraph = 0;
+  const uint64_t size = f.size();
+  if (size < V34_HEADER || !f.seekSet(0) || f.read(&version, 1) != 1 || version != V34_VERSION ||
+      !f.seekSet(V34_HEADER - sizeof(uint32_t) * 4 - sizeof(uint16_t)) || f.read(&count, 2) != 2 ||
+      count != savedCount || !f.seekSet(V34_HEADER - sizeof(uint32_t) * 2) || f.read(&lut, 4) != 4 ||
+      lut < V34_HEADER || lut >= size || !f.seekSet(lut) || f.read(&lutCount, 2) != 2 || lutCount == 0 ||
+      page >= lutCount || static_cast<uint64_t>(lut) + 2 + static_cast<uint64_t>(lutCount) * 2 > size ||
+      !f.seekSet(lut + 2 + page * 2u) || f.read(&paragraph, 2) != 2 || paragraph == 0) {
+    return std::nullopt;
+  }
+  return paragraph;
+}
+}  // namespace
+
+std::optional<LegacyPush> legacyPushedAnchor(const std::shared_ptr<Epub>& epub, const CrossPointPosition& position,
+                                             const std::string& binaryDocument) {
+  if (!epub || binaryDocument.size() != 32 || position.spineIndex < 0 || position.pageNumber <= 0 ||
+      position.totalPages <= 0 || position.pageNumber >= position.totalPages || position.totalPages > 0xFFFF) {
+    return std::nullopt;
+  }
+  HalFile section;
+  const bool haveSection = Storage.openFileForRead(
+      "SyncPos", epub->getCachePath() + "/sections/" + std::to_string(position.spineIndex) + ".bin", section);
+  const uint32_t layout = haveSection ? sectionLayoutHash(section) : 2166136261U;
+  // (1) The v3 cache entry: exactly what it pushed for this position on this layout.
+  const std::string cachePath = epub->getCachePath() + "/sync_position.json";
+  HalFile cached;
+  if (Storage.openFileForRead("SyncPos", cachePath, cached) && cached.size() <= 4096) {
+    JsonDocument doc;
+    const std::string key = binaryDocument + ":" + std::to_string(position.spineIndex) + ":" +
+                            std::to_string(position.pageNumber) + ":" + std::to_string(position.totalPages) + ":" +
+                            std::to_string(layout);
+    if (!deserializeJson(doc, cached) && doc["version"] == V3_CACHE_VERSION && doc["key"].is<std::string>() &&
+        doc["key"].as<std::string>() == key && doc["xpath"].is<std::string>() && doc["percentage"].is<float>()) {
+      LegacyPush push{doc["xpath"].as<std::string>(), doc["percentage"].as<float>(), true};
+      if (!push.xpath.empty() && push.xpath.size() <= 1024 && std::isfinite(push.percentage) &&
+          push.percentage >= 0.0f && push.percentage <= 1.0f) {
+        return push;
+      }
+    }
+  }
+  // (2) Its own v34 section file, finished, with the saved page count.
+  if (!haveSection) return std::nullopt;
+  const auto paragraph = v34ParagraphForPage(section, static_cast<uint16_t>(position.totalPages),
+                                             static_cast<uint16_t>(position.pageNumber - 1));
+  section.close();
+  if (!paragraph) return std::nullopt;
+  LegacyPush push;
+  push.xpath = ChapterXPathResolver::findXPathForParagraph(epub, position.spineIndex, *paragraph);
+  if (push.xpath.empty()) return std::nullopt;
+  return push;
+}
 
 bool savePageStart(const std::string& cachePath, const PageStart& start) {
   if (cachePath.empty() || (start.visibleOffset & visibletext::NO_TEXT_FLAG) != 0) return false;

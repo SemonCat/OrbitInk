@@ -120,6 +120,10 @@ struct SyncStateNote {
   // The local event was claimed by another account (BookOrbitSyncState::claimFor): it is never
   // uploaded under this account, on any trigger. Pulls of this account's newer remote still run.
   bool foreign = false;
+  // For an event older firmware saved: the paragraph-start anchor and percentage it pushed for it
+  // (ProgressSyncPosition::legacyParagraphAnchor), computed before any network. Empty otherwise.
+  std::string legacyAnchor;
+  float legacyPercentage = 0.0f;
 
   bool usable() const { return !cachePath.empty() && !owner.empty() && local.has; }
   void save(const BookOrbitSyncState::Record& record) const {
@@ -164,11 +168,21 @@ struct SyncStateNote {
     const bool ownEvent = BookOrbitSyncState::remoteIsOwnEvent(local, remote.deviceId, remoteTimestamp,
                                                                 BookOrbitStats::statsDeviceId());
     bool knownEquivalent = false;
-    if (!anchorsEqual && !ownEvent && !remote.isWebReset() && usable() && remoteTimestamp == local.timestamp) {
+    if (!anchorsEqual && !ownEvent && !remote.isWebReset() && usable() && remoteTimestamp >= local.timestamp) {
       BookOrbitSyncState::Record stored;
       knownEquivalent = BookOrbitSyncStateStore::load(cachePath, owner, document, stored) &&
                         BookOrbitSyncState::remoteKnownEquivalent(&stored, owner, document, local, remote.progress,
                                                                   remoteTimestamp);
+    }
+    // 3.11's shared web echo of the paragraph-start push older firmware made for this very event
+    // (review 4ed173d #3): this account's own event, not a pull. Remembered as its equivalent.
+    if (!anchorsEqual && !ownEvent && !knownEquivalent && !foreign &&
+        sharedEchoOfOldPush(document, legacyAnchor, legacyPercentage, local.timestamp, remote)) {
+      LOG_INF("BOAuto", "Sync: server keeps the shared echo of this event's pre-upgrade push; already synced");
+      knownEquivalent = true;
+      if (usable()) {
+        BookOrbitSyncStateStore::recordEquivalent(cachePath, owner, document, local, remote.progress, remoteTimestamp);
+      }
     }
     return BookOrbitSyncState::sameAsRemote(anchorsEqual, remote.isWebReset(), ownEvent, knownEquivalent);
   }
@@ -180,6 +194,17 @@ struct SyncStateNote {
                                                   static_cast<uint64_t>(remote.timestamp));
   }
 };
+
+// The parts of a loaded event that say which firmware saved it.
+BookOrbitSyncState::LocalSnapshot snapshotOf(const uint64_t timestamp, const bool legacy,
+                                            const ProgressRecord::Owner& owner) {
+  BookOrbitSyncState::LocalSnapshot local;
+  local.has = true;
+  local.timestamp = timestamp;
+  local.legacy = legacy;
+  local.owner = owner;
+  return local;
+}
 
 SyncStateNote makeNote(const Epub& epub, const std::string& document, bool hasLocal, int spine, int page, int pages,
                        uint64_t timestamp, bool legacy, const std::string& xpath,
@@ -355,6 +380,12 @@ ProgressSyncRetry::Outcome synchronizeProgress(const std::string& epubPath, GfxR
                                              {spineIndex, pageNumber, pageCount}, epub->getSpineItemsCount())
                                        : std::nullopt;
   hasLocal = chapterProgress.has_value();
+  // An event older firmware saved may have been pushed in its paragraph-start format; prove what
+  // it pushed from that firmware's own files before resolve() below can rewrite them (review #3).
+  std::optional<ProgressSyncPosition::LegacyPush> legacyPush;
+  if (hasLocal && BookOrbitSyncState::savedByOlderFirmware(snapshotOf(localTimestamp, localLegacy, localOwner))) {
+    legacyPush = ProgressSyncPosition::legacyPushedAnchor(epub, {spineIndex, pageNumber, pageCount}, hash);
+  }
   float localPercentage = 0.0f;
   SavedProgressPosition saved;
   if (hasLocal) {
@@ -373,9 +404,12 @@ ProgressSyncRetry::Outcome synchronizeProgress(const std::string& epubPath, GfxR
   const bool hasDeferred = ProgressSyncDeferred::pendingForBook(epubPath, deferred);
   using BookOrbitSyncState::Reason;
   using BookOrbitSyncState::State;
-  const SyncStateNote note =
+  SyncStateNote draft =
       makeNote(*epub, hash, hasLocal, spineIndex, pageNumber, pageCount, localTimestamp, localLegacy, saved.xpath,
                localOwner);
+  draft.legacyAnchor = legacyPush ? legacyPush->xpath : std::string();
+  draft.legacyPercentage = legacyPush && legacyPush->fromCache ? legacyPush->percentage : saved.percentage;
+  const SyncStateNote note = std::move(draft);
   epub.reset();
   if (renderer) {
     if (auto* fcm = renderer->getFontCacheManager()) fcm->forceReleaseTransientCaches();
@@ -598,6 +632,12 @@ SyncNowResult syncNow(const std::string& epubPath, GfxRenderer& renderer, std::s
                                              {spineIndex, pageNumber, pageCount}, epub->getSpineItemsCount())
                                        : std::nullopt;
   hasLocal = chapterProgress.has_value();
+  // An event older firmware saved may have been pushed in its paragraph-start format; prove what
+  // it pushed from that firmware's own files before resolve() below can rewrite them (review #3).
+  std::optional<ProgressSyncPosition::LegacyPush> legacyPush;
+  if (hasLocal && BookOrbitSyncState::savedByOlderFirmware(snapshotOf(localTimestamp, localLegacy, localOwner))) {
+    legacyPush = ProgressSyncPosition::legacyPushedAnchor(epub, {spineIndex, pageNumber, pageCount}, hash);
+  }
   float localPercentage = 0.0f;
   SavedProgressPosition saved;
   if (hasLocal) {
@@ -612,9 +652,12 @@ SyncNowResult syncNow(const std::string& epubPath, GfxRenderer& renderer, std::s
   }
   using BookOrbitSyncState::Reason;
   using BookOrbitSyncState::State;
-  const SyncStateNote note =
+  SyncStateNote draft =
       makeNote(*epub, hash, hasLocal, spineIndex, pageNumber, pageCount, localTimestamp, localLegacy, saved.xpath,
                localOwner);
+  draft.legacyAnchor = legacyPush ? legacyPush->xpath : std::string();
+  draft.legacyPercentage = legacyPush && legacyPush->fromCache ? legacyPush->percentage : saved.percentage;
+  const SyncStateNote note = std::move(draft);
   epub.reset();
   if (auto* fcm = renderer.getFontCacheManager()) fcm->forceReleaseTransientCaches();
 

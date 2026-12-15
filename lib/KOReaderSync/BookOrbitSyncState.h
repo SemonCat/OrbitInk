@@ -133,13 +133,22 @@ inline bool remoteIsOwnEvent(const LocalSnapshot& local, const std::string& remo
          !ourDeviceId.empty() && remoteDeviceId == ourDeviceId;
 }
 
-// The stored record says this exact remote record was already found on this event's page.
+// The stored record says this exact remote record (anchor AND time) was already found to be this
+// event's own position: on its page at the same time, or 3.11's shared web echo of its old-format
+// push at server time (at or after the event). Any other remote -- a newer one, a reread -- does
+// not match, and a new local event never matches an old record.
 inline bool remoteKnownEquivalent(const Record* record, const std::string& owner, const std::string& document,
                                   const LocalSnapshot& local, const std::string& remoteXpath,
                                   const uint64_t remoteTimestamp) {
   return record && record->owner == owner && record->document == document && !record->equivalentXpath.empty() &&
          record->equivalentXpath == remoteXpath && record->equivalentTimestamp == remoteTimestamp &&
-         remoteTimestamp == local.timestamp && sameLocal(eventIdentity(record->local), eventIdentity(local));
+         remoteTimestamp >= local.timestamp && sameLocal(eventIdentity(record->local), eventIdentity(local));
+}
+
+// An event older firmware saved (14-byte progress.bin: valid time, no recorded owner): the only
+// events whose push may have been in that firmware's paragraph-start format.
+inline bool savedByOlderFirmware(const LocalSnapshot& local) {
+  return local.has && !local.legacy && local.timestamp != 0 && !local.owner.known && !local.owner.damaged;
 }
 
 // The pull policy's "local is the same position as remote" input. A web reset is never the same

@@ -1389,3 +1389,41 @@ TEST_F(BookOrbitClientProtocolTest, RoundingToleranceNeverConfirmsAnotherOrStale
              {200, R"({"progress":")" + path + R"(","percentage":0.068966,"timestamp":1791072000})"}});
   EXPECT_EQ(exact.session.updateProgressAndVerify(sent), BookOrbitSyncClient::OK);
 }
+
+// Review 4ed173d #3: 3.11's shared web echo of the paragraph-start push 5c88962 made for the same
+// event is recognised only with every piece of evidence; a reread or another record is not.
+TEST_F(BookOrbitClientProtocolTest, OnlyTheSharedEchoOfTheOldPushIsRecognised) {
+  const std::string oldAnchor = "/body/DocFragment[3]/body/p[7]";
+  const uint64_t event = 1791072000;
+  BookOrbitProgress echo;
+  echo.document = DOC_HASH;
+  echo.progress = oldAnchor;
+  echo.percentage = 0.069f;  // 0.068966 after 3.11's four-decimal storage
+  echo.device = "web";
+  echo.deviceId = "bookorbit-web";
+  echo.timestamp = 1791075000;  // reading_progress time, after the event
+  EXPECT_TRUE(sharedEchoOfOldPush(DOC_HASH, oldAnchor, 0.068966f, event, echo));
+
+  auto other = echo;
+  other.progress = "/body/DocFragment[3]/body/p[2]";  // the web reader went back to another paragraph
+  EXPECT_FALSE(sharedEchoOfOldPush(DOC_HASH, oldAnchor, 0.068966f, event, other));
+  other = echo;
+  other.percentage = 0.0521f;  // a deliberate reread to the same paragraph start, other percentage
+  EXPECT_FALSE(sharedEchoOfOldPush(DOC_HASH, oldAnchor, 0.068966f, event, other));
+  other = echo;
+  other.timestamp = static_cast<int64_t>(event) - 1;  // older than the event: not its echo
+  EXPECT_FALSE(sharedEchoOfOldPush(DOC_HASH, oldAnchor, 0.068966f, event, other));
+  other = echo;
+  other.device = "X4C";
+  other.deviceId = "another-device";  // a device row, not the shared record
+  EXPECT_FALSE(sharedEchoOfOldPush(DOC_HASH, oldAnchor, 0.068966f, event, other));
+  other = echo;
+  other.progress = "/body/DocFragment[1]/body";
+  other.percentage = 0.0f;  // an explicit web reset
+  EXPECT_FALSE(sharedEchoOfOldPush(DOC_HASH, other.progress, 0.0f, event, other));
+  EXPECT_FALSE(sharedEchoOfOldPush(DOC_HASH, "", 0.068966f, event, echo))
+      << "no reproducible old anchor (layout changed, no paragraph): no evidence";
+  other = echo;
+  other.document = "fedcba9876543210fedcba9876543210";
+  EXPECT_FALSE(sharedEchoOfOldPush(DOC_HASH, oldAnchor, 0.068966f, event, other));
+}

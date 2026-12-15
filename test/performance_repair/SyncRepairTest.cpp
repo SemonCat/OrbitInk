@@ -10,6 +10,7 @@
 #include <HalGPIO.h>
 #include <HalStorage.h>
 #include <KOReaderDocumentId.h>
+#include <BookOrbitSyncClient.h>
 #include <ProgressPullPolicy.h>
 #include <WiFi.h>
 #include <activities/reader/EpubReaderUtils.h>
@@ -620,6 +621,137 @@ TEST_F(SyncRepair, TheRecordedPageStartBindsToItsEventAndFallbacksAreNotCached) 
   EXPECT_FALSE(ProgressSyncPosition::loadPageStart("/cache", 0, 1, 59, 1800000000));
 }
 
+// Review 4ed173d #3: what 5c88962 pushed for a saved page is proved only from that firmware's own
+// files: its v3 sync_position.json for exactly this position and layout, else its v34 section file.
+namespace {
+// 5c88962's section file byte for byte (SectionMetadata.h v34: 37-byte header, no indent byte):
+// 2 pages, paragraph LUT [1, 2], li LUT; no visible-text LUT.
+std::vector<uint8_t> v34Section(uint16_t count = 2) {
+  constexpr uint32_t header = 37;
+  const uint32_t lut = 64;
+  const uint32_t liLut = lut + 2 + 2u * count;
+  std::vector<uint8_t> bytes(liLut + 2u * count, 0);
+  bytes[0] = 34;
+  std::memcpy(bytes.data() + header - 16 - 2, &count, 2);
+  std::memcpy(bytes.data() + header - 8, &lut, 4);
+  std::memcpy(bytes.data() + header - 4, &liLut, 4);
+  std::memcpy(bytes.data() + lut, &count, 2);
+  for (uint16_t i = 0; i < count; ++i) {
+    const uint16_t paragraph = i + 1;
+    std::memcpy(bytes.data() + lut + 2 + 2 * i, &paragraph, 2);
+  }
+  return bytes;
+}
+uint32_t fnv64(const std::vector<uint8_t>& bytes) {
+  uint32_t h = 2166136261U;
+  for (size_t i = 0; i < std::min<size_t>(64, bytes.size()); ++i) h = (h ^ bytes[i]) * 16777619U;
+  return h;
+}
+void v3Cache(const std::string& key, const char* xpath, float percentage) {
+  JsonDocument doc;
+  doc["version"] = 3;
+  doc["key"] = key;
+  doc["xpath"] = xpath;
+  doc["percentage"] = percentage;
+  std::string out;
+  serializeJson(doc, out);
+  HalStorage::registerTestFile("/cache/sync_position.json", std::vector<uint8_t>(out.begin(), out.end()));
+}
+}  // namespace
+
+TEST_F(SyncRepair, TheOldPushIsProvedFromThePreUpgradeSectionFile) {
+  auto book = std::make_shared<Epub>("/book.epub", "/cache");
+  const std::string doc(32, 'a');
+  HalStorage::registerTestFile("/cache/sections/0.bin", v34Section());
+  const auto push = ProgressSyncPosition::legacyPushedAnchor(book, {0, 1, 2}, doc);
+  ASSERT_TRUE(push.has_value());
+  EXPECT_EQ(push->xpath, "/body/DocFragment[1]/body/p[1]");  // paragraphIndexForPage(page - 1) = 1
+  EXPECT_FALSE(push->fromCache);
+  EXPECT_FALSE(ProgressSyncPosition::legacyPushedAnchor(book, {0, 1, 3}, doc)) << "another page count";
+  EXPECT_FALSE(ProgressSyncPosition::legacyPushedAnchor(book, {0, 0, 2}, doc)) << "page 0 pushed the chapter start";
+  // The old file is never a current layout: no current metadata reader accepts it.
+  HalFile f;
+  ASSERT_TRUE(Storage.openFileForRead("T", "/cache/sections/0.bin", f));
+  EXPECT_FALSE(sectionmetadata::pageCount(f));
+  EXPECT_FALSE(sectionmetadata::visibleTextEntryForPage(f, 1));
+  // Hostile and other-format files prove nothing.
+  for (int variant = 0; variant < 6; ++variant) {
+    auto bytes = v34Section();
+    if (variant == 0) bytes.resize(30);                                        // truncated header
+    if (variant == 1) bytes.resize(67);                                        // LUT cut before page 0's entry
+    if (variant == 2) bytes[0] = 35;                                           // either lane's v35
+    if (variant == 3) bytes[0] = sectionmetadata::FILE_VERSION;                // current v36
+    if (variant == 4) bytes[0] = 0xFE - (34 - 28);                             // the v34 partial sentinel
+    if (variant == 5) { const uint32_t bad = 0xFFFFFF00u; std::memcpy(bytes.data() + 29, &bad, 4); }  // LUT offset
+    HalStorage::registerTestFile("/cache/sections/0.bin", bytes);
+    EXPECT_FALSE(ProgressSyncPosition::legacyPushedAnchor(book, {0, 1, 2}, doc)) << "variant " << variant;
+  }
+  finalizedSection();  // a current v36 layout of the same count: re-laid out since the upgrade
+  EXPECT_FALSE(ProgressSyncPosition::legacyPushedAnchor(book, {0, 1, 2}, doc));
+  partialSection();
+  EXPECT_FALSE(ProgressSyncPosition::legacyPushedAnchor(book, {0, 1, 2}, doc));
+}
+
+TEST_F(SyncRepair, TheOldPushIsProvedFromItsOwnV3PositionCacheForTheExactPositionAndLayout) {
+  auto book = std::make_shared<Epub>("/book.epub", "/cache");
+  const std::string doc(32, 'a');
+  const auto section = v34Section(9);
+  HalStorage::registerTestFile("/cache/sections/0.bin", section);
+  const std::string key = doc + ":0:4:9:" + std::to_string(fnv64(section));
+  v3Cache(key, "/body/DocFragment[1]/body/p[2]", 0.0412f);
+  const auto push = ProgressSyncPosition::legacyPushedAnchor(book, {0, 4, 9}, doc);
+  ASSERT_TRUE(push.has_value());
+  EXPECT_TRUE(push->fromCache);
+  EXPECT_EQ(push->xpath, "/body/DocFragment[1]/body/p[2]");
+  EXPECT_FLOAT_EQ(push->percentage, 0.0412f);
+  // Another document, page, count or layout: not that entry.
+  EXPECT_FALSE(ProgressSyncPosition::legacyPushedAnchor(book, {0, 4, 9}, std::string(32, 'b')).value_or(
+                   ProgressSyncPosition::LegacyPush{}).fromCache);
+  EXPECT_FALSE(ProgressSyncPosition::legacyPushedAnchor(book, {0, 5, 9}, doc).value_or(
+                   ProgressSyncPosition::LegacyPush{}).fromCache);
+  auto relaid = section;
+  relaid[2] ^= 1;  // other font/layout bytes in the first 64
+  HalStorage::registerTestFile("/cache/sections/0.bin", relaid);
+  EXPECT_FALSE(ProgressSyncPosition::legacyPushedAnchor(book, {0, 4, 9}, doc).value_or(
+                   ProgressSyncPosition::LegacyPush{}).fromCache);
+  HalStorage::registerTestFile("/cache/sections/0.bin", section);
+  for (const char* bad : {"{", "{\"version\":3}", "{\"version\":4,\"key\":\"x\",\"xpath\":\"/p\",\"percentage\":0.1}"}) {
+    HalStorage::registerTestFile("/cache/sync_position.json", std::vector<uint8_t>(bad, bad + strlen(bad)));
+    EXPECT_FALSE(ProgressSyncPosition::legacyPushedAnchor(book, {0, 4, 9}, doc).value_or(
+                     ProgressSyncPosition::LegacyPush{}).fromCache) << bad;
+  }
+  v3Cache(key, "/body/DocFragment[1]/body/p[2]", 1.5f);  // out-of-range percentage
+  EXPECT_FALSE(ProgressSyncPosition::legacyPushedAnchor(book, {0, 4, 9}, doc).value_or(
+                   ProgressSyncPosition::LegacyPush{}).fromCache);
+}
+
+// The decision for an upgraded device: the echo of its own pre-upgrade push is AlreadySynced; a
+// genuinely newer remote at another anchor or a new local reading event is not masked.
+TEST_F(SyncRepair, TheOldPushEchoConvergesWithoutMaskingNewerReadingOrRereads) {
+  using namespace ProgressPullPolicy;
+  const uint64_t event = 1800000000;
+  BookOrbitProgress echo;
+  echo.document = std::string(32, 'a');
+  echo.progress = "/body/DocFragment[1]/body/p[1]";
+  echo.percentage = 0.25f;
+  echo.device = "web";
+  echo.deviceId = "bookorbit-web";
+  echo.timestamp = static_cast<int64_t>(event + 3600);
+  const bool same = sharedEchoOfOldPush(echo.document, echo.progress, 0.25f, event, echo);
+  DecisionInput input{true, event, RemoteState::Found, event + 3600};
+  input.localSameAsRemote = BookOrbitSyncState::sameAsRemote(false, echo.isWebReset(), false, same);
+  EXPECT_EQ(decide(input), SyncAction::AlreadySynced);
+  auto newer = echo;
+  newer.progress = "/body/DocFragment[2]/body/p[4]";
+  newer.percentage = 0.61f;
+  input.localSameAsRemote = BookOrbitSyncState::sameAsRemote(
+      false, false, false, sharedEchoOfOldPush(newer.document, echo.progress, 0.25f, event, newer));
+  EXPECT_EQ(decide(input), SyncAction::PullRemote) << "reading elsewhere still arrives";
+  input = DecisionInput{true, event + 7200, RemoteState::Found, event + 3600};  // read on locally since
+  input.localSameAsRemote = false;
+  EXPECT_EQ(decide(input), SyncAction::PushLocal) << "a new local event is pushed, not held";
+}
+
 TEST_F(SyncRepair, StaleV34AndBothLanesV35SectionsAreNeverReadForAnchors) {
   // v36 combines the reader lane's v35 (indent byte in the header) and the sync lane's v35
   // (visible-text LUT). Neither 35 nor 34, final or partial sentinel (0xFE - (v - 28)), may be
@@ -1177,4 +1309,37 @@ TEST(SyncRepairSource, NoWifiStartFollowsABluetoothStopTimeout) {
     }
   }
   EXPECT_GE(sites, 7u);
+}
+
+// Review 4ed173d #3 wiring (BookOrbitAutoSync.cpp is not host-built): both sync entries compute
+// the old anchor only for an event older firmware saved, before the network, and the same-position
+// input recognises (and remembers) only the shared echo of that push.
+TEST(SyncRepairSource, TheOldPushEchoIsGatedToOlderFirmwareEventsAndRemembered) {
+  std::ifstream file(std::string(REPO_ROOT) + "/src/util/BookOrbitAutoSync.cpp");
+  std::stringstream buffer;
+  buffer << file.rdbuf();
+  const std::string src = buffer.str();
+  size_t gates = 0;
+  const std::string gate = "if (hasLocal && BookOrbitSyncState::savedByOlderFirmware(snapshotOf(localTimestamp";
+  for (size_t at = src.find(gate); at != std::string::npos; at = src.find(gate, at + 1)) {
+    ++gates;
+    const size_t proof = src.find("ProgressSyncPosition::legacyPushedAnchor(", at);
+    const size_t resolve = src.find("ProgressSyncPosition::resolve(", at);  // may rewrite the v3 cache
+    const size_t wifi = src.find("connectToSavedWifi()", at);
+    ASSERT_NE(proof, std::string::npos);
+    ASSERT_NE(resolve, std::string::npos);
+    ASSERT_NE(wifi, std::string::npos);
+    EXPECT_LT(proof, resolve);
+    EXPECT_LT(proof, wifi);
+  }
+  EXPECT_EQ(gates, 2u);
+  const size_t same = src.find("bool sameAsRemote(const bool hasLocal, const bool validRemote");
+  ASSERT_NE(same, std::string::npos);
+  const std::string body = src.substr(same, src.find("\n  }\n", same) - same);
+  const size_t echo = body.find("sharedEchoOfOldPush(document, legacyAnchor, legacyPercentage, local.timestamp, remote)");
+  const size_t remember = body.find("BookOrbitSyncStateStore::recordEquivalent(");
+  ASSERT_NE(echo, std::string::npos);
+  ASSERT_NE(remember, std::string::npos);
+  EXPECT_LT(echo, remember);
+  EXPECT_NE(body.find("!foreign"), std::string::npos) << "never for another account's event";
 }
