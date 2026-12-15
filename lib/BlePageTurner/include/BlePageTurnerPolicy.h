@@ -5,7 +5,10 @@
 // BlePageTurner.h; MIT, Copyright (c) 2025 CrossPoint Reader organization) for OrbitInk:
 //   - The radio and Wi-Fi never run together (Why::WifiActive): the ESP32-C3 shares one antenna
 //     and one small heap between them, and the X4C follows the same rule.
-//   - Only the one remote the user paired is ever reconnected or listened to (peerAllowed).
+//   - Only remotes the user paired on this device are ever reconnected or listened to
+//     (peerAllowed): the chosen one plus up to kMaxKnownRemotes - 1 paired before it. Whichever of
+//     them is bonded and advertising reconnects (CrossPoint 2.1.0 "reconnect to whichever bonded
+//     remote is advertising"); any other bond in NVS is forgotten when the radio comes up.
 //   - No restart-into-book: a heap the radio cannot use leaves the radio off for the visit. The
 //     module never saves reading progress or restarts the device.
 //   - The controller memory is reserved at boot only while the page turner is enabled
@@ -22,11 +25,16 @@ struct Heap {
   size_t largestBlock;
 };
 
-// Saved settings (ble-page-turner.json). pick is not stored: the chosen remote is the only one.
+inline constexpr size_t kMaxKnownRemotes = 4;
+
+// Saved settings (ble-page-turner.json). peerAddr is the chosen (most recently paired) remote;
+// knownAddr holds the others the user paired here, most recent first. Strangers are never added:
+// only a pairing completed on the settings screen (service()) puts an address here.
 struct Config {
   uint8_t enabled = 0;
   char peerAddr[18] = "";
   char peerName[32] = "";
+  char knownAddr[kMaxKnownRemotes - 1][18] = {};
   // HID usage learned for each direction from the decoded key path; 0 = not learned.
   uint8_t prevKeyUsage = 0;
   uint8_t nextKeyUsage = 0;
@@ -95,8 +103,65 @@ constexpr bool learnKey(Config& c, const bool next, const uint8_t usage) {
 inline bool sameAddr(const char* a, const char* b) {
   return a != nullptr && b != nullptr && a[0] != '\0' && strncasecmp(a, b, 17) == 0 && strlen(a) == strlen(b);
 }
-inline bool peerAllowed(const Config& c, const char* linkedAddr, const bool chosenIsBonded) {
-  return c.peerAddr[0] != '\0' && chosenIsBonded && sameAddr(linkedAddr, c.peerAddr);
+// "AA:BB:CC:DD:EE:FF" (either case), the only form a saved address may take.
+inline bool wellFormedAddr(const char* a) {
+  if (a == nullptr || strlen(a) != 17) return false;
+  for (size_t i = 0; i < 17; ++i) {
+    const char c = a[i];
+    if (i % 3 == 2) {
+      if (c != ':') return false;
+    } else if (!((c >= '0' && c <= '9') || (c >= 'a' && c <= 'f') || (c >= 'A' && c <= 'F'))) {
+      return false;
+    }
+  }
+  return true;
+}
+
+// A remote the user paired on this device (the chosen one or a remembered one).
+inline bool knownRemote(const Config& c, const char* addr) {
+  if (sameAddr(addr, c.peerAddr)) return true;
+  for (const auto& known : c.knownAddr) {
+    if (sameAddr(addr, known)) return true;
+  }
+  return false;
+}
+inline bool anyKnownRemote(const Config& c) {
+  if (c.peerAddr[0] != '\0') return true;
+  for (const auto& known : c.knownAddr) {
+    if (known[0] != '\0') return true;
+  }
+  return false;
+}
+// linkedIsBonded: the LINKED address is a bond in NVS right now.
+inline bool peerAllowed(const Config& c, const char* linkedAddr, const bool linkedIsBonded) {
+  return linkedIsBonded && knownRemote(c, linkedAddr);
+}
+// A newly paired remote becomes the chosen one; the previous choice is remembered (most recent
+// first), duplicates collapse, and the oldest falls off a full list. Returns the address that fell
+// off (its bond should be forgotten), or "" when none did.
+inline void rememberChosen(Config& c, const char* newAddr, char (&evicted)[18]) {
+  evicted[0] = '\0';
+  char previous[18] = "";
+  if (c.peerAddr[0] != '\0' && !sameAddr(c.peerAddr, newAddr)) memcpy(previous, c.peerAddr, sizeof(previous));
+  // Drop newAddr (it becomes the choice) and any duplicate of the previous choice from the list.
+  char kept[kMaxKnownRemotes - 1][18] = {};
+  size_t n = 0;
+  if (previous[0] != '\0') memcpy(kept[n++], previous, sizeof(previous));
+  for (const auto& known : c.knownAddr) {
+    if (known[0] == '\0' || sameAddr(known, newAddr) || sameAddr(known, previous)) continue;
+    if (n < kMaxKnownRemotes - 1) {
+      memcpy(kept[n++], known, sizeof(kept[0]));
+    } else if (evicted[0] == '\0') {
+      memcpy(evicted, known, sizeof(evicted));
+    }
+  }
+  memcpy(c.knownAddr, kept, sizeof(kept));
+}
+// Forgets one remote from the choice and the list (forget-one or a bond the user removed).
+inline void forgetKnown(Config& c, const char* addr) {
+  for (auto& known : c.knownAddr) {
+    if (sameAddr(known, addr)) known[0] = '\0';
+  }
 }
 
 enum class Why : uint8_t {
@@ -107,8 +172,8 @@ enum class Why : uint8_t {
   WifiActive,         // Wi-Fi is on or about to start
   StorageBusy,        // USB drive or file transfer owns the card
   NotReading,         // no book in front, and not the pairing screen
-  NoBond,             // no remote chosen: nothing the radio could link to
-  BondMissing,        // the chosen remote is not bonded in NVS (reflash, other card): pair again
+  NoBond,             // no remote paired here: nothing the radio could link to
+  BondMissing,        // none of the remotes paired here is bonded in NVS (reflash, other card): pair again
   PageNotShown,       // the book has not painted its page yet
   Indexing,           // the book still builds a section and needs the heap
   HeapHeld,           // the radio was stopped for the heap in this visit
@@ -147,8 +212,8 @@ struct Inputs {
   bool wifiOn = false;
   bool storageBusy = false;
   Where where = Where::Elsewhere;
-  bool hasBond = false;
-  bool bondMissing = false;  // the chosen remote was not among the bonds when the radio last came up
+  bool hasBond = false;      // at least one remote was paired here (anyKnownRemote)
+  bool bondMissing = false;  // none of the known remotes was among the bonds when the radio last came up
   bool pageShown = false;
   bool bookIndexing = false;
   bool heapHeld = false;

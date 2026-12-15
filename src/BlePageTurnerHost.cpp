@@ -9,6 +9,7 @@
 
 #include <cstdio>
 #include <cstring>
+#include <iterator>
 
 #include "MappedInputManager.h"
 #include "activities/Activity.h"
@@ -136,6 +137,12 @@ bool saveConfig() {
   doc["peerName"] = pageTurnerConfig.peerName;
   doc["prevKeyUsage"] = pageTurnerConfig.prevKeyUsage;
   doc["nextKeyUsage"] = pageTurnerConfig.nextKeyUsage;
+  // Remotes paired here before the chosen one (most recent first). Older files have none: then
+  // only the chosen remote is known, exactly as before.
+  JsonArray known = doc["knownAddr"].to<JsonArray>();
+  for (const auto& addr : pageTurnerConfig.knownAddr) {
+    if (addr[0] != '\0') known.add(addr);
+  }
   return PersistableStoreBase::writeDocToFile(CONFIG_PATH, doc);
 }
 
@@ -158,6 +165,13 @@ void begin() {
     copyField(pageTurnerConfig.peerName, doc["peerName"] | "", sizeof(pageTurnerConfig.peerName));
     pageTurnerConfig.prevKeyUsage = doc["prevKeyUsage"] | uint8_t{0};
     pageTurnerConfig.nextKeyUsage = doc["nextKeyUsage"] | uint8_t{0};
+    size_t n = 0;
+    for (JsonVariantConst addr : doc["knownAddr"].as<JsonArrayConst>()) {
+      const char* text = addr.as<const char*>();
+      // Only well-formed "AA:BB:CC:DD:EE:FF" addresses; anything else is ignored, never trusted.
+      if (n >= std::size(pageTurnerConfig.knownAddr) || !bleturner::wellFormedAddr(text)) continue;
+      copyField(pageTurnerConfig.knownAddr[n++], text, sizeof(pageTurnerConfig.knownAddr[0]));
+    }
   }
 #if PAGETURNER_DEVICE
   // Keep the NVS decision in step with the saved setting (a reflash erases NVS, a card swap

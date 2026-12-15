@@ -73,7 +73,7 @@ Inputs inputsFor(const Scene& s) {
   in.wifiOn = s.wifiOn || wifiHold || host->wifiOn();
   in.storageBusy = s.storageBusy;
   in.where = pairingScreen ? Where::PairingScreen : s.where;
-  in.hasBond = config->peerAddr[0] != '\0';
+  in.hasBond = anyKnownRemote(*config);
   in.bondMissing = bondMissing;
   in.pageShown = s.pageShown;
   in.bookIndexing = s.bookIndexing;
@@ -161,37 +161,48 @@ bool linkedToChosen(const bool live) {
     return false;
   }
   const char* addr = live ? port::confirmLinkedAddr() : port::linkedAddr();
-  if (peerAllowed(*config, addr, isBonded(config->peerAddr))) {
+  if (peerAllowed(*config, addr, isBonded(addr))) {
     followKeyOwner(addr);
     return true;
   }
   followKeyOwner("");
   // A candidate being paired on the settings screen is service()'s to judge, not dropped here.
   if (pairingAddr[0] != '\0' && (addr[0] == '\0' || sameAddr(addr, pairingAddr))) return false;
-  say(true, "Dropping link %s: not the paired, bonded remote\n", addr[0] != '\0' ? addr : "(address unknown)");
+  say(true, "Dropping link %s: not a remote paired here and bonded\n", addr[0] != '\0' ? addr : "(address unknown)");
   port::disconnect();
   return false;
 }
 
-// After the stack came up the bonds are known. The chosen remote missing from them (NVS erased
-// by a reflash, settings from another device's card) fails closed until the user pairs again;
-// bonds of other remotes are forgotten, since the SDK's own reconnect would try every bond.
+// After the stack came up the bonds are known. Bonds of remotes not paired here (a cancelled
+// candidate the stack kept, another device's card) are forgotten, since the SDK's own reconnect
+// tries every bond. None of the known remotes bonded (NVS erased by a reflash, settings from
+// another device's card) fails closed until the user pairs again.
 bool checkBonds() {
-  if (config->peerAddr[0] == '\0') return true;
-  if (!isBonded(config->peerAddr)) {
-    bondMissing = true;
-    lastWhy = Why::BondMissing;
-    say(true, "Chosen remote %s is not bonded; pair it again\n", config->peerAddr);
-    return false;
-  }
+  if (!anyKnownRemote(*config)) return true;
   for (uint8_t i = port::bondCount(); i > 0; --i) {
     const Peer other = port::bond(static_cast<uint8_t>(i - 1));
-    if (other.addr != nullptr && !sameAddr(other.addr, config->peerAddr)) {
-      say(false, "Forgetting extra bond %s\n", other.addr);
+    if (other.addr != nullptr && !knownRemote(*config, other.addr) && !sameAddr(other.addr, pairingAddr)) {
+      say(false, "Forgetting bond %s: not paired here\n", other.addr);
       port::forget(other.addr);
     }
   }
+  if (port::bondCount() == 0) {
+    bondMissing = true;
+    lastWhy = Why::BondMissing;
+    say(true, "No remote paired here is bonded; pair it again\n");
+    return false;
+  }
+  bondMissing = false;
   return true;
+}
+
+// Reconnect whichever remote paired here is advertising. With one bond, the bounded single-peer
+// plan of the X4C SDK (X3: poll() reconnects it). With several, no plan is armed: both pinned
+// SDKs' poll() then tries each bond in turn, and every bond left is a known remote (checkBonds()).
+void armBondedReconnect() {
+  if (port::bondCount() != 1) return;
+  const Peer only = port::bond(0);
+  if (only.addr != nullptr && knownRemote(*config, only.addr)) port::armReconnect(only.addr);
 }
 
 }  // namespace
@@ -300,7 +311,7 @@ bool tick(const Scene& s) {
       visitStarted = true;
       if (why == Why::Ok && startRadio(in)) {
         if (checkBonds()) {
-          port::armReconnect(config->peerAddr);
+          armBondedReconnect();
         } else {
           stopRadio(0);
         }
@@ -360,7 +371,7 @@ bool switchOn() {
   lastWhy = why;
   if (why != Why::Ok) return false;
   if (!startRadio(in)) return false;
-  checkBonds();  // a missing chosen bond is reported; the screen is where it gets paired again
+  checkBonds();  // missing bonds are reported; the screen is where they get paired again
   return true;
 }
 
@@ -376,7 +387,7 @@ void cancelPairing() {
   if (pairingAddr[0] == '\0') return;
   // A candidate never becomes the chosen remote unless service() accepted it. Whatever the SDK
   // bonded or connected for it meanwhile goes, so it cannot come back on a later reconnect.
-  if (!sameAddr(pairingAddr, config->peerAddr)) {
+  if (!knownRemote(*config, pairingAddr)) {
     if (port::connected() && sameAddr(port::linkedAddr(), pairingAddr)) port::disconnect();
     if (port::running() && isBonded(pairingAddr)) port::forget(pairingAddr);
   }
@@ -409,17 +420,22 @@ bool service() {
   const char* addr = port::confirmLinkedAddr();  // live: never accept a candidate from a stale answer
   if (!sameAddr(addr, pairingAddr) || !isBonded(pairingAddr)) return false;
   const char* name = port::linkedName();
+  char evicted[sizeof(Config::peerAddr)] = "";
+  rememberChosen(*config, pairingAddr, evicted);
   copyField(config->peerAddr, pairingAddr, sizeof(config->peerAddr));
   copyField(config->peerName, name != nullptr && name[0] != '\0' ? name : pairingName, sizeof(config->peerName));
   config->prevKeyUsage = kUsageNone;
   config->nextKeyUsage = kUsageNone;
   bondMissing = false;
-  // One bond only: the SDK's own reconnect cycles through every bond, and only this remote may
-  // ever come back.
+  // Remotes paired here before stay bonded and may reconnect; only a remote that fell off the
+  // list and bonds of remotes never paired here are forgotten (the SDK reconnects every bond).
+  if (evicted[0] != '\0') port::forget(evicted);
   for (uint8_t i = port::bondCount(); i > 0; --i) {
     const Peer other = port::bond(static_cast<uint8_t>(i - 1));
-    if (other.addr != nullptr && !sameAddr(other.addr, config->peerAddr)) port::forget(other.addr);
+    if (other.addr != nullptr && !knownRemote(*config, other.addr)) port::forget(other.addr);
   }
+  // Learned keys belong to the remote they were learned on; a new remote starts from defaults
+  // (unchanged behaviour: pairing has always reset them).
   pairingAddr[0] = '\0';
   pairingName[0] = '\0';
   drainKeys();
@@ -433,9 +449,10 @@ bool forgetAll() {
     const Peer b = port::bond(static_cast<uint8_t>(i - 1));
     if (b.addr != nullptr) port::forget(b.addr);
   }
-  const bool changed = config->peerAddr[0] != '\0' || config->prevKeyUsage != 0 || config->nextKeyUsage != 0;
+  const bool changed = anyKnownRemote(*config) || config->prevKeyUsage != 0 || config->nextKeyUsage != 0;
   config->peerAddr[0] = '\0';
   config->peerName[0] = '\0';
+  for (auto& known : config->knownAddr) known[0] = '\0';
   config->prevKeyUsage = kUsageNone;
   config->nextKeyUsage = kUsageNone;
   bondMissing = false;
