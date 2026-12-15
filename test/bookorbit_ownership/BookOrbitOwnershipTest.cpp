@@ -291,3 +291,47 @@ TEST_F(HeldEvents, ANewerHeldEventOfThatAccountIsKept) {
   EXPECT_EQ(held.page, 6);
   EXPECT_EQ(held.timestamp, 1800000900u);
 }
+
+// Review 810e8e7 (below threshold): a torn owned record of 15 to 30 bytes keeps its position (as
+// the short-read branch already did) and holds every upload; 4/6/14/31 bytes decode as before.
+TEST_F(Ownership, TornOwnedRecordsKeepThePositionAndHoldUploads) {
+  readAs(kA, 3, 1800000000);
+  const auto full = HalStorage::readTestFile(kCache + "/progress.bin");
+  ASSERT_EQ(full.size(), ProgressRecord::OWNED_SIZE);
+  for (size_t size = ProgressRecord::TIMESTAMPED_SIZE + 1; size < ProgressRecord::OWNED_SIZE; ++size) {
+    HalStorage::registerTestFile(kCache + "/progress.bin", {full.begin(), full.begin() + size});
+    const auto local = BookOrbitSyncStateStore::readLocal(kCache);
+    ASSERT_TRUE(local.has) << size;
+    EXPECT_EQ(local.page, 3) << size;
+    EXPECT_EQ(local.timestamp, 1800000000u) << size;
+    EXPECT_TRUE(local.owner.damaged) << size;
+    EXPECT_EQ(syncAs(kA), ClaimDecision::Foreign) << size;
+    EXPECT_EQ(syncAs(kB), ClaimDecision::Foreign) << size;
+  }
+  for (const size_t size : {size_t{1}, size_t{5}, size_t{13}}) {
+    HalStorage::registerTestFile(kCache + "/progress.bin", {full.begin(), full.begin() + size});
+    EXPECT_FALSE(BookOrbitSyncStateStore::readLocal(kCache).has) << size;
+  }
+}
+
+// Review 810e8e7 (below threshold): every failed attempt notes Pending/Offline; the same record
+// again is not rewritten.
+TEST_F(Ownership, TheSameSyncStateRecordIsNotRewritten) {
+  BookOrbitSyncState::Record r;
+  r.owner = kA;
+  r.document = std::string(32, 'd');
+  r.state = BookOrbitSyncState::State::Pending;
+  r.reason = BookOrbitSyncState::Reason::Offline;
+  r.local.has = true;
+  r.local.timestamp = 1800000000;
+  const std::string tmp = kCache + "/bosync_" + kA + "_" + r.document + ".json.tmp";
+  ASSERT_TRUE(BookOrbitSyncStateStore::save(kCache, r));
+  const size_t writes = HalStorage::writeOpenAttempts(tmp);
+  EXPECT_GT(writes, 0u);
+  ASSERT_TRUE(BookOrbitSyncStateStore::save(kCache, r));
+  ASSERT_TRUE(BookOrbitSyncStateStore::save(kCache, r));
+  EXPECT_EQ(HalStorage::writeOpenAttempts(tmp), writes);
+  r.local.timestamp += 60;  // a new event: written
+  ASSERT_TRUE(BookOrbitSyncStateStore::save(kCache, r));
+  EXPECT_GT(HalStorage::writeOpenAttempts(tmp), writes);
+}

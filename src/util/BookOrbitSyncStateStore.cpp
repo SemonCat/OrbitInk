@@ -99,6 +99,8 @@ bool save(const std::string& cachePath, const BookOrbitSyncState::Record& record
   BookOrbitSyncState::Record existing;
   const bool hasExisting = load(cachePath, record.owner, record.document, existing);
   if (!BookOrbitSyncState::shouldReplace(hasExisting ? &existing : nullptr, record)) return true;
+  // The same record again (every failed attempt notes Pending/Offline): no SD write.
+  if (hasExisting && BookOrbitSyncState::encode(existing) == BookOrbitSyncState::encode(record)) return true;
   return writeRecord(path, record);
 }
 

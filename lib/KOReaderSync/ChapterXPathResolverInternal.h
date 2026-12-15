@@ -783,7 +783,7 @@ class BoundedVisibleTextCounter final : public BoundedHtmlScanner {
 
 // Raw visible offset -> XPointer (engine units). Exclusive: anchor BEFORE the code point at
 // `target` (zero-based),
-// used for page/selection offsets. Inclusive: anchor AFTER the target-th code point (1-based),
+// used for page-start offsets. Inclusive: anchor AFTER the target-th code point (1-based),
 // used for percentage progress so the output matches CrossPoint's findXPathForProgress.
 // A target on whitespace never anchors there: it carries forward to the next non-whitespace
 // code point, which is the first thing a reader would see.

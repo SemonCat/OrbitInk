@@ -53,11 +53,14 @@ inline bool loadProgress(const std::string& cachePath, int& spineIndex, int& pag
   if (dataSize < 0) return false;
   const size_t got = static_cast<size_t>(dataSize);
   ProgressRecord::Value value;
-  if (got == fileSize) {
-    if (!ProgressRecord::decode(data, got, value)) return false;  // 4/6/14/31-byte records
+  if (got == fileSize && ProgressRecord::decode(data, got, value)) {
+    // 4/6/14/31-byte records
+  } else if (got == fileSize && got < ProgressRecord::TIMESTAMPED_SIZE) {
+    return false;  // shorter than any timestamped record and not a 4/6-byte one
   } else if (got >= ProgressRecord::TIMESTAMPED_SIZE && fileSize > ProgressRecord::TIMESTAMPED_SIZE) {
-    // Short read of an owned record, or a longer file than any format: the leading position is
-    // still readable (older firmware reads exactly these 14 bytes), the owner is not.
+    // Short read of an owned record, a 15-30 byte file (a torn owned record), or a longer file
+    // than any format: the leading position is still readable (older firmware reads exactly
+    // these 14 bytes), the owner is not, so no account may upload it.
     if (!ProgressRecord::decode(data, ProgressRecord::TIMESTAMPED_SIZE, value)) return false;
     value.owner.damaged = true;
   } else {
