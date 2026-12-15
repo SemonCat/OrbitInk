@@ -7,6 +7,16 @@
 
 #include "CrossPointSettings.h"
 #include "components/UITheme.h"
+#include "util/SideButtonOrientation.h"
+
+static_assert(static_cast<int>(side_buttons::Orientation::LandscapeClockwise) == GfxRenderer::LandscapeClockwise &&
+                  static_cast<int>(side_buttons::Orientation::PortraitInverted) == GfxRenderer::PortraitInverted &&
+                  static_cast<int>(side_buttons::Orientation::LandscapeCounterClockwise) ==
+                      GfxRenderer::LandscapeCounterClockwise,
+              "side_buttons::Orientation must mirror GfxRenderer::Orientation");
+static_assert(static_cast<int>(side_buttons::Layout::NextPrev) == CrossPointSettings::NEXT_PREV &&
+                  static_cast<int>(side_buttons::Layout::Disabled) == CrossPointSettings::SIDE_BUTTONS_DISABLED,
+              "side_buttons::Layout must mirror CrossPointSettings::SIDE_BUTTON_LAYOUT");
 
 bool MappedInputManager::isNavDirectionSwapped() const {
   // Key the swap on the orientation the screen is *actually* rendered at, not the persisted reader
@@ -58,27 +68,17 @@ bool MappedInputManager::mapButton(const Button button, bool (HalGPIO::*fn)(uint
       // Power button bypasses remapping.
       return (gpio.*fn)(HalGPIO::BTN_POWER);
     case Button::PageBack:
-      // Reader page navigation uses side buttons and can be swapped via settings.
-      switch (sideLayout) {
-        case CrossPointSettings::PREV_NEXT:
-          return (gpio.*fn)(HalGPIO::BTN_UP);
-        case CrossPointSettings::NEXT_PREV:
-          return (gpio.*fn)(HalGPIO::BTN_DOWN);
-        case CrossPointSettings::SIDE_BUTTONS_DISABLED:
-        default:
-          return false;
-      }
-    case Button::PageForward:
-      // Reader page navigation uses side buttons and can be swapped via settings.
-      switch (sideLayout) {
-        case CrossPointSettings::PREV_NEXT:
-          return (gpio.*fn)(HalGPIO::BTN_DOWN);
-        case CrossPointSettings::NEXT_PREV:
-          return (gpio.*fn)(HalGPIO::BTN_UP);
-        case CrossPointSettings::SIDE_BUTTONS_DISABLED:
-        default:
-          return false;
-      }
+    case Button::PageForward: {
+      // Reader page navigation uses side buttons, laid out by sideButtonLayout and, opt-in, swapped
+      // in landscape (CrossPoint 2.1 "Orient Side Buttons"; util/SideButtonOrientation.h).
+      const auto physical = side_buttons::pageButton(
+          static_cast<side_buttons::Layout>(sideLayout), button == Button::PageForward,
+          side_buttons::swapped(static_cast<side_buttons::Orientation>(renderer.getOrientation()),
+                                SETTINGS.sideButtonFollowOrientation != 0));
+      if (physical == side_buttons::Physical::Up) return (gpio.*fn)(HalGPIO::BTN_UP);
+      if (physical == side_buttons::Physical::Down) return (gpio.*fn)(HalGPIO::BTN_DOWN);
+      return false;
+    }
     case Button::NavNext:
       // Logical "next item" navigation: side Down + front Right, with the control axis flipped in
       // INVERTED / LANDSCAPE_CCW (frontButtonFollowOrientation) so it matches the rotated hint labels.
