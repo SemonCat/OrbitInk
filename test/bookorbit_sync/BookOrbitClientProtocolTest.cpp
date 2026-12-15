@@ -1331,3 +1331,61 @@ TEST_F(BookOrbitClientProtocolTest, StockFirstReadbackFromTheWebRecordWithServer
   EXPECT_EQ(e, BookOrbitSyncClient::OK);
   EXPECT_EQ(classify(sent, e, selected).state, BookOrbitSyncState::State::Verified);
 }
+
+// Real stock 3.11 negative control: a first push of 0.068966 was read back from the shared web
+// record as 0.069 (and 0.011905 as 0.0119) at the same exact XPath. 3.11 stores the percentage at
+// two decimals of a percent; only that validated shared echo may differ by its rounding.
+TEST_F(BookOrbitClientProtocolTest, StockFourDecimalRoundingOfTheSharedWebEchoVerifies) {
+  struct Case {
+    float sent;
+    const char* served;
+  };
+  for (const Case c : {Case{0.068966f, "0.069"}, Case{0.011905f, "0.0119"}, Case{0.5f, "0.5"},
+                       Case{0.123456f, "0.1235"}}) {
+    const auto sent = pushOf("/body/DocFragment[3]/body/p[7]/text()[1].40", c.sent, kNow);
+    const std::string body = std::string(R"({"progress":"/body/DocFragment[3]/body/p[7]/text()[1].40","percentage":)") +
+                             c.served + R"(,"timestamp":1791072042,"device":"web","device_id":"bookorbit-web"})";
+    Rig rig({{200, R"({"timestamp":1791072000})"}, {200, body}});
+    BookOrbitProgress selected;
+    EXPECT_EQ(rig.session.updateProgressAndVerify(sent, nullptr, &selected), BookOrbitSyncClient::OK) << body;
+    EXPECT_EQ(rig.fake->requests.size(), 2u);  // one PUT, one readback GET, never a second write
+    EXPECT_EQ(rig.fake->requests[0].method, "PUT");
+    EXPECT_EQ(classify(sent, BookOrbitSyncClient::OK, selected).state, BookOrbitSyncState::State::Verified);
+  }
+}
+
+TEST_F(BookOrbitClientProtocolTest, RoundingToleranceNeverConfirmsAnotherOrStaleRecord) {
+  const auto sent = pushOf("/body/DocFragment[3]/body/p[7]/text()[1].40", 0.068966f, kNow);
+  const std::string path = "/body/DocFragment[3]/body/p[7]/text()[1].40";
+  const auto web = [](const std::string& progress, const char* pct, long long ts) {
+    return R"({"progress":")" + progress + R"(","percentage":)" + pct + R"(,"timestamp":)" + std::to_string(ts) +
+           R"(,"device":"web","device_id":"bookorbit-web"})";
+  };
+  const std::vector<std::string> unconfirmed = {
+      web("/body/DocFragment[3]/body/p[8]/text()[1].40", "0.069", 1791072042),  // wrong path
+      web("/body/DocFragment[3]/body/p[7]/text()[1].41", "0.069", 1791072042),  // wrong offset
+      web(path, "0.069", 1791071999),                                           // stale: before our push
+      web(path, "0.0691", 1791072042),                                          // out of rounding tolerance
+      web(path, "0.0689", 1791072042),
+      web(path, "0.06896", 1791072042),  // not 3.11's four-decimal grid
+      // A silent drop: the server kept an older position (3.11 drops a late push that is not further).
+      web("/body/DocFragment[2]/body/p[1]/text()[1].0", "0.05", 1791072042),
+      // Ordinary device rows keep the strict rule: exact time and percentage, no rounding.
+      R"({"progress":")" + path + R"(","percentage":0.069,"timestamp":1791072000,"device":"X4C","device_id":"other"})",
+      R"({"progress":")" + path + R"(","percentage":0.069,"timestamp":1791072000})",
+      R"({"progress":")" + path + R"(","percentage":0.068966,"timestamp":1791072001})",
+      // Another document echoed back.
+      R"({"document":"fedcba9876543210fedcba9876543210","progress":")" + path +
+          R"(","percentage":0.069,"timestamp":1791072042,"device":"web","device_id":"bookorbit-web"})",
+  };
+  for (const auto& body : unconfirmed) {
+    Rig rig({{200, R"({"timestamp":1791072000})"}, {200, body}});
+    const auto e = rig.session.updateProgressAndVerify(sent);
+    EXPECT_NE(e, BookOrbitSyncClient::OK) << body;
+    EXPECT_EQ(rig.fake->requests.size(), 2u) << body;
+  }
+  // The ordinary client path still verifies its own exact echo.
+  Rig exact({{200, R"({"timestamp":1791072000})"},
+             {200, R"({"progress":")" + path + R"(","percentage":0.068966,"timestamp":1791072000})"}});
+  EXPECT_EQ(exact.session.updateProgressAndVerify(sent), BookOrbitSyncClient::OK);
+}

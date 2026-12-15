@@ -33,11 +33,26 @@ struct BookOrbitProgress {
   std::string deviceId;
   int64_t timestamp = 0;  // Unix timestamp of last update, as reported by the server
 
+  // The shared web record (reading_progress) BookOrbit 3.11 serves on GET: never a device row.
+  bool isSharedWebRecord() const { return device == "web" && deviceId == "bookorbit-web"; }
+
   bool isWebReset() const {
     return percentage == 0.0f && progress == "/body/DocFragment[1]/body" && device == "web" &&
            deviceId == "bookorbit-web";
   }
 };
+
+// Does the readback GET confirm the PUT? Pure, so the protocol tests pin it.
+//   Device row (any device but the shared web record): the exact XPointer, the exact origin time
+//   and the percentage within float noise (1e-6).
+//   Shared web record (3.11 answers the first readback from reading_progress): the exact XPointer,
+//   the same document, a time at or after the push (server time), and a percentage on 3.11's
+//   four-decimal grid within half a unit of ours: its storage round trip is
+//   Math.round(p * 10000) / 10000 (0.068966 is served as 0.069, 0.011905 as 0.0119). Nothing
+//   looser: a record the server
+//   kept instead of ours (a dropped late push) has another path, an older time or another
+//   percentage, and stays unconfirmed.
+bool readbackConfirms(const BookOrbitProgress& sent, const BookOrbitProgress& selected);
 
 /**
  * HTTP client for the BookOrbit-specific API surface: authentication/test-connection, progress
