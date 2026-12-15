@@ -703,45 +703,63 @@ class BoundedXPathParagraphResolver final : public AncestryRecordingScanner {
   std::string xpath_;
 };
 
-// Text-node bookkeeping shared by the two offset resolvers. text()[N] counts the non-empty text
-// runs that are DIRECT children of the innermost open element: an element edge (open or close)
-// or a comment/PI/CDATA boundary ends a run. Whitespace-only runs are numbered like any other,
-// as CrossPoint 2.0.0 does (crengine decides some of those from computed style we do not have).
+// CREngine text-node model shared by the two offset resolvers, matching BookOrbit v3.11.0
+// position-converter (chapter-text-index.ts emitRun, xpointer.utils.ts), which KOReader and the
+// clips lane also use. Page caches keep RAW visible offsets; only the XPointer is in engine units:
+//   - a text run is the character data between two boundaries (element edge, comment, PI, CDATA)
+//     directly inside one element;
+//   - text()[k] counts only runs that contain something other than ASCII space/tab/CR/LF;
+//     whitespace-only runs are skipped;
+//   - inside a run, each run of ASCII whitespace (including a leading one) is one engine code
+//     point; Unicode spaces (U+00A0, U+3000, ...) and astral code points count once each.
 class TextNodeScanner : public AncestryRecordingScanner {
  protected:
-  void onChildOpened(const char* name, bool recorded) override {
-    (void)name;
-    if (recorded) textNodeIndexAtDepth_[ancestryDepth()] = 0;
-    pendingTextNode_ = true;
+  static bool isEngineSpace(uint32_t cp) { return cp == ' ' || cp == '\t' || cp == '\n' || cp == '\r'; }
+
+  void onChildOpened(const char* /*name*/, bool recorded) override {
+    if (recorded) runIndexAtDepth_[ancestryDepth()] = 0;
+    pendingRun_ = true;
   }
-  void onChildClosed(const char* name, bool recorded) override {
-    (void)name;
-    (void)recorded;
-    pendingTextNode_ = true;
-  }
-  void onMarkupBoundary() override { pendingTextNode_ = true; }
+  void onChildClosed(const char* /*name*/, bool /*recorded*/) override { pendingRun_ = true; }
+  void onMarkupBoundary() override { pendingRun_ = true; }
   void onBodyOpen() override {
     AncestryRecordingScanner::onBodyOpen();
-    textNodeIndexAtDepth_[0] = 0;
-    pendingTextNode_ = true;
+    runIndexAtDepth_[0] = 0;
+    pendingRun_ = true;
   }
 
-  // Call for every counted code point before using currentTextNode()/offsetInTextNode().
-  void advanceTextNode(uint32_t offset) {
-    if (pendingTextNode_) {
-      textNodeIndexAtDepth_[ancestryDepth()]++;
-      textNodeStart_ = offset;
-      pendingTextNode_ = false;
+  // Call for every counted code point before using the accessors below.
+  void advanceRun(uint32_t cp) {
+    if (pendingRun_) {
+      pendingRun_ = false;
+      runHasText_ = false;
+      engineCount_ = 0;
+      lastWasSpace_ = false;
+    }
+    const bool space = isEngineSpace(cp);
+    if (!space || !lastWasSpace_) {
+      engineIndex_ = engineCount_++;
+    } else {
+      engineIndex_ = engineCount_ - 1;  // folded into the previous whitespace code point
+    }
+    lastWasSpace_ = space;
+    if (!space && !runHasText_) {
+      runHasText_ = true;
+      runIndexAtDepth_[ancestryDepth()]++;
     }
   }
-  int currentTextNode() const { return textNodeIndexAtDepth_[ancestryDepth()]; }
-  uint32_t offsetInTextNode(uint32_t offset) const { return offset - textNodeStart_; }
-  bool textNodeEnded() const { return pendingTextNode_; }
+  bool runHasText() const { return runHasText_; }
+  int currentRunIndex() const { return runIndexAtDepth_[ancestryDepth()]; }  // valid when runHasText()
+  uint32_t engineIndex() const { return engineIndex_; }
+  bool runEnded() const { return pendingRun_; }
 
  private:
-  int textNodeIndexAtDepth_[MAX_XPATH_DEPTH + 1] = {};
-  bool pendingTextNode_ = true;
-  uint32_t textNodeStart_ = 0;
+  int runIndexAtDepth_[MAX_XPATH_DEPTH + 1] = {};
+  bool pendingRun_ = true;
+  bool runHasText_ = false;
+  bool lastWasSpace_ = false;
+  uint32_t engineCount_ = 0;
+  uint32_t engineIndex_ = 0;
 };
 
 // Counts all visible body code points (VisibleText rule). Replaces the <p>-only
@@ -763,7 +781,8 @@ class BoundedVisibleTextCounter final : public BoundedHtmlScanner {
   uint32_t textEnd_ = 0;
 };
 
-// Visible offset -> XPointer. Exclusive: anchor BEFORE the code point at `target` (zero-based),
+// Raw visible offset -> XPointer (engine units). Exclusive: anchor BEFORE the code point at
+// `target` (zero-based),
 // used for page/selection offsets. Inclusive: anchor AFTER the target-th code point (1-based),
 // used for percentage progress so the output matches CrossPoint's findXPathForProgress.
 // A target on whitespace never anchors there: it carries forward to the next non-whitespace
@@ -790,15 +809,16 @@ class BoundedOffsetXPathResolver final : public TextNodeScanner {
 
  protected:
   void onVisibleCodepoint(uint32_t cp, uint32_t offset) override {
-    advanceTextNode(offset);
+    advanceRun(cp);
     if (offset < target_) return;
-    if (visibletext::isAnchorWhitespace(cp)) {
+    if (isEngineSpace(cp)) {
       carried_ = true;
       return;
     }
+    // Raw visible offset in, CREngine run index and engine offset out (see TextNodeScanner).
     const bool after = mode_ == Mode::Inclusive && !carried_;
-    const uint32_t charOff = offsetInTextNode(offset) + (after ? 1 : 0);
-    xpath_ = buildParagraphXPath(spineIndex, ancestryPath(), ancestryDepth(), currentTextNode(), charOff,
+    const uint32_t charOff = engineIndex() + (after ? 1 : 0);
+    xpath_ = buildParagraphXPath(spineIndex, ancestryPath(), ancestryDepth(), currentRunIndex(), charOff,
                                  /*includeZeroOffset=*/true);
     anchoredOffset_ = offset;
     requestStop();
@@ -813,8 +833,13 @@ class BoundedOffsetXPathResolver final : public TextNodeScanner {
 };
 
 // XPointer -> visible offset, the inverse of BoundedOffsetXPathResolver.
-//   text()[k].c  -> the code point at index c of that text node; a pointer at or past the node's
-//                   end clamps to its last code point (so the page shown still contains it).
+//   text()[k].c  -> raw offset of the c-th CREngine code point of the k-th non-whitespace run
+//                   (TextNodeScanner); a pointer at or past the run's end clamps to its last
+//                   non-whitespace code point (so the page shown still contains it).
+// Backward compatibility: XPaths written by 5c88962 counted raw code points and whitespace-only
+// runs. They differ from engine units only inside runs with repeated/leading ASCII whitespace or
+// after a whitespace-only run, so they still resolve inside the same element; the error is bounded
+// by that element's whitespace and the element-start fallback below catches missing runs.
 //   element only -> the first non-whitespace code point at or after the element's start
 //                   (an empty <p> therefore resolves to the next real text, not to nothing).
 // If the text node is missing but the element exists, the element rule applies.
@@ -866,20 +891,22 @@ class BoundedXPathOffsetResolver final : public TextNodeScanner {
   }
 
   void onVisibleCodepoint(uint32_t cp, uint32_t offset) override {
-    advanceTextNode(offset);
+    advanceRun(cp);
     if (resolved_) return;
-    const bool whitespace = visibletext::isAnchorWhitespace(cp);
+    const bool whitespace = isEngineSpace(cp);
     if (seekingText_) {
       if (!whitespace) resolve(offset);
       return;
     }
     if (!elementFound_ || matched_ != target_.stepCount) return;
     if (!whitespace && !fallbackOffset_.has_value()) fallbackOffset_ = offset;
-    if (ancestryDepth() == target_.stepCount && !depthCapped() && target_.textNode > 0 &&
-        currentTextNode() == target_.textNode) {
+    // Engine offset c names the c-th CREngine code point of run k. A whitespace target (folded
+    // or not) lands on the next non-whitespace code point of the run, which is what is drawn.
+    if (ancestryDepth() == target_.stepCount && !depthCapped() && target_.textNode > 0 && !whitespace &&
+        runHasText() && currentRunIndex() == target_.textNode) {
       inTargetNode_ = true;
       lastTargetNodeOffset_ = offset;
-      if (offsetInTextNode(offset) == target_.charOffset) resolve(offset);
+      if (engineIndex() >= target_.charOffset) resolve(offset);
     }
   }
 

@@ -144,3 +144,47 @@ TEST(VisibleOffset, ProgressModeMatchesCrossPointForThePlanTable) {
   feed(d, wrap("<p id='filepos1'></p><div><span>春夏秋冬</span></div><div><span>東西南北</span></div>"));
   EXPECT_EQ(d.getXPath(), std::string(kRoot) + "/div[1]/span[1]/text()[1].4");
 }
+
+// XPointers use CREngine units (BookOrbit v3.11.0 chapter-text-index.ts emitRun); page caches keep
+// raw offsets. The conversion happens only at the XPointer boundary, both ways.
+TEST(VisibleOffset, AsciiWhitespaceRunsFoldToOneEngineCodepoint) {
+  const std::string x = wrap("<p>甲   乙丙</p>");
+  EXPECT_EQ(xpathAt(x, 4), std::string(kRoot) + "/p[1]/text()[1].2");
+  EXPECT_EQ(offsetOf(x, std::string(kRoot) + "/p[1]/text()[1].2"), 4u);
+  EXPECT_EQ(offsetOf(x, std::string(kRoot) + "/p[1]/text()[1].1"), 4u);  // the folded space: next drawn char
+}
+
+TEST(VisibleOffset, WhitespaceOnlyRunsAreNotTextNodes) {
+  const std::string x = wrap("<p>  <b>甲</b>乙</p>");
+  EXPECT_EQ(xpathAt(x, 3), std::string(kRoot) + "/p[1]/text()[1].0");
+  EXPECT_EQ(xpathAt(x, 2), std::string(kRoot) + "/p[1]/b[1]/text()[1].0");
+  EXPECT_EQ(offsetOf(x, std::string(kRoot) + "/p[1]/text()[1].0"), 3u);
+}
+
+TEST(VisibleOffset, LeadingSpaceCountsOnceUnicodeSpacesAndAstralCountEach) {
+  const std::string x = wrap("<p>\n    甲　　乙&nbsp;𠀀丙</p>");
+  // raw: \n0 sp1-4 甲5 　6 　7 乙8 nbsp9 𠀀10 丙11; engine: ws0 甲1 　2 　3 乙4 nbsp5 𠀀6 丙7
+  EXPECT_EQ(xpathAt(x, 0), std::string(kRoot) + "/p[1]/text()[1].1");
+  EXPECT_EQ(xpathAt(x, 8), std::string(kRoot) + "/p[1]/text()[1].4");
+  EXPECT_EQ(xpathAt(x, 11), std::string(kRoot) + "/p[1]/text()[1].7");
+  for (uint32_t raw : {5u, 6u, 7u, 8u, 9u, 10u, 11u}) {
+    EXPECT_EQ(offsetOf(x, xpathAt(x, raw)), raw) << raw;
+  }
+}
+
+TEST(VisibleOffset, CommentSplitsRunsLikeTheDom) {
+  const std::string x = wrap("<p>甲<!-- note -->乙</p>");
+  EXPECT_EQ(xpathAt(x, 1), std::string(kRoot) + "/p[1]/text()[2].0");
+  EXPECT_EQ(offsetOf(x, std::string(kRoot) + "/p[1]/text()[2].0"), 1u);
+}
+
+TEST(VisibleOffset, IndentedMarkupRoundTripsEveryDrawnCodepoint) {
+  const std::string x = wrap("\n  <div>\n    <p>第一  段\t文字</p>\n    <p>  第二<em> 段 </em>  完</p>\n  </div>\n");
+  const uint32_t n = total(x);
+  for (uint32_t o = 0; o < n; ++o) {
+    BoundedOffsetXPathResolver r(o);
+    feed(r, x);
+    if (!r.hasMatch()) continue;
+    EXPECT_EQ(offsetOf(x, r.getXPath()), r.anchoredOffset()) << o << " " << r.getXPath();
+  }
+}
