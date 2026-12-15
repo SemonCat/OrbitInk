@@ -621,11 +621,254 @@ def after_suite(args, fx, state, flog, failures):
     run('offline-empty',enter().shot('offline.bmp','offline without catalog: downloaded view remains usable'),{'offline':True})
     run('error',enter().shot('error.bmp','server rejection and Retry'),{'catalog_status':400})
 
+    phase2_flows(args, fx, run, need, steps, enter, tool, shots)
+
     # Exit is reachable using front/side buttons; final active activity is Home.
     log,_ = run('exit',tool(enter(),7).wait(600).shot('home.bmp','Exit returns to Home'))
     need(log.count('Entering activity: Home') >= 2,'Exit did not return Home')
     (Path(args.keep)/'geometry.json').write_text(json.dumps(geometry,indent=2))
     return shots
+
+
+# ---- Library 87fa0ad phase 2 (bulk download, manifest, dashboard, v1 index migration) -------------
+# All against the fixture bridge's nonproduction manifest/dashboard/section models; no socket.
+P2_CAPS = ["catalogBulkManifest", "catalogDashboardSections"]
+
+
+def _std_hash_path(work: Path, path: str) -> str:
+    """BookOrbitLocalState::cachePathFor() for the host simulator: std::hash<std::string> of the
+    path, from a two-line helper built with the same host toolchain as the simulator."""
+    exe = work.parent / "_std_hash"
+    if not exe.exists():
+        src = work.parent / "_std_hash.cpp"
+        src.write_text('#include <functional>\n#include <iostream>\n#include <string>\n'
+                       'int main(int, char** v) { std::cout << std::hash<std::string>{}(v[1]); }\n')
+        subprocess.run(["g++", "-O1", "-o", str(exe), str(src)], check=True)
+    out = subprocess.run([str(exe), path], capture_output=True, text=True, check=True).stdout.strip()
+    return "/.crosspoint/epub_" + out
+
+
+def _v2_records(index2: Path):
+    data = index2.read_bytes()
+    owner = data[5:21]
+    recs = []
+    for off in range(512, len(data) - 511, 512):
+        r = data[off:off + 512]
+        field = lambda a, n: r[a:a + n].split(b"\0", 1)[0]
+        recs.append({"bookId": field(0, 24), "fileId": field(24, 24), "hash": field(48, 33), "path": field(121, 128),
+                     "title": field(249, 112), "authors": field(361, 64),
+                     "size": r[493:497], "at": r[497:501]})
+    return owner, recs
+
+
+def _legacy_checksum(b: bytes) -> int:
+    s = 0x3C
+    for x in b:
+        s = ((s << 1 | s >> 7) & 0xFF) ^ x
+    return s
+
+
+def _utf8_cut(b: bytes, cap: int) -> bytes:
+    if len(b) < cap:
+        return b
+    b = b[:cap - 1]
+    while b and (b[-1] & 0xC0) == 0x80:
+        b = b[:-1]
+    if b and b[-1] >= 0xC0:
+        b = b[:-1]
+    return b
+
+
+def write_legacy_index(lib_dir: Path) -> bytes:
+    """Rewrite a version 2 library directory as the version 1 layout 5c88962 shipped (index.bin:
+    "BOLI", version 1, the 16-byte owner, then 368-byte records; src/util/BookOrbitLibraryStore.cpp
+    legacy codec), dropping index2.bin, ids/, keys.bin and view_*.bin. Returns the index bytes."""
+    owner, recs = _v2_records(lib_dir / "index2.bin")
+    out = bytearray(b"BOLI" + bytes([1]) + owner)
+    for r in recs:
+        rec = bytearray(368)
+        for off, cap, value in ((0, 24, r["bookId"]), (24, 24, r["fileId"]), (48, 33, r["hash"]), (81, 128, r["path"])):
+            rec[off:off + len(value)] = value
+        title, authors = _utf8_cut(r["title"], 96), _utf8_cut(r["authors"], 48)
+        rec[209:209 + len(title)] = title
+        rec[305:305 + len(authors)] = authors
+        rec[353:357], rec[357:361] = r["size"], r["at"]
+        rec[361] = 0x01
+        rec[367] = _legacy_checksum(bytes(rec[:367]))
+        out += rec
+    for name in ("index2.bin", "keys.bin"):
+        (lib_dir / name).unlink(missing_ok=True)
+    for view in lib_dir.glob("view_*.bin"):
+        view.unlink()
+    shutil.rmtree(lib_dir / "ids", ignore_errors=True)
+    (lib_dir / "index.bin").write_bytes(bytes(out))
+    return bytes(out)
+
+
+def phase2_flows(args, fx, run, need, steps, enter, tool, shots):
+    p2 = fx.parent / "phase2"
+    if p2.exists():
+        shutil.rmtree(p2)
+    shutil.copytree(fx, p2)
+    catalog = json.loads((p2 / "catalog.json").read_text())
+    catalog["capabilities"] = P2_CAPS
+    catalog["dashboard"] = {"readingGoal": {"goalBooks": 24, "completedBooks": 7, "year": 2026},
+                            "readingStreak": {"currentStreak": 5, "longestStreak": 12,
+                                              "lastSevenDays": [True, False, True, True, True, True, True]}}
+    (p2 / "catalog.json").write_text(json.dumps(catalog, ensure_ascii=False))
+    series_ids = sorted({b["seriesId"] for b in catalog["books"] if b.get("seriesId")},
+                        key=lambda sid: catalog_series_name(catalog, sid))
+    first_series = [b for b in catalog["books"] if b.get("seriesId") == series_ids[0]]
+    keep = Path(args.keep)
+
+    def series(f, index=0):
+        steps(tool(f, 4), 'DOWN', 6).press('ENTER').wait(700)  # 作者、系列與分類 -> 系列
+        return steps(f, 'DOWN', index).press('ENTER').wait(900)
+
+    def manifests(routes):
+        return [(q, st) for m, path, q, st in routes if m == 'GET' and path == '/plugin/catalog/manifest']
+
+    def downloads(routes):
+        return [path for m, path, q, st in routes if path.endswith('/download') and st == 200]
+
+    def lib_dir(name):
+        dirs = list((keep / name / 'fs_/.crosspoint/bookorbit').glob('lib_*'))
+        return dirs[0] if dirs else None
+
+    def records(name):
+        d = lib_dir(name)
+        index2 = d / 'index2.bin' if d else None
+        return (index2.stat().st_size - 512) // 512 if index2 and index2.exists() else -1
+
+    # Dashboard: refreshed by the idle library (widgets + three single-section rows), shown by its
+    # tool, then Home draws the cached shelf and summary without any request of its own.
+    f = enter().wait(2600)
+    tool(f, 9).wait(400).shot('dashboard.bmp', 'phase 2: dashboard (goal, streak, continue, up next, recent, want)')
+    f.press('BACK').wait(500)
+    tool(f, 7).wait(1500).shot('home-shelf.bmp', 'phase 2: Home shelf from the cached dashboard')
+    log, routes = run('p2-dashboard', f, fixture=p2)
+    got = {path for m, path, q, st in routes if path.startswith('/plugin/catalog/dashboard') and st == 200}
+    need(got == {'/plugin/catalog/dashboard', '/plugin/catalog/dashboard/sections/up-next-in-series',
+                 '/plugin/catalog/dashboard/sections/recently-added', '/plugin/catalog/dashboard/sections/want-to-read'},
+         f'p2-dashboard: dashboard routes {sorted(got)}')
+    need(any(q.get('section') == 'up-next-in-series' for m, path, q, st in routes if path == '/plugin/catalog/dashboard'),
+         'p2-dashboard: widgets request did not name its single section')
+    need(lib_dir('p2-dashboard') is not None and (lib_dir('p2-dashboard') / 'dashboard.bin').exists(),
+         'p2-dashboard: dashboard cache not written')
+    need('Entering activity: Home' in log.split('BookOrbitCatalogBrowser', 1)[-1], 'p2-dashboard: Exit did not reach Home')
+
+    # Bulk: a named series -> 下載此清單 -> confirmation with count/size/space -> run -> summary.
+    f = series(enter())
+    tool(f, 9).wait(1500).shot('bulk-confirm.bmp', 'phase 2: bulk confirmation (books, size, free space)')
+    f.press('ENTER').wait(6000).shot('bulk-summary.bmp', 'phase 2: bulk summary after the run')
+    f.press('BACK').wait(500).press('BACK').wait(400).shot('bulk-tools.bmp', 'phase 2: tools with the finished job')
+    _, routes = run('p2-bulk', f, fixture=p2)
+    m = manifests(routes)
+    need(bool(m) and all(q.get('format') == 'epub' and q.get('seriesId') == str(series_ids[0]) for q, st in m),
+         f'p2-bulk: manifest not scoped to the series as EPUB ({m})')
+    need(len(downloads(routes)) == len(first_series), f'p2-bulk: {len(downloads(routes))} downloads, expected {len(first_series)}')
+    need(records('p2-bulk') == len(first_series), f'p2-bulk: {records("p2-bulk")} index records')
+    need(not any(r[1].startswith('/plugin/catalog/books/') and r[1].count('/') == 4 for r in routes),
+         'p2-bulk: a per-book detail request was made (the manifest carries every file)')
+
+    # Replacement confirmation: a planned, unfinished job is never replaced silently. A new
+    # 下載此清單 (here for the same series list) asks first; Back keeps the old job with nothing
+    # planned again; only Confirm on 取代 creates and plans the new job.
+    f = series(enter())
+    tool(f, 9).wait(1500).press('BACK').wait(500)          # planned, nothing downloaded: resumable
+    tool(f, 9).wait(600).shot('bulk-replace.bmp', 'phase 2: replace the unfinished job? (confirmation)')
+    f.press('BACK').wait(500).shot('bulk-replace-kept.bmp', 'phase 2: Back kept the old job')
+    tool(f, 9).wait(600).press('ENTER').wait(1500).shot('bulk-replaced-confirm.bmp', 'phase 2: new job planned')
+    log, routes = run('p2-replace', f, fixture=p2)
+    m = manifests(routes)
+    need(len(m) == 2 and all(q.get('seriesId') == str(series_ids[0]) for q, st in m) and not downloads(routes),
+         f'p2-replace: plans {[q.get("seriesId") for q, st in m]} / downloads {downloads(routes)}'
+         ' (want: one plan before the question, one after Confirm, none after Back)')
+
+    # Edition change with reading state: two books of the finished series get a new server file;
+    # one of them carries reading state (owner-tagged progress, another account's held event), so
+    # only the other is replaced. The kept one and its files stay byte for byte.
+    edition = fx.parent / "phase2-edition"
+    shutil.copytree(p2, edition, dirs_exist_ok=True)
+    cat = json.loads((edition / "catalog.json").read_text())
+    changed = first_series[:2]
+    for b in cat["books"]:
+        if b["id"] in (c["id"] for c in changed):
+            newer = f"book-{b['id']}-v2.epub"
+            fixture_epub.write(edition / newer, title=f"{b['title']}（第二版）")
+            b["files"][0]["file"] = newer
+            cat.setdefault("contentVersions", {})[str(b["files"][0]["id"])] = "2026-12-01T00:00:00.000Z"
+    (edition / "catalog.json").write_text(json.dumps(cat, ensure_ascii=False))
+    kept_state = {}
+
+    def edition_sd(work):
+        shutil.copytree(keep / 'p2-bulk/fs_', work / 'fs_')
+        (work / 'shots').mkdir()
+        # The finished job of p2-bulk is discarded, so the new plan is not a replacement question.
+        for job in (work / 'fs_/.crosspoint/bookorbit').glob('lib_*/bulk*'):
+            shutil.rmtree(job) if job.is_dir() else job.unlink()
+        _, recs = _v2_records(next((work / 'fs_/.crosspoint/bookorbit').glob('lib_*')) / 'index2.bin')
+        by_id = {r["bookId"].decode(): r["path"].decode() for r in recs}
+        path = by_id[str(changed[0]["id"])]
+        cache = work / 'fs_' / _std_hash_path(work, path).lstrip('/')
+        cache.mkdir(parents=True, exist_ok=True)
+        (cache / 'progress.bin').write_bytes(bytes(14) + b'\x4f' + bytes(range(16)))  # 31-byte owned record
+        (cache / ('bosync_held_' + 'b' * 32 + '_' + 'd' * 32 + '.json')).write_text('{"held":1}')
+        kept_state.update(path=path, other=by_id[str(changed[1]["id"])],
+                          files={p.name: p.read_bytes() for p in cache.iterdir()},
+                          epub=(work / 'fs_' / path.lstrip('/')).read_bytes())
+
+    # Books are on the card now, so Home's hero (the first ENTER) would resume one: go to 書庫
+    # through the focus order hero -> recent 1 -> recent 2 -> 書庫 instead.
+    f = series(Flow().press('DOWN', 400).press('DOWN', 400).press('DOWN', 400).press('ENTER').wait(1400))
+    tool(f, 9).wait(1500).shot('edition-confirm.bmp', 'phase 2: confirmation: 1 replacement, 1 kept for reading state')
+    f.press('ENTER').wait(3000).shot('edition-summary.bmp', 'phase 2: summary with the kept book needing attention')
+    _, routes = run('p2-edition', f, fixture=edition, make=edition_sd)
+    if kept_state:
+        root = keep / 'p2-edition/fs_'
+        need((root / kept_state['path'].lstrip('/')).read_bytes() == kept_state['epub'],
+             'p2-edition: the book with reading state was replaced')
+        cache = root / _std_hash_path(keep / 'p2-edition', kept_state['path']).lstrip('/')
+        need({p.name: p.read_bytes() for p in cache.iterdir() if p.name in kept_state['files']} == kept_state['files'],
+             'p2-edition: reading state of the kept book changed')
+        need((root / kept_state['other'].lstrip('/')).read_bytes() == (edition / f"book-{changed[1]['id']}-v2.epub").read_bytes(),
+             'p2-edition: the book without reading state was not replaced by the verified new edition')
+        need(len(downloads(routes)) == 1, f'p2-edition: {len(downloads(routes))} downloads, expected 1')
+
+    # Migration: the finished bulk card rewritten as 5c88962's version 1 index; opening the library
+    # migrates it (index.bin is read, never changed) and the downloaded view lists every book.
+    legacy = {}
+
+    def legacy_sd(work):
+        shutil.copytree(keep / 'p2-bulk/fs_', work / 'fs_')
+        (work / 'shots').mkdir()
+        d = next((work / 'fs_/.crosspoint/bookorbit').glob('lib_*'))
+        legacy['bytes'] = write_legacy_index(d)
+
+    f = enter().wait(2500)
+    tool(f, 3).wait(900).shot('migrated-local.bmp', 'phase 2: downloaded view after the v1 -> v2 index migration')
+    log, _ = run('p2-migration', f, {'offline': True}, p2, legacy_sd)
+    if legacy:
+        d = lib_dir('p2-migration')
+        need(d is not None and (d / 'index.bin').read_bytes() == legacy['bytes'], 'p2-migration: legacy index.bin changed')
+        need(records('p2-migration') == len(first_series), f'p2-migration: {records("p2-migration")} migrated records')
+        need(d is not None and len(list((d / 'ids').glob('*.id'))) == len(first_series), 'p2-migration: sidecars missing')
+
+    # A server without the phase 2 capabilities: the bulk plan reports it, and nothing else breaks.
+    old = fx.parent / "phase2-old-server"
+    shutil.copytree(p2, old, dirs_exist_ok=True)
+    cat = json.loads((old / "catalog.json").read_text())
+    cat.pop("capabilities", None)
+    (old / "catalog.json").write_text(json.dumps(cat, ensure_ascii=False))
+    f = series(enter().wait(2600))
+    tool(f, 9).wait(1500).shot('unsupported.bmp', 'phase 2: bulk on a server without the manifest')
+    _, routes = run('p2-unsupported', f, fixture=old)
+    need(any(path == '/plugin/catalog/manifest' and st == 404 for m, path, q, st in routes) and not downloads(routes),
+         'p2-unsupported: manifest 404 not observed or something downloaded')
+
+
+def catalog_series_name(catalog, sid):
+    return next(b["seriesName"] for b in catalog["books"] if b.get("seriesId") == sid)
 
 
 if __name__ == "__main__":

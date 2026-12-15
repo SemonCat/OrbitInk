@@ -663,7 +663,12 @@ void BookOrbitHomeActivity::renderJournal() {
       } else {
         snprintf(meta, sizeof(meta), "%s", s.downloaded ? tr(STR_BO_DOWNLOADED) : pct);
       }
-      if (meta[0] && L.recentMetaDy >= 0) renderer.drawText(SMALL_FONT_ID, tx, col.y + L.recentMetaDy, meta);
+      // Within the card's text column like the title and author: a dashboard label such as
+      // 其他裝置閱讀中 · 線上 is wider than a half-width card and ran into the next one.
+      if (meta[0] && L.recentMetaDy >= 0) {
+        const auto fitted = renderer.truncatedText(SMALL_FONT_ID, meta, tw);
+        renderer.drawText(SMALL_FONT_ID, tx, col.y + L.recentMetaDy, fitted.c_str());
+      }
       if (focus == i + 1) {
         JournalTheme::drawCropBrackets(renderer, col, journal::kBracketOutset, journal::kBracketLength,
                                        journal::kBracketStroke);
