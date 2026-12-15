@@ -816,6 +816,30 @@ bool Runner::mark(StepResult& r, const ItemState state, const uint8_t attempts, 
   return true;
 }
 
+// An index upsert's outcome as this step's result. Full is the index-full pause (the book stays
+// pending, nothing counted, the UI says the index is full), never a file error that a resume
+// would hit again on the same book; Invalid (an identifier that cannot be stored) fails only this
+// book; I/O failure and a disabled store pause on the card.
+bool Runner::indexed(const BookOrbitLibrary::Upsert result, StepResult& r, const uint8_t attempts) {
+  switch (result) {
+    case BookOrbitLibrary::Upsert::Ok:
+      return true;
+    case BookOrbitLibrary::Upsert::Full:
+      r.status = StepStatus::IndexFull;
+      r.error = Client::OK;
+      return false;
+    case BookOrbitLibrary::Upsert::Invalid:
+      mark(r, ItemState::Failed, attempts, StepStatus::Skipped);
+      return false;
+    case BookOrbitLibrary::Upsert::IoError:
+    case BookOrbitLibrary::Upsert::Disabled:
+      break;
+  }
+  r.status = StepStatus::Paused;
+  r.error = Client::FILE_ERROR;
+  return false;
+}
+
 StepResult Runner::resolveWithoutTransfer(const size_t index, const BookOrbitCatalogSnapshot::Item& item,
                                           const std::string& dest, Transfer& transfer) {
   StepResult r;
@@ -866,11 +890,7 @@ StepResult Runner::resolveWithoutTransfer(const size_t index, const BookOrbitCat
   if (!item.fileHash.empty() && (!item.sizeKnown || destSize == item.sizeBytes) &&
       ports_.partialMd5(dest) == item.fileHash) {
     const auto e = entryFor(item, dest, ports_.now(), true, item.sizeKnown);
-    if (library_.upsert(e) != BookOrbitLibrary::Upsert::Ok) {
-      r.status = StepStatus::Paused;
-      r.error = Client::FILE_ERROR;
-      return r;
-    }
+    if (!indexed(library_.upsert(e), r, attempts)) return r;
     mark(r, ItemState::AlreadyLocal, attempts, StepStatus::Skipped);
     return r;
   }
@@ -957,12 +977,9 @@ StepResult Runner::step() {
     case Client::OK: {
       consumedSinceFree_ += verify.size;
       const auto entry = entryFor(item, dest, ports_.now(), !item.fileHash.empty(), item.sizeKnown);
-      if (library_.upsert(entry) != BookOrbitLibrary::Upsert::Ok) {
-        // The verified file is on the card; the next run links it by hash (or reports it).
-        r.status = StepStatus::Paused;
-        r.error = Client::FILE_ERROR;
-        return r;
-      }
+      // The verified file is on the card; if it cannot be indexed now, the next run links it by
+      // hash (or reports it).
+      if (!indexed(library_.upsert(entry), r, attempts)) return r;
       mark(r, ItemState::Done, attempts, StepStatus::Downloaded);
       return r;
     }

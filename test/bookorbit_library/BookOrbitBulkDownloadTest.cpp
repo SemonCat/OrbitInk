@@ -409,6 +409,43 @@ TEST_F(BulkTest, AFullLibraryIndexPausesInsteadOfDroppingEntries) {
   EXPECT_TRUE(ports.downloads.empty());
 }
 
+// Review 4ed173d: a book already on the card with the right hash is linked by an index upsert;
+// with the index full that upsert answers Full, which was reported as a file error and resumed
+// into the same book again. It is the index-full pause, with the book still pending.
+TEST_F(BulkTest, LinkingAKnownFileIntoAFullIndexIsAnIndexFullPauseNotAFileErrorLoop) {
+  series(1);
+  const std::string path = dest(ports.books[0]);
+  testStorage().files[path] = bytesOf(ports.books[0].content);  // the right bytes, not indexed
+  auto l = lib();
+  ASSERT_EQ(l->upsert([] {
+              Entry e;
+              e.bookId = "seed";
+              e.path = "/BookOrbit/seed.epub";
+              return e;
+            }()),
+            BookOrbitLibrary::Upsert::Ok);
+  auto& bytes = testStorage().files[l->indexPath()];
+  uint8_t rec[BookOrbitLibrary::RECORD_BYTES];
+  for (size_t i = 1; i < BookOrbitLibrary::MAX_ENTRIES; i++) {
+    Entry e;
+    e.bookId = "x" + std::to_string(i);
+    e.path = "/BookOrbit/x.epub";
+    ASSERT_TRUE(BookOrbitLibrary::encode(e, rec));
+    bytes.insert(bytes.end(), rec, rec + sizeof(rec));
+  }
+  auto full = lib();
+  auto j = job();
+  ASSERT_TRUE(j->create(seriesScope(), 1));
+  ASSERT_EQ(plan(*j, ports).status, PlanStatus::Complete);
+  Runner runner(*j, *full, ports, owner("alice"), &digest);
+  const auto first = runner.step();
+  EXPECT_EQ(first.status, StepStatus::IndexFull);
+  EXPECT_NE(first.error, Client::FILE_ERROR);
+  EXPECT_EQ(j->state(0), ItemState::Pending) << "the book is neither failed nor counted";
+  EXPECT_EQ(runner.step().status, StepStatus::IndexFull) << "a resume reports the same pause";
+  EXPECT_TRUE(ports.downloads.empty());
+}
+
 TEST_F(BulkTest, AnotherAccountNeverSeesOrResumesTheJob) {
   series(3);
   auto alice = job("alice");

@@ -234,6 +234,7 @@ class Runner {
   enum class Transfer : uint8_t { None, Fresh, Replace, KeepState };
   bool spaceFor(uint64_t bytes);
   bool mark(StepResult& r, ItemState state, uint8_t attempts, StepStatus onSuccess);
+  bool indexed(BookOrbitLibrary::Upsert result, StepResult& r, uint8_t attempts);
   StepResult resolveWithoutTransfer(size_t index, const BookOrbitCatalogSnapshot::Item& item, const std::string& dest,
                                     Transfer& transfer);
 
