@@ -57,11 +57,32 @@ ORBITINK_EMBEDDED_ZH_TW_FONT_ASSET=... PLATFORMIO_BUILD_FLAGS='-Wno-narrowing -l
 | Seven names, but a file does not load (corrupt) | OrbitInk Kai for that size. The files are never changed or deleted. |
 | Settings name `GuanKiapTsingKhai`, files gone | Read at the stored size with OrbitInk Kai; the setting is kept. |
 | Complete package added after the profile chose OrbitInk Kai | The package replaces it once, after its reader and UI sizes load. |
-| OrbitInk Kai picked by the user | Kept, even with the package present. |
+| OrbitInk Kai picked by the user (settings list, reader text settings or web settings, including picking it again) | Kept, even with the package present. A size change alone does not count as picking. |
 | Any other SD, vector or built-in font | Unchanged. The UI's Chinese falls back to OrbitInk Kai when that font has none. |
 
 Section caches never cross variants: the embedded font ids hash the asset, and the
 built-in font ids in this variant hash only the styles it links.
+
+## Going back to an image without the font
+
+Settings saved by an embedded image select `OrbitInkKai`. On a zh-TW image built from this
+change or later without the asset (the standard `zh_tw_custom` image):
+
+- Chinese UI: switches to English, clears the selection and marks the zh-TW profile as not
+  applied. When the complete `GuanKiapTsingKhai` package is on the card and its reader and UI
+  sizes load, the profile applies from it on the same boot (also when OrbitInk Kai was picked by
+  hand). Otherwise the UI stays English, the profile is retried every boot, and an embedded image
+  flashed later applies OrbitInk Kai again.
+- Any other language: kept, as is the applied profile; only the selection is cleared and the
+  built-in font is used.
+- Theme, Home, Journal, performance and every other setting are left as they are. A real SD
+  family named `OrbitInkKai` is loaded as usual.
+
+Older images, such as `430d57c` and earlier, do not know about this. With Chinese selected they
+clear the font but keep the Chinese UI, which then has no glyphs on every boot, even after the
+package is restored. Before flashing one of them, either choose English under Settings, or put
+back the `.crosspoint/crossfade-settings.json` from before the embedded image and copy the
+complete package to `/fonts/GuanKiapTsingKhai/`.
 
 ## Checks
 
@@ -71,4 +92,5 @@ built-in font ids in this variant hash only the styles it links.
   `zh_tw_custom_profile_tests` cover the registry and profile rules.
 - Simulator: `CROSSFADE_SIM_ZH_TW_FONTS=<fonts dir> python3 scripts/sim_embedded_font_smoke.py --no-build`
   runs blank card, reader, legacy setting, partial, complete package, upgrade, user choice
-  and the corrupt-file cases.
+  and the corrupt-file cases. With `--plain`, against `simulator_x3_zh_tw` built without the
+  asset, it runs the rollback cases above.

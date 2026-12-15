@@ -59,6 +59,28 @@ constexpr bool shouldMoveToSdPackage(const bool fontProfileApplied, const bool e
   return fontProfileApplied && embeddedChosenByProfile && selectionIsEmbedded && assetsComplete(realSdMask);
 }
 
+// A settings file written by an embedded-font image can reach an image without the embedded font
+// (the standard zh-TW image, or the embedded one built without its asset). The stored
+// EMBEDDED_FONT_FAMILY then names nothing: left alone, the selection is cleared while the
+// language stays ZH_TW, the profile counts as applied, and the built-in Latin fonts draw the UI
+// as missing glyphs on every boot -- also after the SD package is restored.
+struct EmbeddedSelectionRecovery {
+  bool recover;          // drop the selection and the profile's embedded marker
+  bool reapplyProfile;   // zhTwCustomProfileApplied = 0: a complete, loadable package re-applies it
+  bool switchToEnglish;  // the Latin UI stays readable until then
+};
+
+// `selectionIsEmbedded`: the stored family is EMBEDDED_FONT_FAMILY. `familyOnCard`: a real SD
+// family of that name exists (kept and loaded as usual). Only a ZH_TW UI is changed: any other
+// language was the user's own choice and the built-in fonts render it, so the profile stays done
+// and never switches that user back to Chinese.
+constexpr EmbeddedSelectionRecovery embeddedSelectionRecovery(const bool imageHasEmbeddedFont,
+                                                              const bool selectionIsEmbedded,
+                                                              const bool familyOnCard, const bool languageIsZhTw) {
+  const bool recover = !imageHasEmbeddedFont && selectionIsEmbedded && !familyOnCard;
+  return {recover, recover && languageIsZhTw, recover && languageIsZhTw};
+}
+
 constexpr bool shouldApplyPerformanceDefaults(const bool fontProfileApplied,
                                               const bool performanceProfileApplied) {
   return fontProfileApplied && !performanceProfileApplied;

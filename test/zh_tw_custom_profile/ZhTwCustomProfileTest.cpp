@@ -1,5 +1,9 @@
 #include <gtest/gtest.h>
 
+#include <fstream>
+#include <iterator>
+#include <string>
+
 #include "CustomZhTwProfile.h"
 
 TEST(ZhTwCustomProfile, RequiresEveryPackagedFontSizeBeforeMigration) {
@@ -78,4 +82,70 @@ TEST(ZhTwCustomProfile, OnlyTheProfilesOwnEmbeddedChoiceMovesToACompletePackage)
   EXPECT_FALSE(CustomZhTwProfile::shouldMoveToSdPackage(true, true, false, full)) << "another font is selected";
   EXPECT_FALSE(CustomZhTwProfile::shouldMoveToSdPackage(true, true, true, full & ~(1u << 14))) << "incomplete";
   EXPECT_FALSE(CustomZhTwProfile::shouldMoveToSdPackage(false, true, true, full));
+}
+
+TEST(ZhTwCustomProfile, EmbeddedSelectionWithoutTheFontRecoversAReadableUi) {
+  // Settings saved by an embedded image (ZH_TW, OrbitInkKai, applied) on the standard image.
+  const auto r = CustomZhTwProfile::embeddedSelectionRecovery(false, true, false, true);
+  EXPECT_TRUE(r.recover);
+  EXPECT_TRUE(r.reapplyProfile) << "a complete package re-applies zh-TW";
+  EXPECT_TRUE(r.switchToEnglish) << "Latin UI until then";
+
+  const auto otherLanguage = CustomZhTwProfile::embeddedSelectionRecovery(false, true, false, false);
+  EXPECT_TRUE(otherLanguage.recover);
+  EXPECT_FALSE(otherLanguage.reapplyProfile) << "never switches a chosen language back to Chinese";
+  EXPECT_FALSE(otherLanguage.switchToEnglish);
+
+  EXPECT_FALSE(CustomZhTwProfile::embeddedSelectionRecovery(true, true, false, true).recover) << "image has it";
+  EXPECT_FALSE(CustomZhTwProfile::embeddedSelectionRecovery(false, true, true, true).recover)
+      << "a real SD family of that name loads as usual";
+  EXPECT_FALSE(CustomZhTwProfile::embeddedSelectionRecovery(false, false, false, true).recover)
+      << "other selections keep their existing handling";
+}
+
+TEST(ZhTwCustomProfile, RecoveredSettingsReachTheSdPackageOrStayInEnglish) {
+  const uint32_t full = CustomZhTwProfile::REQUIRED_SIZE_MASK;
+  const auto r = CustomZhTwProfile::embeddedSelectionRecovery(false, true, false, true);
+  const bool applied = !r.reapplyProfile;
+  EXPECT_EQ(CustomZhTwProfile::profileFont(applied, full, false), CustomZhTwProfile::ProfileFont::Sd);
+  EXPECT_EQ(CustomZhTwProfile::profileFont(applied, full & ~(1u << 28), false), CustomZhTwProfile::ProfileFont::None);
+  EXPECT_EQ(CustomZhTwProfile::profileFont(applied, 0, true), CustomZhTwProfile::ProfileFont::Embedded)
+      << "an embedded image reflashed later applies its font again";
+}
+
+namespace {
+std::string repoSource(const char* path) {
+  std::ifstream file(std::string(REPO_ROOT) + "/" + path);
+  return {std::istreambuf_iterator<char>(file), {}};
+}
+std::string between(const std::string& text, const char* from, const char* to) {
+  const auto a = text.find(from);
+  if (a == std::string::npos) return {};
+  const auto b = text.find(to, a);
+  return text.substr(a, b == std::string::npos ? std::string::npos : b - a);
+}
+size_t count(const std::string& text, const char* needle) {
+  size_t n = 0;
+  for (auto p = text.find(needle); p != std::string::npos; p = text.find(needle, p + 1)) ++n;
+  return n;
+}
+}  // namespace
+
+TEST(ZhTwCustomProfile, ExplicitFamilySelectionClearsTheProfilesEmbeddedMarker) {
+  // Settings list (device and web): both the built-in and SD branches of the family setter.
+  const auto setter = between(repoSource("src/SettingsList.h"), "s.valueSetter = [sdFamilyNames]", "return s;");
+  ASSERT_FALSE(setter.empty());
+  EXPECT_EQ(count(setter, "SETTINGS.zhTwEmbeddedFontAuto = 0;"), 2u);
+
+  // Reader text settings: a new family, or confirming the current one; the size tab leaves it.
+  const auto text = between(repoSource("src/activities/settings/TextSettingsActivity.cpp"),
+                            "void TextSettingsActivity::activateRow", "\n}\n");
+  const auto family = between(text, "case Tab::Family:", "case Tab::Size:");
+  ASSERT_FALSE(family.empty());
+  EXPECT_EQ(count(family, "SETTINGS.zhTwEmbeddedFontAuto = 0;"), 2u);
+  EXPECT_EQ(count(between(text, "case Tab::Size:", "default:"), "zhTwEmbeddedFontAuto"), 0u);
+  const auto applySize = between(repoSource("src/activities/settings/TextSettingsActivity.cpp"),
+                                 "void TextSettingsActivity::applySize", "\n}\n");
+  ASSERT_FALSE(applySize.empty());
+  EXPECT_EQ(count(applySize, "zhTwEmbeddedFontAuto"), 0u);
 }

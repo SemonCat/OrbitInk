@@ -24,6 +24,15 @@ Scenarios (each a fresh throwaway SD card; nothing is downloaded or copied by th
   broken-14     the same with a broken _14 (the UI size)
   broken-stored an earlier SD profile (GuanKiapTsingKhai @ 24) whose _24 is broken: read at 24 pt
                 through the embedded font, the setting kept, the other sizes still real files
+
+With --plain, the same env built WITHOUT the asset (the standard zh-TW image), fed the settings an
+embedded image saves:
+  rollback      ZH_TW + OrbitInkKai on a blank card: an English UI with no missing glyph on this and
+                the next boot, the home/journal/performance markers and theme kept; once the complete
+                package is copied the zh-TW profile applies from it
+  rollback-own  the same selection made by the user, with the complete package present: zh-TW from it
+  rollback-lang another language with OrbitInkKai: the language and the applied profile are kept
+  rollback-bad  ZH_TW + OrbitInkKai with a 3-byte _14: English, the card's files unchanged
 The fonts directory (CROSSFADE_SIM_ZH_TW_FONTS) is only needed by partial/sd-package/upgrade/
 user-choice; it is read locally and copied into each throwaway card, never redistributed.
 """
@@ -66,6 +75,7 @@ def main() -> int:
     ap.add_argument("--keep")
     ap.add_argument("--video-driver", default="dummy")
     ap.add_argument("--timeout", type=int, default=90)
+    ap.add_argument("--plain", action="store_true", help="rollback scenarios on the image without the font")
     args = ap.parse_args()
     if not args.no_build:
         print("[embedded] build first (with ORBITINK_EMBEDDED_ZH_TW_FONT_ASSET): pio run -e " + PIOENV)
@@ -126,6 +136,9 @@ def main() -> int:
             size = bmp_size(work / "shots" / f) if (work / "shots" / f).exists() else None
             need(size == (EXPECTED_WIDTH, EXPECTED_HEIGHT), f"{name}: screenshot {f} missing or wrong size ({size})")
         return log
+
+    if args.plain:
+        return plain_scenarios(card, run, need, failures, fonts)
 
     # blank -------------------------------------------------------------------------------------
     w = card("blank")
@@ -237,6 +250,69 @@ def main() -> int:
         return 1
     print("\n[embedded] PASS: blank, reader, legacy, partial, sd-package, upgrade, user-choice, broken-28, "
           "broken-14, broken-stored")
+    return 0
+
+
+def plain_scenarios(card, run, need, failures, fonts) -> int:
+    import hashlib
+
+    saved = {"language": "ZH_TW", "sdFontFamilyName": "OrbitInkKai", "fontSize": 28, "uiTheme": 7,
+             "zhTwCustomProfileApplied": 1, "zhTwEmbeddedFontAuto": 1, "zhTwPerformanceProfileApplied": 1,
+             "zhTwHomeProfileApplied": 1, "zhTwJournalProfileApplied": 1, "bookOrbitSetupGuideDismissed": 1}
+
+    def check_clean(name, log):
+        need("Loaded embedded" not in log, f"{name}: this simulator has the embedded font; build it without")
+
+    w = card("rollback", settings=saved)
+    for boot in (0, 1):
+        log = run(f"rollback-{boot}", w, "2500:QUIT", [(2000, f"20-rollback-{boot}.bmp")])
+        check_clean("rollback", log)
+        s = settings_of(w)
+        need(s.get("language") == "EN" and s.get("sdFontFamilyName", "") == "" and
+             s.get("zhTwCustomProfileApplied") == 0 and s.get("zhTwEmbeddedFontAuto") == 0,
+             f"rollback boot {boot}: not on the readable English UI: {s}")
+        need(s.get("uiTheme") == 7 and s.get("zhTwPerformanceProfileApplied") == 1 and
+             s.get("zhTwHomeProfileApplied") == 1 and s.get("zhTwJournalProfileApplied") == 1,
+             f"rollback boot {boot}: other settings changed: {s}")
+    d = w / "fs_/fonts" / FAMILY
+    d.mkdir(parents=True, exist_ok=True)
+    for size in SIZES:
+        shutil.copy2(fonts / f"{FAMILY}_{size}.cpfont", d)
+    log = run("rollback-restored", w, "2500:QUIT", [(2000, "21-rollback-restored.bmp")])
+    s = settings_of(w)
+    need(s.get("language") == "ZH_TW" and s.get("sdFontFamilyName") == FAMILY and
+         s.get("zhTwCustomProfileApplied") == 1, f"rollback: the restored package did not re-apply zh-TW: {s}")
+    need("Applied X3 zh-TW font profile (SD package)" in log, "rollback: profile log line missing")
+
+    w = card("rollback-own", settings={**saved, "zhTwEmbeddedFontAuto": 0, "fontSize": 22}, sizes=SIZES)
+    log = run("rollback-own", w, "2500:QUIT", [(2000, "22-rollback-own.bmp")])
+    s = settings_of(w)
+    need(s.get("language") == "ZH_TW" and s.get("sdFontFamilyName") == FAMILY and
+         s.get("zhTwCustomProfileApplied") == 1, f"rollback-own: not on the SD package: {s}")
+
+    w = card("rollback-lang", settings={**saved, "language": "FR"}, sizes=SIZES)
+    log = run("rollback-lang", w, "2500:QUIT", [(2000, "23-rollback-lang.bmp")])
+    s = settings_of(w)
+    need(s.get("language") == "FR" and s.get("zhTwCustomProfileApplied") == 1 and s.get("sdFontFamilyName", "") == "",
+         f"rollback-lang: the chosen language or profile changed: {s}")
+
+    w = card("rollback-bad", settings=saved, sizes=SIZES)
+    (w / "fs_/fonts" / FAMILY / f"{FAMILY}_14.cpfont").write_bytes(b"bad")
+    d = w / "fs_/fonts" / FAMILY
+    before = {f.name: hashlib.sha256(f.read_bytes()).hexdigest() for f in sorted(d.glob("*.cpfont"))}
+    log = run("rollback-bad", w, "2500:QUIT", [(2000, "24-rollback-bad.bmp")])
+    s = settings_of(w)
+    need(s.get("language") == "EN" and s.get("zhTwCustomProfileApplied") == 0,
+         f"rollback-bad: a package whose UI size does not load was applied: {s}")
+    need({f.name: hashlib.sha256(f.read_bytes()).hexdigest() for f in sorted(d.glob("*.cpfont"))} == before,
+         "rollback-bad: a font file on the card changed")
+
+    if failures:
+        print("\n[embedded] FAIL:")
+        for f in failures:
+            print("  - " + f)
+        return 1
+    print("\n[embedded] PASS (plain image): rollback, rollback-own, rollback-lang, rollback-bad")
     return 0
 
 

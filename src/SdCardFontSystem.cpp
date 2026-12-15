@@ -164,6 +164,30 @@ void SdCardFontSystem::begin(GfxRenderer& renderer) {
   // only after every packaged size is visible on SD. This keeps a missing or
   // partially-copied font folder from switching the UI to a language the
   // built-in Latin fonts cannot render.
+  // Settings from an embedded-font image on an image without the font: see
+  // CustomZhTwProfile::embeddedSelectionRecovery. Runs before the profile below, which then
+  // re-applies itself from a complete package whose resident sizes load (tryProfile), and otherwise
+  // leaves the English UI in place and tries again next boot. An embedded image reflashed later
+  // re-applies the embedded font the same way.
+  {
+    const auto recovery = CustomZhTwProfile::embeddedSelectionRecovery(
+        embedded_font::linkedAsset() != nullptr,
+        std::strcmp(SETTINGS.sdFontFamilyName, CustomZhTwProfile::EMBEDDED_FONT_FAMILY) == 0,
+        registry_.findFamily(CustomZhTwProfile::EMBEDDED_FONT_FAMILY) != nullptr,
+        SETTINGS.language == static_cast<uint8_t>(Language::ZH_TW));
+    if (recovery.recover) {
+      SETTINGS.zhTwEmbeddedFontAuto = 0;
+      if (recovery.reapplyProfile) SETTINGS.zhTwCustomProfileApplied = 0;
+      if (recovery.switchToEnglish) {
+        SETTINGS.language = static_cast<uint8_t>(Language::EN);
+        I18N.setLanguage(Language::EN);
+      }
+      SETTINGS.clearSdFontFamily();  // built-in reader size; saves
+      LOG_ERR("SDFS", "Embedded font %s is not in this image; %s", CustomZhTwProfile::EMBEDDED_FONT_FAMILY,
+              recovery.reapplyProfile ? "English UI until the zh-TW SD package loads" : "using the built-in font");
+    }
+  }
+
   // Sizes counted from real files only: the embedded entries a partial package is topped up with
   // (SdCardFontRegistry::addEmbeddedFamilies) never make it "complete".
   const auto* customFamily = registry_.findFamily(CustomZhTwProfile::FONT_FAMILY);

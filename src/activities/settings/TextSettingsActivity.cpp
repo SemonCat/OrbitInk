@@ -358,9 +358,15 @@ void TextSettingsActivity::activateRow(int row) {
         // gesture/key or a sleep. Saved here, not inside applyFamily, so the
         // SD write happens outside its RenderLock.
         if (currentFamilyIndex_ == row) {
+          SETTINGS.zhTwEmbeddedFontAuto = 0;  // the user's family; see SettingsList.h
           SETTINGS.saveToFile();
         }
         requestUpdate();
+      } else if (SETTINGS.zhTwEmbeddedFontAuto != 0) {
+        // Confirming the family the zh-TW profile picked makes it the user's choice, so a
+        // complete SD package found later no longer replaces it.
+        SETTINGS.zhTwEmbeddedFontAuto = 0;
+        SETTINGS.saveToFile();
       }
       break;
     case Tab::Size:
