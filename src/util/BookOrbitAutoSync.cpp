@@ -151,6 +151,27 @@ struct SyncStateNote {
     save(record);
     return record;
   }
+  // The pull policy's "local is the remote's position" input (BookOrbitSyncState::sameAsRemote):
+  // equal anchors, our own push of this very event (after an anchor-format upgrade the strings
+  // differ), or a record already found on this event's own page. Never for a web reset, whose
+  // stage/mark/acknowledge handshake must run even at the same anchor. The stored record is read
+  // only when the cheap checks do not already decide.
+  bool sameAsRemote(const bool hasLocal, const bool validRemote, const std::string& localXpath,
+                    const BookOrbitProgress& remote) const {
+    if (!hasLocal || !validRemote) return false;
+    const uint64_t remoteTimestamp = static_cast<uint64_t>(remote.timestamp);
+    const bool anchorsEqual = localXpath == remote.progress;
+    const bool ownEvent = BookOrbitSyncState::remoteIsOwnEvent(local, remote.deviceId, remoteTimestamp,
+                                                                BookOrbitStats::statsDeviceId());
+    bool knownEquivalent = false;
+    if (!anchorsEqual && !ownEvent && !remote.isWebReset() && usable() && remoteTimestamp == local.timestamp) {
+      BookOrbitSyncState::Record stored;
+      knownEquivalent = BookOrbitSyncStateStore::load(cachePath, owner, document, stored) &&
+                        BookOrbitSyncState::remoteKnownEquivalent(&stored, owner, document, local, remote.progress,
+                                                                  remoteTimestamp);
+    }
+    return BookOrbitSyncState::sameAsRemote(anchorsEqual, remote.isWebReset(), ownEvent, knownEquivalent);
+  }
   bool repeatSuppressed(const BookOrbitProgress& remote) const {
     if (!usable()) return false;
     BookOrbitSyncState::Record stored;
@@ -441,7 +462,7 @@ ProgressSyncRetry::Outcome synchronizeProgress(const std::string& epubPath, GfxR
     remoteCandidate.bookOrbitReset = remote.isWebReset();
     remoteCandidate.owner = note.owner;
   }
-  const bool localSameRemote = hasLocal && validRemote && saved.xpath == remote.progress;
+  const bool localSameRemote = note.sameAsRemote(hasLocal, validRemote, saved.xpath, remote);
   const bool localSameDeferred = hasLocal && hasDeferred && !deferred.xpath.empty() && saved.xpath == deferred.xpath;
   const bool remoteSameDeferred = validRemote && hasDeferred && deferred.samePositionAs(remoteCandidate);
   const SyncAction action =
@@ -684,7 +705,7 @@ SyncNowResult syncNow(const std::string& epubPath, GfxRenderer& renderer, std::s
             ? ProgressPullPolicy::decideLegacy(remoteState, hasDeferred)
             : ProgressPullPolicy::decide(
                   {hasLocal, localTimestamp, remoteState, validRemote ? static_cast<uint64_t>(remote.timestamp) : 0,
-                   hasLocal && validRemote && saved.xpath == remote.progress, hasDeferred,
+                   note.sameAsRemote(hasLocal, validRemote, saved.xpath, remote), hasDeferred,
                    hasDeferred ? deferred.timestamp : 0,
                    hasLocal && hasDeferred && !deferred.xpath.empty() && saved.xpath == deferred.xpath,
                    validRemote && hasDeferred && deferred.samePositionAs(remoteCandidate)});
@@ -740,6 +761,12 @@ SyncNowResult syncNow(const std::string& epubPath, GfxRenderer& renderer, std::s
 
   // The scoped Session (including its SecureHttpClient transport) is destroyed before mapping.
   if (applyDeferred && !ProgressSyncDeferred::applyForBook(epubPath, renderer)) {
+    // The staged record was this event on its own page: nothing moved, and the record is now
+    // remembered as equivalent. A success with nothing to change, never a load failure.
+    if (ProgressSyncDeferred::lastApplyResult() == ProgressSyncDeferred::ApplyResult::SamePosition) {
+      KOReaderAutoSync::recordProviderSuccess(true);
+      return SyncNowResult::ALREADY_SYNCED;
+    }
     DeferredProgress pending;
     if (!ProgressSyncDeferred::pendingForBook(epubPath, pending)) return SyncNowResult::LOCAL_LOAD_FAILED;
   }

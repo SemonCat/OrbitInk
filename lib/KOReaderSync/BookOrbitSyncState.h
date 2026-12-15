@@ -84,6 +84,11 @@ struct Record {
   std::string remoteXpath;
   float remotePercentage = 0.0f;
   uint64_t remoteTimestamp = 0;
+  // A server record already resolved to this local event's own page (equal event time, page
+  // containment checked against the local layout): the same position written in another anchor
+  // format. Remembered so later syncs neither pull nor restage it (review 810e8e7 #2).
+  std::string equivalentXpath;
+  uint64_t equivalentTimestamp = 0;
 };
 
 // Same reading event: equal origin timestamp (or, without one, equal page) and equal anchor.
@@ -102,6 +107,42 @@ inline State effective(const Record* record, const std::string& owner, const std
     return State::Pending;  // read on since: the new event is not yet confirmed
   }
   return record->state;
+}
+
+// The event itself, without its derived anchor or recorded account.
+inline LocalSnapshot eventIdentity(const LocalSnapshot& local) {
+  LocalSnapshot id = local;
+  id.xpath.clear();  // the anchor is derived and may be recomputed; the event is time + page
+  id.owner = {};
+  return id;
+}
+
+// --- Same position across anchor formats (review 810e8e7 #2) -------------------------------
+// The server's record is this installation's own push of this very event: same device id and the
+// same origin time. After an upgrade its XPointer is in the old anchor format and no longer equal
+// to the recomputed local one, yet it names the same reading event and must not be pulled.
+inline bool remoteIsOwnEvent(const LocalSnapshot& local, const std::string& remoteDeviceId,
+                             const uint64_t remoteTimestamp, const std::string& ourDeviceId) {
+  return local.has && !local.legacy && local.timestamp != 0 && remoteTimestamp == local.timestamp &&
+         !ourDeviceId.empty() && remoteDeviceId == ourDeviceId;
+}
+
+// The stored record says this exact remote record was already found on this event's page.
+inline bool remoteKnownEquivalent(const Record* record, const std::string& owner, const std::string& document,
+                                  const LocalSnapshot& local, const std::string& remoteXpath,
+                                  const uint64_t remoteTimestamp) {
+  return record && record->owner == owner && record->document == document && !record->equivalentXpath.empty() &&
+         record->equivalentXpath == remoteXpath && record->equivalentTimestamp == remoteTimestamp &&
+         remoteTimestamp == local.timestamp && sameLocal(eventIdentity(record->local), eventIdentity(local));
+}
+
+// The pull policy's "local is the same position as remote" input. A web reset is never the same
+// position, even at the same anchor: its handshake (stage, mark, acknowledge) must run
+// (review 810e8e7 #3). Otherwise equal anchors, our own event, or a known equivalent are.
+inline bool sameAsRemote(const bool anchorsEqual, const bool remoteIsWebReset, const bool ownEvent,
+                         const bool knownEquivalent) {
+  if (remoteIsWebReset) return false;
+  return anchorsEqual || ownEvent || knownEquivalent;
 }
 
 // 3.11 drops a late push that is not further and keeps answering with the same older record.
@@ -166,13 +207,6 @@ inline bool shouldReplace(const Record* existing, const Record& next) {
 // event as Foreign and must not upload it with its own credentials -- not even on an automatic
 // retry of a push that failed under the first account. A new reading event is claimed afresh.
 enum class ClaimDecision : uint8_t { Take, Own, Foreign };
-
-inline LocalSnapshot eventIdentity(const LocalSnapshot& local) {
-  LocalSnapshot id = local;
-  id.xpath.clear();  // the anchor is derived and may be recomputed; the event is time + page
-  id.owner = {};
-  return id;
-}
 
 // An event saved by this firmware records its account in progress.bin: that decides directly.
 // Events without one (saved by older firmware, or with no account configured) need the claim.

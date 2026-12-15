@@ -97,6 +97,29 @@ bool save(const std::string& cachePath, const BookOrbitSyncState::Record& record
   return writeRecord(path, record);
 }
 
+bool recordEquivalent(const std::string& cachePath, const std::string& owner, const std::string& document,
+                      const BookOrbitSyncState::LocalSnapshot& local, const std::string& remoteXpath,
+                      const uint64_t remoteTimestamp) {
+  const std::string path = pathFor(cachePath, owner, document);
+  if (path.empty() || remoteXpath.empty() || !local.has) return false;
+  BookOrbitSyncState::Record record;
+  record.owner = owner;
+  record.document = document;
+  record.state = BookOrbitSyncState::State::Verified;
+  record.local = local;
+  record.local.owner = {};
+  record.equivalentXpath = remoteXpath;
+  record.equivalentTimestamp = remoteTimestamp;
+  BookOrbitSyncState::Record existing;
+  if (load(cachePath, owner, document, existing) && existing.state == record.state &&
+      existing.equivalentXpath == remoteXpath && existing.equivalentTimestamp == remoteTimestamp &&
+      BookOrbitSyncState::sameLocal(BookOrbitSyncState::eventIdentity(existing.local),
+                                    BookOrbitSyncState::eventIdentity(local))) {
+    return true;  // already recorded: no SD write
+  }
+  return writeRecord(path, record);
+}
+
 BookOrbitSyncState::LocalSnapshot readLocal(const std::string& cachePath) {
   BookOrbitSyncState::LocalSnapshot local;
   int spine = 0, page = 0, pages = 0;

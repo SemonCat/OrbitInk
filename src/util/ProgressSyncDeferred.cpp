@@ -175,7 +175,22 @@ std::optional<int> readerSpine(const std::shared_ptr<Epub>& epub) {
   return ProgressMapper::targetSpine(epub, {deferred.xpath, deferred.percentage});
 }
 
+namespace {
+ApplyResult lastApply = ApplyResult::NotApplied;
+bool applyForBookImpl(const std::string& path, GfxRenderer& renderer);
+}  // namespace
+
+ApplyResult lastApplyResult() { return lastApply; }
+
 bool applyForBook(const std::string& path, GfxRenderer& renderer) {
+  lastApply = ApplyResult::NotApplied;
+  const bool applied = applyForBookImpl(path, renderer);
+  if (applied) lastApply = ApplyResult::Applied;
+  return applied;
+}
+
+namespace {
+bool applyForBookImpl(const std::string& path, GfxRenderer& renderer) {
   const DeferredProgress deferred = APP_STATE.deferredProgress;
   if (deferred.provider != 2 || !deferred.forBook(path) || !FsHelpers::hasEpubExtension(path)) return false;
 
@@ -266,7 +281,22 @@ bool applyForBook(const std::string& path, GfxRenderer& renderer) {
 
   if (hasLocal && localTimestamp == deferred.timestamp) {
     if (mapped->spineIndex == localSpine && mapped->pageNumber == localPage) {
-      persistClear(/*disableQuickResume=*/true, &deferred);
+      // Same event, same page, another anchor format (an old push of ours, or a record this
+      // device pulled earlier): remember it as this event's equivalent so the next sync does not
+      // stage it again. Nothing is rewritten in progress.bin.
+      if (deferred.provider == 2) {
+        BookOrbitSyncState::LocalSnapshot local;
+        local.has = true;
+        local.timestamp = localTimestamp;
+        local.legacy = localLegacy;
+        local.spine = static_cast<uint16_t>(localSpine);
+        local.page = static_cast<uint16_t>(localPage);
+        local.pages = static_cast<uint16_t>(localPages);
+        BookOrbitSyncStateStore::recordEquivalent(epub->getCachePath(), deferred.owner, deferred.document, local,
+                                                  deferred.xpath, deferred.timestamp);
+      }
+      persistClear(/*disableQuickResume=*/false, &deferred);
+      lastApply = ApplyResult::SamePosition;
       return false;
     }
     // Seconds-granularity tie: the fetched server position is canonical. Applying it once and
@@ -288,5 +318,6 @@ bool applyForBook(const std::string& path, GfxRenderer& renderer) {
   Storage.remove(SLEEP_FRAME_FILE);
   return true;
 }
+}  // namespace
 
 }  // namespace ProgressSyncDeferred

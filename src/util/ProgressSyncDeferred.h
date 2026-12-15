@@ -27,4 +27,11 @@ std::optional<int> readerSpine(const std::shared_ptr<Epub>& epub);
 // failures keep the handoff for a later normal boot.
 bool applyForBook(const std::string& path, GfxRenderer& renderer);
 
+// What the last applyForBook() call did. SamePosition: the staged remote is this local event on
+// its own page (equal event time); progress.bin is unchanged, the handoff cleared, and the remote
+// is remembered as this event's equivalent so it is not staged again (review 810e8e7 #2). For a
+// manual sync that is a success, not a load failure.
+enum class ApplyResult : uint8_t { NotApplied, Applied, SamePosition };
+ApplyResult lastApplyResult();
+
 }  // namespace ProgressSyncDeferred

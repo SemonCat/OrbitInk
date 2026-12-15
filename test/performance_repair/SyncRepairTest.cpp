@@ -405,6 +405,94 @@ TEST_F(SyncRepair, SectionMetadataValidatesFinalizationBoundsAndIoFailures) {
   EXPECT_FALSE(sectionmetadata::paragraphIndexForPage(truncated, 0));
 }
 
+// Review 810e8e7 #2: a staged record that resolves to this very event's own page (equal event
+// time, other anchor format) is not a pull. Nothing in progress.bin moves, quick resume stays,
+// the record is remembered as this event's equivalent, and the next decision is AlreadySynced,
+// so it is never staged again.
+TEST_F(SyncRepair, EqualTimeRecordOnTheSamePageIsRememberedNotReapplied) {
+  GfxRenderer renderer;
+  const auto candidate = remote(true);  // maps to spine 1, page 0
+  EpubReaderUtils::haveProgress = true;
+  EpubReaderUtils::spine = 1;
+  EpubReaderUtils::page = 0;
+  EpubReaderUtils::pages = 0;
+  EpubReaderUtils::timestamp = candidate.timestamp;
+  ASSERT_TRUE(ProgressSyncDeferred::stage(candidate));
+  APP_STATE.quickResumeSkipRenderEligible = true;
+  EXPECT_FALSE(ProgressSyncDeferred::applyForBook("/book.epub", renderer));
+  EXPECT_EQ(ProgressSyncDeferred::lastApplyResult(), ProgressSyncDeferred::ApplyResult::SamePosition);
+  EXPECT_EQ(EpubReaderUtils::saves, 0);
+  EXPECT_FALSE(APP_STATE.deferredProgress.valid());
+  EXPECT_TRUE(APP_STATE.quickResumeSkipRenderEligible);
+
+  BookOrbitSyncState::Record stored;
+  ASSERT_TRUE(BookOrbitSyncStateStore::load("/cache", candidate.owner, candidate.document, stored));
+  EXPECT_EQ(stored.state, BookOrbitSyncState::State::Verified);
+  BookOrbitSyncState::LocalSnapshot local;
+  local.has = true;
+  local.timestamp = candidate.timestamp;
+  local.spine = 1;
+  const bool equivalent = BookOrbitSyncState::remoteKnownEquivalent(&stored, candidate.owner, candidate.document,
+                                                                     local, candidate.xpath, candidate.timestamp);
+  EXPECT_TRUE(equivalent);
+  using namespace ProgressPullPolicy;
+  DecisionInput input{true, candidate.timestamp, RemoteState::Found, candidate.timestamp};
+  input.localSameAsRemote = BookOrbitSyncState::sameAsRemote(false, false, false, equivalent);
+  EXPECT_EQ(decide(input), SyncAction::AlreadySynced);
+  // A genuinely newer record (another device read on) is still pulled, equivalent or not.
+  input.remoteTimestamp = candidate.timestamp + 60;
+  input.localSameAsRemote = BookOrbitSyncState::remoteKnownEquivalent(
+      &stored, candidate.owner, candidate.document, local, candidate.xpath, input.remoteTimestamp);
+  EXPECT_EQ(decide(input), SyncAction::PullRemote);
+  // A deliberate reread is a new local event: the old equivalence no longer applies to it.
+  local.timestamp = candidate.timestamp + 120;
+  EXPECT_FALSE(BookOrbitSyncState::remoteKnownEquivalent(&stored, candidate.owner, candidate.document, local,
+                                                         candidate.xpath, candidate.timestamp));
+}
+
+TEST_F(SyncRepair, AnAppliedOrUnmappableRecordIsNotReportedAsSamePosition) {
+  GfxRenderer renderer;
+  ASSERT_TRUE(ProgressSyncDeferred::stage(remote(true)));
+  EXPECT_TRUE(ProgressSyncDeferred::applyForBook("/book.epub", renderer));  // no local event: applied
+  EXPECT_EQ(ProgressSyncDeferred::lastApplyResult(), ProgressSyncDeferred::ApplyResult::Applied);
+  EXPECT_FALSE(ProgressSyncDeferred::applyForBook("/book.epub", renderer));  // nothing staged
+  EXPECT_EQ(ProgressSyncDeferred::lastApplyResult(), ProgressSyncDeferred::ApplyResult::NotApplied);
+}
+
+// Review 810e8e7 #3: a web reset at the very anchor the device already shows still goes through
+// staging (so it is marked and acknowledged), instead of the same-position shortcut.
+TEST_F(SyncRepair, AWebResetAtTheSameAnchorIsStillStagedAndMarked) {
+  using namespace ProgressPullPolicy;
+  const uint64_t local = 1800000000;
+  DecisionInput input{true, local, RemoteState::Found, local + 30};
+  input.localSameAsRemote = BookOrbitSyncState::sameAsRemote(true, /*webReset=*/true, false, false);
+  EXPECT_FALSE(input.localSameAsRemote);
+  EXPECT_EQ(decide(input), SyncAction::PullRemote);
+  input.localSameAsRemote = BookOrbitSyncState::sameAsRemote(true, /*webReset=*/false, false, false);
+  EXPECT_EQ(decide(input), SyncAction::AlreadySynced);  // the 3.11 echo of our own push
+
+  // Through the real handoff: the reset lands on the page the device already shows and is
+  // still marked for acknowledgement, without rewriting progress.bin.
+  GfxRenderer renderer;
+  auto reset = remote(true);
+  reset.xpath = "/body/DocFragment[1]/body";
+  reset.percentage = 0.0f;
+  reset.bookOrbitReset = true;
+  EpubReaderUtils::haveProgress = true;
+  EpubReaderUtils::spine = 0;
+  EpubReaderUtils::page = 0;
+  EpubReaderUtils::pages = 0;
+  EpubReaderUtils::timestamp = reset.timestamp;
+  ASSERT_TRUE(ProgressSyncDeferred::stage(reset));
+  EXPECT_FALSE(ProgressSyncDeferred::applyForBook("/book.epub", renderer));
+  EXPECT_EQ(ProgressSyncDeferred::lastApplyResult(), ProgressSyncDeferred::ApplyResult::SamePosition);
+  EXPECT_EQ(EpubReaderUtils::saves, 0);
+  EXPECT_EQ(APP_STATE.bookOrbitResetPath, "/book.epub");
+  EXPECT_EQ(APP_STATE.bookOrbitResetTimestamp, reset.timestamp);
+  EXPECT_FALSE(APP_STATE.bookOrbitResetAcknowledged);
+  EXPECT_EQ(APP_STATE.bookOrbitResetOwner, reset.owner);
+}
+
 TEST_F(SyncRepair, StaleV34AndBothLanesV35SectionsAreNeverReadForAnchors) {
   // v36 combines the reader lane's v35 (indent byte in the header) and the sync lane's v35
   // (visible-text LUT). Neither 35 nor 34, final or partial sentinel (0xFE - (v - 28)), may be

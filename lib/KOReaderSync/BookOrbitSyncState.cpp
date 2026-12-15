@@ -46,6 +46,11 @@ std::string encode(const Record& record) {
     remote["pct"] = record.remotePercentage;
     remote["ts"] = record.remoteTimestamp;
   }
+  if (!record.equivalentXpath.empty()) {
+    JsonObject equiv = doc["equiv"].to<JsonObject>();
+    equiv["xpath"] = record.equivalentXpath;
+    equiv["ts"] = record.equivalentTimestamp;
+  }
   std::string out;
   serializeJson(doc, out);
   return out;
@@ -77,8 +82,11 @@ bool decode(const std::string& json, Record& out) {
   out.remoteXpath = remote["xpath"] | "";
   out.remotePercentage = remote["pct"] | 0.0f;
   out.remoteTimestamp = remote["ts"] | static_cast<uint64_t>(0);
+  JsonObjectConst equiv = doc["equiv"];
+  out.equivalentXpath = equiv["xpath"] | "";
+  out.equivalentTimestamp = equiv["ts"] | static_cast<uint64_t>(0);
   return out.local.xpath.size() <= MAX_XPATH && out.remoteXpath.size() <= MAX_XPATH &&
-         std::isfinite(out.remotePercentage);
+         out.equivalentXpath.size() <= MAX_XPATH && std::isfinite(out.remotePercentage);
 }
 
 }  // namespace BookOrbitSyncState

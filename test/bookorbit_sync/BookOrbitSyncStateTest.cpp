@@ -135,3 +135,45 @@ TEST(BookOrbitSyncState, AccountChangedReasonRoundTrips) {
   EXPECT_EQ(back.reason, Reason::AccountChanged);
   EXPECT_EQ(effective(&back, kOwner, kDoc, r.local), State::Conflict);
 }
+
+// Review 810e8e7 #2/#3 helpers.
+TEST(BookOrbitSyncState, OwnEventNeedsOurDeviceAndTheSameEventTime) {
+  LocalSnapshot local;
+  local.has = true;
+  local.timestamp = 1800000000;
+  EXPECT_TRUE(remoteIsOwnEvent(local, "dev-1", 1800000000, "dev-1"));
+  EXPECT_FALSE(remoteIsOwnEvent(local, "dev-2", 1800000000, "dev-1"));  // another device
+  EXPECT_FALSE(remoteIsOwnEvent(local, "dev-1", 1800000060, "dev-1"));  // a newer event
+  EXPECT_FALSE(remoteIsOwnEvent(local, "", 1800000000, ""));
+  local.legacy = true;
+  EXPECT_FALSE(remoteIsOwnEvent(local, "dev-1", 1800000000, "dev-1"));  // no trustworthy event time
+}
+
+TEST(BookOrbitSyncState, WebResetIsNeverTheSamePosition) {
+  EXPECT_FALSE(sameAsRemote(true, true, true, true));
+  EXPECT_TRUE(sameAsRemote(true, false, false, false));
+  EXPECT_TRUE(sameAsRemote(false, false, true, false));
+  EXPECT_TRUE(sameAsRemote(false, false, false, true));
+  EXPECT_FALSE(sameAsRemote(false, false, false, false));
+}
+
+TEST(BookOrbitSyncState, EquivalentRemoteRoundTripsAndOlderRecordsStillDecode) {
+  Record r;
+  r.owner = std::string(32, 'c');
+  r.document = std::string(32, 'a');
+  r.state = State::Verified;
+  r.local.has = true;
+  r.local.timestamp = 1800000000;
+  r.equivalentXpath = "/body/DocFragment[2]/body/p[3]/text()[1].12";
+  r.equivalentTimestamp = 1800000000;
+  Record back;
+  ASSERT_TRUE(decode(encode(r), back));
+  EXPECT_EQ(back.equivalentXpath, r.equivalentXpath);
+  EXPECT_EQ(back.equivalentTimestamp, r.equivalentTimestamp);
+  EXPECT_TRUE(remoteKnownEquivalent(&back, r.owner, r.document, r.local, r.equivalentXpath, r.equivalentTimestamp));
+  EXPECT_FALSE(remoteKnownEquivalent(&back, std::string(32, 'd'), r.document, r.local, r.equivalentXpath,
+                                     r.equivalentTimestamp));  // another account's partition
+  r.equivalentXpath.clear();
+  ASSERT_TRUE(decode(encode(r), back));  // a record written before this field
+  EXPECT_TRUE(back.equivalentXpath.empty());
+}

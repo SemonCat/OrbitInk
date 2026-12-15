@@ -31,6 +31,12 @@ BookOrbitSyncState::ClaimDecision ownership(const std::string& cachePath, const 
 // Account to record with a genuine reading event saved now (firmware only): the configured
 // account's fingerprint, or "no account" when none is configured.
 ProgressRecord::Owner currentEventOwner();
+// A staged remote record mapped onto this local event's own page (equal event time): store it as
+// Verified with the remote as its known equivalent, so the next sync recognises it instead of
+// pulling it again (review 810e8e7 #2). False on an invalid id or I/O failure.
+bool recordEquivalent(const std::string& cachePath, const std::string& owner, const std::string& document,
+                      const BookOrbitSyncState::LocalSnapshot& local, const std::string& remoteXpath,
+                      uint64_t remoteTimestamp);
 // State to display for this book now.
 BookOrbitSyncState::State current(const std::string& cachePath, const std::string& document);
 }  // namespace BookOrbitSyncStateStore
