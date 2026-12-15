@@ -114,3 +114,69 @@ TEST(VisibleAnchorCrossLayout, PreV35CacheWithoutLutStaysInChapterAndKeepsTheOff
   EXPECT_TRUE(mapped.hasVisibleTextOffset);
   EXPECT_EQ(mapped.visibleTextOffset, 12u);
 }
+
+// Review 810e8e7 #1: a page that starts at the first character of a direct <body> child that is
+// not p/li (a flat-div paragraph, a mid-chapter heading) is pushed as ".../div[3]/text()[1].0".
+// It must map to the page showing that text, never be taken for the chapter start.
+namespace {
+// Offsets: 一二三四 0-3, \n 4, 五六七八 5-8, \n 9, 九十甲乙 10-13, \n 14, 小節 15-16, \n 17, 丙丁戊己 18-21.
+const std::string kFlat =
+    "<html><body><div>一二三四</div>\n<div>五六七八</div>\n<div>九十甲乙</div>\n<h3>小節</h3>\n"
+    "<div>丙丁戊己</div></body></html>";
+const std::vector<uint32_t> kFlatA{0, 10, 15};          // page 1 starts at div[3], page 2 at the h3
+const std::vector<uint32_t> kFlatB{0, 5, 10, 15, 18};
+
+std::shared_ptr<Epub> flatBook(const std::vector<uint32_t>& starts) {
+  auto epub = std::make_shared<Epub>(std::vector<std::string>{kFlat}, std::vector<size_t>{kFlat.size()});
+  epub->setCachedPageCount(0, static_cast<uint16_t>(starts.size()));
+  epub->setPageStarts(0, starts);
+  return epub;
+}
+}  // namespace
+
+TEST(VisibleAnchorCrossLayout, LaterSiblingAndHeadingPageStartsAreNotChapterStarts) {
+  GfxRenderer renderer;
+  auto a = flatBook(kFlatA);
+  auto b = flatBook(kFlatB);
+  CrossPointPosition div3{0, 1, 3};
+  div3.visibleTextOffset = 10;
+  div3.hasVisibleTextOffset = true;
+  const auto atDiv = ProgressMapper::toSavedProgress(a, div3);
+  EXPECT_EQ(atDiv.xpath, std::string(kRoot) + "/div[3]/text()[1].0");
+  EXPECT_FALSE(ProgressMapper::isChapterStart(b, atDiv));
+  const auto mappedDiv = ProgressMapper::toCrossPoint(b, atDiv, renderer);
+  EXPECT_EQ(mappedDiv.pageNumber, 2);
+  EXPECT_EQ(mappedDiv.visibleTextOffset, 10u);
+
+  CrossPointPosition heading{0, 2, 3};
+  heading.visibleTextOffset = 15;
+  heading.hasVisibleTextOffset = true;
+  const auto atHeading = ProgressMapper::toSavedProgress(a, heading);
+  EXPECT_EQ(atHeading.xpath, std::string(kRoot) + "/h3[1]/text()[1].0");
+  EXPECT_FALSE(ProgressMapper::isChapterStart(b, atHeading));
+  EXPECT_EQ(ProgressMapper::toCrossPoint(b, atHeading, renderer).pageNumber, 3);
+
+  // Round trip B -> A for every page start lands on the page showing the same text.
+  for (int page = 1; page < static_cast<int>(kFlatB.size()); ++page) {
+    CrossPointPosition pos{0, page, static_cast<int>(kFlatB.size())};
+    pos.visibleTextOffset = kFlatB[page];
+    pos.hasVisibleTextOffset = true;
+    const auto saved = ProgressMapper::toSavedProgress(b, pos);
+    EXPECT_FALSE(ProgressMapper::isChapterStart(a, saved)) << saved.xpath;
+    EXPECT_EQ(ProgressMapper::toCrossPoint(a, saved, renderer).pageNumber, pageOn(kFlatA, kFlatB[page])) << saved.xpath;
+  }
+}
+
+TEST(VisibleAnchorCrossLayout, TheFirstElementsOwnStartIsStillAChapterStart) {
+  auto b = flatBook(kFlatB);
+  // Older CrossPoint and KOReader chapter-start forms: still chapter starts, and the first
+  // child's own start resolves to offset 0.
+  for (const char* xp : {"/body/DocFragment[1]/body", "/body/DocFragment[1]/body/div/text().0",
+                         "/body/DocFragment[1]/body/div[1]/text()[1].0", "/body/DocFragment[1].0"}) {
+    EXPECT_TRUE(ProgressMapper::isChapterStart(b, {xp, 0.0f})) << xp;
+  }
+  for (const char* xp : {"/body/DocFragment[1]/body/div[2]/text()[1].0", "/body/DocFragment[1]/body/div[3]/text().0",
+                         "/body/DocFragment[1]/body/h3/text().0"}) {
+    EXPECT_FALSE(ProgressMapper::isChapterStart(b, {xp, 0.0f})) << xp;
+  }
+}

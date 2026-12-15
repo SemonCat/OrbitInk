@@ -212,3 +212,32 @@ TEST(IndentSpacingOffsets, PageStartsRoundTripBetweenTheMostDifferentLayouts) {
     }
   }
 }
+
+// Review 810e8e7 #1, real layout side: flat-div chapters and mid-chapter headings really produce
+// page starts at a later body child's first character (".../div[k]/text()[1].0", k > 1). The
+// mapper side (ProgressMapperChapterSafeTest, VisibleAnchorCrossLayout.LaterSibling...) maps
+// that shape to the page showing the text instead of the chapter start.
+TEST(IndentSpacingOffsets, RealLayoutsProduceLaterSiblingZeroOffsetPageStarts) {
+  std::string body;
+  for (int i = 0; i < 30; ++i) body += "<div>平面段落" + std::to_string(i) + "春夏秋冬東西南北</div>\n";
+  body += "<h3>小節</h3>\n<div>結尾</div>\n";
+  const std::string x =
+      "<?xml version='1.0' encoding='utf-8'?>\n<html><head><title>t</title></head>\n<body>\n" + body + "</body></html>";
+  const auto laid = layOut(x, {paragraph_indent::BOOK, reader_line_spacing::DEFAULT_INDEX, true, 160, 120});
+  ASSERT_TRUE(laid.ok);
+  int laterSiblingStarts = 0;
+  for (size_t i = 1; i < laid.pages.size(); ++i) {
+    const uint32_t start = laid.pages[i]->visibleTextOffset;
+    if (start == UINT32_MAX) continue;
+    koxpath_detail::BoundedOffsetXPathResolver r(start);
+    r.write(reinterpret_cast<const uint8_t*>(x.data()), x.size());
+    r.finish();
+    ASSERT_TRUE(r.hasMatch());
+    const std::string xp = r.getXPath();
+    if (xp.size() > 3 && xp.compare(xp.size() - 2, 2, ".0") == 0 && xp.find("/div[1]/") == std::string::npos &&
+        xp.find("/p[") == std::string::npos) {
+      ++laterSiblingStarts;
+    }
+  }
+  EXPECT_GT(laterSiblingStarts, 0);
+}

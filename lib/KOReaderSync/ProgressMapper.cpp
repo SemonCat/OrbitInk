@@ -55,53 +55,63 @@ int parseTextNodeIndex(const std::string& xpath) {
   return val > 0 ? val : 1;
 }
 
-bool isChapterStartXPath(const std::string& xpath) {
+// Where an XPath sits relative to the chapter start, from its text alone.
+//   Structural: names the chapter itself (DocFragment[N], DocFragment[N].0, .../body, .../body/).
+//     Always the chapter start; needs no XHTML.
+//   ZeroOffsetElement: one element step under <body>, character offset 0. The shape older
+//     CrossPoint/KOReader builds used for a chapter start, and also the shape of a page that
+//     starts at the first character of a later body child (".../div[37]/text()[1].0", a
+//     mid-chapter <h3>). Only the chapter's text can tell which: see isChapterStartIn().
+//   Interior: anything else.
+enum class StartShape { Structural, ZeroOffsetElement, Interior };
+
+StartShape chapterStartShape(const std::string& xpath) {
   if (xpath.find("/p[") != std::string::npos || xpath.find("/li[") != std::string::npos) {
-    return false;
+    return StartShape::Interior;
   }
 
   static constexpr char kDocFragment[] = "/body/DocFragment[";
   const size_t docFragPos = xpath.find(kDocFragment);
   if (docFragPos == std::string::npos) {
-    return false;
+    return StartShape::Interior;
   }
   const size_t docFragEnd = xpath.find(']', docFragPos + strlen(kDocFragment));
   if (docFragEnd == std::string::npos) {
-    return false;
+    return StartShape::Interior;
   }
   if (docFragEnd + 1 == xpath.size()) {
-    return true;
+    return StartShape::Structural;
   }
   if (xpath[docFragEnd + 1] == '.') {
     if (docFragEnd + 2 >= xpath.size()) {
-      return false;
+      return StartShape::Interior;
     }
     for (size_t i = docFragEnd + 2; i < xpath.size(); i++) {
-      if (xpath[i] != '0') return false;
+      if (xpath[i] != '0') return StartShape::Interior;
     }
-    return true;
+    return StartShape::Structural;
   }
 
   static constexpr char kDocBody[] = "]/body";
   const size_t docBodyPos = xpath.find(kDocBody);
   if (docBodyPos == std::string::npos) {
-    return false;
+    return StartShape::Interior;
   }
   size_t bodyContentStart = docBodyPos + strlen(kDocBody);
   if (bodyContentStart == xpath.size()) {
-    return true;
+    return StartShape::Structural;
   }
   if (xpath[bodyContentStart] != '/') {
-    return false;
+    return StartShape::Interior;
   }
   bodyContentStart++;
   if (bodyContentStart == xpath.size()) {
-    return true;
+    return StartShape::Structural;
   }
 
   const size_t dotPos = xpath.rfind('.');
   if (dotPos == std::string::npos || dotPos <= bodyContentStart || dotPos + 1 >= xpath.size()) {
-    return false;
+    return StartShape::Interior;
   }
   size_t terminalEnd = dotPos;
   static constexpr char kTextNode[] = "/text()";
@@ -110,13 +120,22 @@ bool isChapterStartXPath(const std::string& xpath) {
     terminalEnd = textNodePos;
   }
   if (xpath.find('/', bodyContentStart) < terminalEnd) {
-    return false;
+    return StartShape::Interior;
   }
 
   for (size_t i = dotPos + 1; i < xpath.size(); i++) {
-    if (xpath[i] != '0') return false;
+    if (xpath[i] != '0') return StartShape::Interior;
   }
-  return true;
+  return StartShape::ZeroOffsetElement;
+}
+
+// A zero-offset element anchor is the chapter start only when it names the chapter's very first
+// visible character. Resolved through the shared visible-text tokenizer (one bounded pass over the
+// chapter); an anchor that does not resolve is not trusted as a chapter start, so the callers
+// fall back to their ordinary interior mapping instead of jumping to page 0.
+bool zeroAnchorIsChapterStart(const std::shared_ptr<Epub>& epub, const int spineIndex, const std::string& xpath) {
+  const auto offset = ChapterXPathResolver::findVisibleTextOffsetForXPath(epub, spineIndex, xpath);
+  return offset && *offset == 0;
 }
 
 // Parsed representation of one step in the XPath ancestry.
@@ -795,7 +814,16 @@ int ProgressMapper::targetSpine(const std::shared_ptr<Epub>& epub, const SavedPr
 
 bool ProgressMapper::isChapterStart(const std::shared_ptr<Epub>& epub, const SavedProgressPosition& position) {
   const int fragment = parseIndex(position.xpath, "/body/DocFragment[");
-  return fragment > 0 && fragment <= epub->getSpineItemsCount() && isChapterStartXPath(position.xpath);
+  if (fragment <= 0 || fragment > epub->getSpineItemsCount()) return false;
+  switch (chapterStartShape(position.xpath)) {
+    case StartShape::Structural:
+      return true;
+    case StartShape::ZeroOffsetElement:
+      return zeroAnchorIsChapterStart(epub, fragment - 1, position.xpath);
+    case StartShape::Interior:
+      return false;
+  }
+  return false;
 }
 
 CrossPointPosition ProgressMapper::toCrossPoint(const std::shared_ptr<Epub>& epub, const SavedProgressPosition& koPos,
@@ -870,7 +898,8 @@ CrossPointPosition ProgressMapper::toCrossPoint(const std::shared_ptr<Epub>& epu
 
   // A chapter start is independent of pagination and needs no XHTML pass. Zero denotes
   // an unknown denominator; callers must not persist an invented one-page chapter.
-  if (xpathSpineTrusted && isChapterStartXPath(koPos.xpath)) {
+  const StartShape startShape = xpathSpineTrusted ? chapterStartShape(koPos.xpath) : StartShape::Interior;
+  if (startShape == StartShape::Structural) {
     result.pageNumber = 0;
     return result;
   }
@@ -883,6 +912,11 @@ CrossPointPosition ProgressMapper::toCrossPoint(const std::shared_ptr<Epub>& epu
             ChapterXPathResolver::findVisibleTextOffsetForXPath(epub, result.spineIndex, koPos.xpath)) {
       result.visibleTextOffset = *offset;
       result.hasVisibleTextOffset = true;
+      // The chapter's first character, in any shape: page 0 on every layout, no section needed.
+      if (*offset == 0) {
+        result.pageNumber = 0;
+        return result;
+      }
       Section tempSection(epub, result.spineIndex, renderer);
       const auto cachedCount = tempSection.getCachedPageCount();
       if (cachedCount && *cachedCount > 0) {
