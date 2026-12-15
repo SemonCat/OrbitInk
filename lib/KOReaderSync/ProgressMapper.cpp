@@ -875,6 +875,28 @@ CrossPointPosition ProgressMapper::toCrossPoint(const std::shared_ptr<Epub>& epu
     return result;
   }
 
+  // Most precise inbound anchor: XPointer -> raw visible offset -> the local page whose LUT range
+  // holds it. Exact on any layout once this chapter's section cache exists; without a cache the
+  // older ratio paths below estimate, and the offset rides along for the reader to refine.
+  if (xpathSpineTrusted) {
+    if (const auto offset =
+            ChapterXPathResolver::findVisibleTextOffsetForXPath(epub, result.spineIndex, koPos.xpath)) {
+      result.visibleTextOffset = *offset;
+      result.hasVisibleTextOffset = true;
+      Section tempSection(epub, result.spineIndex, renderer);
+      const auto cachedCount = tempSection.getCachedPageCount();
+      if (cachedCount && *cachedCount > 0) {
+        if (const auto page = tempSection.getPageForVisibleTextOffset(*offset)) {
+          result.totalPages = *cachedCount;
+          result.pageNumber = std::min<int>(*page, result.totalPages - 1);
+          LOG_DBG("PM", "<- XPath %s -> offset %u -> page %d/%d", koPos.xpath.c_str(), *offset, result.pageNumber,
+                  result.totalPages);
+          return result;
+        }
+      }
+    }
+  }
+
   float intra = 0.0f;
   bool resolvedIntra = false;
   if (useAncestry && xpathSpineTrusted) {
