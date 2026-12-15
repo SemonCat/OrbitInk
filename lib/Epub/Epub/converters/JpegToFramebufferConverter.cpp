@@ -14,10 +14,73 @@
 
 #include "DirectPixelWriter.h"
 #include "DitherUtils.h"
+#include "ImageOpsConfig.h"
+#if CROSSPOINT_ACCELERATED_IMAGES
+#include "ImageOps.h"
+#endif
 #include "PixelCache.h"
 #include "RenderYield.h"
 
 namespace {
+
+// One output row of 2-bit levels. With the S3 image kernels (lib/ImageOps, CrossPoint 2.1.0 #4575)
+// dithered grays are collected in 64-pixel chunks and dithered as one span on the PIE vector
+// unit; everything else (and every build without the kernels) writes each pixel as before. The
+// output is identical byte for byte: same Bayer matrix, same quantization, same write order.
+class LevelRowWriter {
+ public:
+  LevelRowWriter(DirectPixelWriter& pixels, DirectCacheWriter* cache, const bool dither)
+      : pixels_(pixels), cache_(cache), dither_(dither) {}
+  void beginRow(const int outY) {
+    flush();
+    outY_ = outY;
+  }
+  void push(const int outX, const uint8_t gray) {
+#if CROSSPOINT_ACCELERATED_IMAGES
+    if (dither_) {
+      if (count_ != 0 && outX != startX_ + count_) flush();
+      if (count_ == 0) startX_ = outX;
+      gray_[count_++] = gray;
+      if (count_ == CHUNK) flush();
+      return;
+    }
+#endif
+    uint8_t level;
+    if (dither_) {
+      level = applyBayerDither4Level(gray, outX, outY_);
+    } else {
+      level = gray / 85;
+      if (level > 3) level = 3;
+    }
+    write(outX, level);
+  }
+  void flush() {
+#if CROSSPOINT_ACCELERATED_IMAGES
+    if (count_ == 0) return;
+    imageops::ditherBayer4LevelSpan(gray_, level_, static_cast<size_t>(count_), startX_, outY_);
+    for (int i = 0; i < count_; ++i) write(startX_ + i, level_[i]);
+    count_ = 0;
+#endif
+  }
+  ~LevelRowWriter() { flush(); }
+
+ private:
+  void write(const int outX, const uint8_t level) {
+    pixels_.writePixel(outX, level);
+    if (cache_) cache_->writePixel(outX, level);
+  }
+  DirectPixelWriter& pixels_;
+  DirectCacheWriter* cache_;
+  const bool dither_;
+  int outY_ = 0;
+#if CROSSPOINT_ACCELERATED_IMAGES
+  static constexpr int CHUNK = 64;
+  alignas(16) uint8_t gray_[CHUNK];
+  alignas(16) uint8_t level_[CHUNK];
+  int startX_ = 0;
+  int count_ = 0;
+#endif
+};
 
 // Context struct passed through JPEGDEC callbacks to avoid global mutable state.
 // The draw callback receives this via pDraw->pUser (set by setUserPointer()).
@@ -195,25 +258,20 @@ int jpegDrawCallback(JPEGDRAW* pDraw) {
     }
   }
 
+  LevelRowWriter lw(pw, caching ? &cw : nullptr, useDithering);
+
   // === 1:1 fast path: no scaling math ===
   if (fineScaleFPX == FP_ONE && fineScaleFPY == FP_ONE) {
     for (int dstY = dstYStart; dstY < dstYEnd; dstY++) {
       const int outY = cfgY + dstY;
+      lw.beginRow(outY);  // flushes the previous row first
       pw.beginRow(outY);
       if (caching) cw.beginRow(outY, cacheOriginY);
       const uint8_t* row = &pixels[(dstY - blockY) * stride];
       for (int dstX = dstXStart; dstX < dstXEnd; dstX++) {
         const int outX = cfgX + dstX;
         uint8_t gray = row[dstX - blockX];
-        uint8_t dithered;
-        if (useDithering) {
-          dithered = applyBayerDither4Level(gray, outX, outY);
-        } else {
-          dithered = gray / 85;
-          if (dithered > 3) dithered = 3;
-        }
-        pw.writePixel(outX, dithered);
-        if (caching) cw.writePixel(outX, dithered);
+        lw.push(outX, gray);
       }
     }
     return 1;
@@ -233,6 +291,7 @@ int jpegDrawCallback(JPEGDRAW* pDraw) {
 
     for (int dstY = dstYStart; dstY < dstYEnd; dstY++) {
       const int outY = cfgY + dstY;
+      lw.beginRow(outY);  // flushes the previous row first
       pw.beginRow(outY);
       if (caching) cw.beginRow(outY, cacheOriginY);
       const int32_t srcFyFP = dstY * invScaleFPY;
@@ -264,15 +323,7 @@ int jpegDrawCallback(JPEGDRAW* pDraw) {
         int bot = ((int)row1[lx0] * fxInv + (int)row1[lx1] * fx) >> FP_SHIFT;
         uint8_t gray = (uint8_t)((top * fyInv + bot * fy) >> FP_SHIFT);
 
-        uint8_t dithered;
-        if (useDithering) {
-          dithered = applyBayerDither4Level(gray, outX, outY);
-        } else {
-          dithered = gray / 85;
-          if (dithered > 3) dithered = 3;
-        }
-        pw.writePixel(outX, dithered);
-        if (caching) cw.writePixel(outX, dithered);
+        lw.push(outX, gray);
       }
 
       // Interior (no X boundary checks — lx0 and lx0+1 guaranteed in bounds)
@@ -287,15 +338,7 @@ int jpegDrawCallback(JPEGDRAW* pDraw) {
         int bot = ((int)row1[lx0] * fxInv + (int)row1[lx0 + 1] * fx) >> FP_SHIFT;
         uint8_t gray = (uint8_t)((top * fyInv + bot * fy) >> FP_SHIFT);
 
-        uint8_t dithered;
-        if (useDithering) {
-          dithered = applyBayerDither4Level(gray, outX, outY);
-        } else {
-          dithered = gray / 85;
-          if (dithered > 3) dithered = 3;
-        }
-        pw.writePixel(outX, dithered);
-        if (caching) cw.writePixel(outX, dithered);
+        lw.push(outX, gray);
       }
 
       // Right edge (with X boundary clamping)
@@ -313,15 +356,7 @@ int jpegDrawCallback(JPEGDRAW* pDraw) {
         int bot = ((int)row1[lx0] * fxInv + (int)row1[lx1] * fx) >> FP_SHIFT;
         uint8_t gray = (uint8_t)((top * fyInv + bot * fy) >> FP_SHIFT);
 
-        uint8_t dithered;
-        if (useDithering) {
-          dithered = applyBayerDither4Level(gray, outX, outY);
-        } else {
-          dithered = gray / 85;
-          if (dithered > 3) dithered = 3;
-        }
-        pw.writePixel(outX, dithered);
-        if (caching) cw.writePixel(outX, dithered);
+        lw.push(outX, gray);
       }
     }
     return 1;
@@ -330,6 +365,7 @@ int jpegDrawCallback(JPEGDRAW* pDraw) {
   // === Nearest-neighbor (downscale: fineScale < 1.0) ===
   for (int dstY = dstYStart; dstY < dstYEnd; dstY++) {
     const int outY = cfgY + dstY;
+    lw.beginRow(outY);  // flushes the previous row first
     pw.beginRow(outY);
     if (caching) cw.beginRow(outY, cacheOriginY);
     const int32_t srcFyFP = dstY * invScaleFPY;
@@ -346,15 +382,7 @@ int jpegDrawCallback(JPEGDRAW* pDraw) {
       if (lx >= validW) lx = validW - 1;
       uint8_t gray = row[lx];
 
-      uint8_t dithered;
-      if (useDithering) {
-        dithered = applyBayerDither4Level(gray, outX, outY);
-      } else {
-        dithered = gray / 85;
-        if (dithered > 3) dithered = 3;
-      }
-      pw.writePixel(outX, dithered);
-      if (caching) cw.writePixel(outX, dithered);
+      lw.push(outX, gray);
     }
   }
 

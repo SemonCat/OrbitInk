@@ -1,4 +1,8 @@
 #pragma once
+#include <ImageOpsConfig.h>
+#if CROSSPOINT_ACCELERATED_IMAGES
+#include <ImageOps.h>
+#endif
 #include <PNGdec.h>
 
 #include <cstdint>
@@ -49,6 +53,15 @@ inline void convertLineToGray(const uint8_t* pPixels, uint8_t* grayLine, int wid
       break;
 
     case PNG_PIXEL_TRUECOLOR:
+#if CROSSPOINT_ACCELERATED_IMAGES
+      // No color key: one span on the S3 vector unit (lib/ImageOps, CrossPoint 2.1.0 #4575), the
+      // same (77R + 150G + 29B) >> 8 as below; an opaque store leaves the gray unchanged.
+      if (!hasAlpha) {
+        imageops::rgb24ToGraySpan(pPixels, grayLine, static_cast<size_t>(width));
+        if (alphaLine) memset(alphaLine, 255, width);
+        break;
+      }
+#endif
       for (int x = 0; x < width; x++) {
         const uint8_t* p = &pPixels[x * 3];
         const uint8_t gray = static_cast<uint8_t>((p[0] * 77 + p[1] * 150 + p[2] * 29) >> 8);

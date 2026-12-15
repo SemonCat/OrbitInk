@@ -1,3 +1,7 @@
+#include <ImageOpsConfig.h>
+#if CROSSPOINT_ACCELERATED_IMAGES
+#include <ImageOps.h>
+#endif
 #include "Bitmap.h"
 
 #include <cstdlib>
@@ -230,11 +234,24 @@ BmpReaderError Bitmap::readNextRow(uint8_t* data, uint8_t* rowBuffer) const {
     }
     case 24: {
       const uint8_t* p = rowBuffer;
+#if CROSSPOINT_ACCELERATED_IMAGES
+      // B,G,R -> luminance in 64-pixel spans on the S3 vector unit (lib/ImageOps,
+      // CrossPoint 2.1.0 #4575); the same (77R + 150G + 29B) >> 8 as the scalar loop.
+      alignas(16) uint8_t lums[64];
+      for (int x = 0; x < width;) {
+        const int n = width - x < 64 ? width - x : 64;
+        imageops::bgr24ToGraySpan(p, lums, static_cast<size_t>(n));
+        for (int i = 0; i < n; i++) packPixel(lums[i]);
+        p += n * 3;
+        x += n;
+      }
+#else
       for (int x = 0; x < width; x++) {
         lum = (77u * p[2] + 150u * p[1] + 29u * p[0]) >> 8;
         packPixel(lum);
         p += 3;
       }
+#endif
       break;
     }
     case 8: {
