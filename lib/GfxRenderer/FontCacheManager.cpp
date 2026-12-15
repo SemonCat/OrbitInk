@@ -1,5 +1,7 @@
 #include "FontCacheManager.h"
 
+#include <EmbeddedEpdFont.h>
+
 #include <FontDecompressor.h>
 #include <Logging.h>
 #include <SdCardFont.h>
@@ -27,6 +29,8 @@ void FontCacheManager::forceReleaseTransientCaches() {
   for (auto& [id, font] : sdCardFonts_) {
     font->releaseTransientRenderCache();
   }
+  // Embedded font bitmap caches (OrbitInk Kai): metrics stay, bitmaps are decoded again on demand.
+  EmbeddedEpdFont::releaseAllCaches();
   releaseScanSlotCapacity();
 
   const uint32_t freeAfter = ESP.getFreeHeap();
@@ -44,6 +48,7 @@ void FontCacheManager::forceReleaseSleepOverlayCaches() {
     font->releaseTransientRenderCache();
     font->clearPersistentCache();
   }
+  EmbeddedEpdFont::releaseAllCaches();
   releaseScanSlotCapacity();
   LOG_INF("FCM", "sleep PNG cache release: free %u -> %u, maxAlloc %u -> %u", freeBefore, ESP.getFreeHeap(),
           maxAllocBefore, ESP.getMaxAllocHeap());
