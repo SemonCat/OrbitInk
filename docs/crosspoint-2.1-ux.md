@@ -23,8 +23,10 @@ tab row jumps to the last row.
   than 50 KB free after, or the X4C PSRAM gate is closed for a TTF-only family.
 - Scope: the chosen family renders every UI string that the built-in UI font cannot draw. That is
   every zh-TW string, because the renderer sends a CJK-containing string to the UI font as a whole.
-  Built-in Latin-only strings keep the built-in face. Upstream also replaces the Latin UI face,
-  which needs an SDK font-variant API that the pinned OrbitInk SDKs do not have.
+  Built-in Latin-only strings keep the built-in face. Upstream also replaces the Latin UI face, by
+  re-registering the built-in UI font ids with the chosen family in its own font system
+  (SdCardFontSystem::applyUiFont). That part is not ported; it needs no SDK API, and neither pinned
+  SDK (freeink-sdk 566fce3 for the X3, freeink-sdk-x4c f588436 for the X4C) changes this.
 - Default keeps the earlier behavior: the reader family's 14 pt size when it covers CJK, otherwise
   the embedded font.
 - If the card lacks the saved family, the row reads 無法使用，用預設 and the default fonts render

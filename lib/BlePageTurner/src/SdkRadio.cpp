@@ -1,9 +1,13 @@
 // RadioPort over the pinned SDK's BleKeyboardHost. Two API generations are supported:
-//   - freeink-sdk-x4c @5e94fe7 (X4C): end(timeout) -> bool, isStopping(), connectedAddr(),
-//     armSelectedPeerReconnect(). Detected by its BleRemoteProfiles.h header.
-//   - freeink-sdk @566fce3 (X3): end() is void and blocks until the stack is down, the SDK does
-//     not report the linked address and poll() reconnects every bond (the runtime keeps one).
-// On both, the linked address comes from NimBLE's connected client (resolveLinkedAddr()).
+//   - freeink-sdk-x4c @f588436 (X4C, CrossPoint 2.1.0's pin; same API as the earlier 5e94fe7):
+//     end(timeout) -> bool, isStopping(), connectedAddr(), armSelectedPeerReconnect(). Detected
+//     by its BleRemoteProfiles.h header.
+//   - freeink-sdk @566fce3 (X3): end() is void and blocks until the stack is down, and the SDK
+//     does not report the linked address.
+// Both keep several bonds. With no reconnect plan armed, poll() tries the bonds round-robin (one
+// connect attempt per back-off period); the X4C SDK tries only the selected peer while
+// armSelectedPeerReconnect() is in effect. Whichever bond comes up, its identity is read from
+// NimBLE's connected client (resolveLinkedAddr()), never assumed from what was asked for.
 // Neither SDK checkout is modified.
 #if defined(FREEINK_CAP_BLE_HID_HOST) && FREEINK_CAP_BLE_HID_HOST
 
