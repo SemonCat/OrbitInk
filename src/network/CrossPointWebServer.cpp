@@ -1941,16 +1941,20 @@ void CrossPointWebServer::handleFontList() const {
   doc["maxFamilies"] = SdCardFontRegistry::MAX_SD_FAMILIES;
 
   for (const auto& family : families) {
+    // Only what is on the card: the embedded font has no files to manage or delete.
+    if (!family.hasRealFiles()) continue;
     JsonObject fObj = arr.add<JsonObject>();
     fObj["name"] = family.name;
 
     JsonArray sizes = fObj["sizes"].to<JsonArray>();
     for (uint8_t s : family.availableSizes()) {
-      sizes.add(s);
+      const auto* file = family.findFile(s);
+      if (file && !file->embedded) sizes.add(s);
     }
 
     JsonArray files = fObj["files"].to<JsonArray>();
     for (const auto& file : family.files) {
+      if (file.embedded) continue;
       JsonObject fileObj = files.add<JsonObject>();
       // Extract filename from full path
       const char* name = strrchr(file.path.c_str(), '/');

@@ -4,6 +4,7 @@ foreach(variant X3 X4C)
   add_executable(VectorFontPolicyTest${variant}
     VectorFontPolicyTest.cpp
     ${REPO_ROOT}/lib/EpdFont/SdCardFontRegistry.cpp
+    ${REPO_ROOT}/lib/EpdFont/EmbeddedFontAsset.cpp
   )
   target_include_directories(VectorFontPolicyTest${variant} PRIVATE
     ${CMAKE_CURRENT_SOURCE_DIR}/host_stubs ${REPO_ROOT}/lib/EpdFont)

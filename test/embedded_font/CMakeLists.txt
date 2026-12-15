@@ -12,7 +12,7 @@ add_executable(EmbeddedFontTest
 target_include_directories(EmbeddedFontTest PRIVATE
   ${REPO_ROOT}/test/epub_ports/host_stubs
   ${REPO_ROOT}/lib/EpdFont
-  ${REPO_ROOT}/lib/EpdFont/scripts/embedded_font
+  ${REPO_ROOT}/scripts/embedded_font
   ${REPO_ROOT}/lib/Utf8
 )
 target_compile_definitions(EmbeddedFontTest PRIVATE REPO_ROOT="${REPO_ROOT}")

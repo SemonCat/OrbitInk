@@ -56,3 +56,26 @@ TEST(ZhTwCustomProfile, FreshProfileReachesJournalThroughBothMigrations) {
   const auto j = CustomZhTwProfile::journalMigration(true, false, CustomZhTwProfile::THEME_BOOKORBIT);
   EXPECT_EQ(j.theme, CustomZhTwProfile::THEME_JOURNAL);
 }
+
+// Embedded-font images: which font the one-time profile applies, and when the SD package later
+// replaces an embedded font the profile chose.
+TEST(ZhTwCustomProfile, ProfileFontPrefersTheCompletePackageThenTheEmbeddedFont) {
+  using CustomZhTwProfile::ProfileFont;
+  const uint32_t full = CustomZhTwProfile::REQUIRED_SIZE_MASK;
+  const uint32_t partial = full & ~(1u << 22);
+  EXPECT_EQ(CustomZhTwProfile::profileFont(false, full, true), ProfileFont::Sd);
+  EXPECT_EQ(CustomZhTwProfile::profileFont(false, full, false), ProfileFont::Sd);
+  EXPECT_EQ(CustomZhTwProfile::profileFont(false, partial, true), ProfileFont::Embedded);
+  EXPECT_EQ(CustomZhTwProfile::profileFont(false, 0, true), ProfileFont::Embedded) << "a blank card";
+  EXPECT_EQ(CustomZhTwProfile::profileFont(false, partial, false), ProfileFont::None) << "standard images: as before";
+  EXPECT_EQ(CustomZhTwProfile::profileFont(true, 0, true), ProfileFont::None) << "applied once only";
+}
+
+TEST(ZhTwCustomProfile, OnlyTheProfilesOwnEmbeddedChoiceMovesToACompletePackage) {
+  const uint32_t full = CustomZhTwProfile::REQUIRED_SIZE_MASK;
+  EXPECT_TRUE(CustomZhTwProfile::shouldMoveToSdPackage(true, true, true, full));
+  EXPECT_FALSE(CustomZhTwProfile::shouldMoveToSdPackage(true, false, true, full)) << "the user picked it";
+  EXPECT_FALSE(CustomZhTwProfile::shouldMoveToSdPackage(true, true, false, full)) << "another font is selected";
+  EXPECT_FALSE(CustomZhTwProfile::shouldMoveToSdPackage(true, true, true, full & ~(1u << 14))) << "incomplete";
+  EXPECT_FALSE(CustomZhTwProfile::shouldMoveToSdPackage(false, true, true, full));
+}

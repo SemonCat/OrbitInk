@@ -1,5 +1,7 @@
 #include "SdCardFontManager.h"
 
+#include <EmbeddedEpdFont.h>
+#include <EmbeddedFontAsset.h>
 #include <EpdFontFamily.h>
 #include <GfxRenderer.h>
 #include <Logging.h>
@@ -7,11 +9,40 @@
 #include <SdCardFontRegistry.h>
 
 #include <algorithm>
+#include <new>
 
 SdCardFontManager::~SdCardFontManager() {
-  for (auto& lf : loaded_) {
-    delete lf.font;
+  for (auto& lf : loaded_) destroy(lf);
+}
+
+void SdCardFontManager::destroy(LoadedFont& lf) {
+  delete lf.font;
+  delete lf.embedded;
+  lf.font = nullptr;
+  lf.embedded = nullptr;
+}
+
+int SdCardFontManager::loadEmbedded(const SdCardFontFileInfo& file, const char* familyName, GfxRenderer& renderer,
+                                    const bool reader) {
+  const embedded_font::Asset* asset = embedded_font::linkedAsset();
+  if (!asset) return 0;
+  auto* font = new (std::nothrow) EmbeddedEpdFont();
+  if (!font || !font->load(*asset, file.pointSize,
+                           reader ? EmbeddedEpdFont::READER_CACHE_BYTES : EmbeddedEpdFont::UI_CACHE_BYTES)) {
+    LOG_ERR("SDMGR", "Failed to load embedded %s size=%u", familyName, file.pointSize);
+    delete font;
+    return 0;
   }
+  const int fontId = EmbeddedEpdFont::fontId(*asset, familyName, file.pointSize);
+  if (renderer.getFontMap().count(fontId) != 0) {
+    LOG_ERR("SDMGR", "Font ID %d collides with existing font, skipping embedded %s", fontId, familyName);
+    delete font;
+    return 0;
+  }
+  loaded_.push_back({nullptr, font, fontId, file.pointSize});
+  renderer.insertFont(fontId, font->family());
+  LOG_DBG("SDMGR", "Loaded embedded %s size=%u id=%d", familyName, file.pointSize, fontId);
+  return fontId;
 }
 
 // FNV-1a continuation: seeds with contentHash, then hashes family name + point size.
@@ -30,7 +61,9 @@ int SdCardFontManager::computeFontId(uint32_t contentHash, const char* familyNam
   return id != 0 ? id : 1;  // 0 is reserved as "not found" sentinel
 }
 
-int SdCardFontManager::loadFile(const SdCardFontFileInfo& file, const char* familyName, GfxRenderer& renderer) {
+int SdCardFontManager::loadFile(const SdCardFontFileInfo& file, const char* familyName, GfxRenderer& renderer,
+                                const bool reader) {
+  if (file.embedded) return loadEmbedded(file, familyName, renderer, reader);
   auto* font = new (std::nothrow) SdCardFont();
   if (!font) {
     LOG_ERR("SDMGR", "Failed to allocate SdCardFont for %s", file.path.c_str());
@@ -52,7 +85,7 @@ int SdCardFontManager::loadFile(const SdCardFontFileInfo& file, const char* fami
     return 0;
   }
   renderer.registerSdCardFont(fontId, font);
-  loaded_.push_back({font, fontId, file.pointSize});
+  loaded_.push_back({font, nullptr, fontId, file.pointSize});
 
   LOG_DBG("SDMGR", "Loaded %s size=%u id=%d styles=%u", file.path.c_str(), file.pointSize, fontId, font->styleCount());
 
@@ -73,7 +106,7 @@ bool SdCardFontManager::loadFamily(const SdCardFontFamilyInfo& family, GfxRender
     return false;
   }
 
-  if (loadFile(*selected, family.name.c_str(), renderer) == 0) {
+  if (loadFile(*selected, family.name.c_str(), renderer, /*reader=*/true) == 0) {
     return false;
   }
 
@@ -93,7 +126,7 @@ int SdCardFontManager::loadFamilyExtraSize(const SdCardFontFamilyInfo& family, G
     if (lf.size == pointSize) return lf.fontId;
   }
 
-  return loadFile(*file, family.name.c_str(), renderer);
+  return loadFile(*file, family.name.c_str(), renderer, /*reader=*/false);
 }
 
 bool SdCardFontManager::reloadReaderSize(const SdCardFontFamilyInfo& family, GfxRenderer& renderer,
@@ -118,12 +151,12 @@ bool SdCardFontManager::reloadReaderSize(const SdCardFontFamilyInfo& family, Gfx
   // allocation peak worth avoiding. The caller's preconditions guarantee nothing else refers to
   // this font -- the UI fallback map points only at extra sizes, which are a different size and
   // therefore a different LoadedFont.
-  const LoadedFont outgoing = loaded_.front();
+  LoadedFont outgoing = loaded_.front();
   renderer.removeFont(outgoing.fontId);  // erases from fontMap and sdCardFonts_ together
-  delete outgoing.font;
+  destroy(outgoing);
   loaded_.erase(loaded_.begin());
 
-  const int fontId = loadFile(*selected, family.name.c_str(), renderer);
+  const int fontId = loadFile(*selected, family.name.c_str(), renderer, /*reader=*/true);
   if (fontId == 0) {
     // No old font left to fall back to. Unload the rest so the manager is in the same
     // everything-gone state a failed loadFamily() leaves behind, and the caller's existing
@@ -145,7 +178,7 @@ void SdCardFontManager::unloadAll(GfxRenderer& renderer) {
   renderer.clearSdCardFonts();
   for (auto& lf : loaded_) {
     renderer.removeFont(lf.fontId);
-    delete lf.font;
+    destroy(lf);
   }
   loaded_.clear();
   loadedFamilyName_.clear();

@@ -3,6 +3,8 @@
 #include <HalStorage.h>
 #include <Logging.h>
 
+#include "EmbeddedFontAsset.h"
+
 #include <algorithm>
 #include <cstring>
 #include <strings.h>
@@ -33,6 +35,22 @@ const SdCardFontFileInfo* SdCardFontFamilyInfo::findNearestSize(const uint8_t po
     }
   }
   return best;
+}
+
+bool SdCardFontFamilyInfo::hasRealFiles() const {
+  if (!vectorPath.empty()) return true;
+  for (const auto& f : files) {
+    if (!f.embedded) return true;
+  }
+  return false;
+}
+
+uint32_t SdCardFontFamilyInfo::realSizeMask() const {
+  uint32_t mask = 0;
+  for (const auto& f : files) {
+    if (!f.embedded && f.pointSize < 32) mask |= uint32_t{1} << f.pointSize;
+  }
+  return mask;
 }
 
 bool SdCardFontFamilyInfo::hasSize(uint8_t size) const {
@@ -256,9 +274,51 @@ bool SdCardFontRegistry::discover() {
   if (static_cast<int>(families_.size()) > MAX_SD_FAMILIES) {
     families_.resize(MAX_SD_FAMILIES);
   }
+  if (embedded_font::linkedAsset() != nullptr) addEmbeddedFamilies(families_);
 
   LOG_DBG("SDREG", "Discovery complete: %d families", static_cast<int>(families_.size()));
   return !families_.empty();
+}
+
+void SdCardFontRegistry::addEmbeddedFamilies(std::vector<SdCardFontFamilyInfo>& families) {
+  const auto fill = [](SdCardFontFamilyInfo& family) {
+    for (const uint8_t size : embedded_font::POINT_SIZES) {
+      if (family.findFile(size)) continue;  // a real file of this size wins
+      SdCardFontFileInfo file;
+      file.pointSize = size;
+      file.style = 0;
+      file.embedded = true;
+      family.files.push_back(file);
+    }
+    std::sort(family.files.begin(), family.files.end(),
+              [](const SdCardFontFileInfo& a, const SdCardFontFileInfo& b) { return a.pointSize < b.pointSize; });
+  };
+  bool haveEmbedded = false;
+  for (auto& family : families) {
+    if (family.name == embedded_font::LEGACY_SD_FAMILY) fill(family);
+    if (family.name == embedded_font::FAMILY_NAME) {
+      fill(family);
+      family.displayName = embedded_font::DISPLAY_NAME;
+      haveEmbedded = true;
+    }
+  }
+  if (!haveEmbedded) {
+    SdCardFontFamilyInfo family;
+    family.name = embedded_font::FAMILY_NAME;
+    family.displayName = embedded_font::DISPLAY_NAME;
+    fill(family);
+    // Keep the cap: the embedded family is always offered, an SD family makes room.
+    if (static_cast<int>(families.size()) >= MAX_SD_FAMILIES) families.pop_back();
+    families.push_back(std::move(family));
+  }
+  std::sort(families.begin(), families.end(),
+            [](const SdCardFontFamilyInfo& a, const SdCardFontFamilyInfo& b) { return a.name < b.name; });
+}
+
+const SdCardFontFamilyInfo* SdCardFontRegistry::findFamilyOrEmbedded(const std::string& name) const {
+  if (const auto* family = findFamily(name)) return family;
+  if (name == embedded_font::LEGACY_SD_FAMILY) return findFamily(embedded_font::FAMILY_NAME);
+  return nullptr;
 }
 
 const char* SdCardFontRegistry::findFamilyRoot(const char* familyName) {

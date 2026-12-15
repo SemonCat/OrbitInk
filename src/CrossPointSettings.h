@@ -416,6 +416,10 @@ class CrossPointSettings : public PersistableStore<CrossPointSettings> {
   // X3 zh-TW only: the product default BookOrbit theme was moved to JOURNAL once (later user
   // choice is preserved; any other theme is left alone). See CustomZhTwProfile::journalMigration.
   uint8_t zhTwJournalProfileApplied = 0;
+  // 1 while the zh-TW profile's font is the embedded OrbitInk Kai because the profile chose it (no
+  // complete SD copy at the time). A complete SD GuanKiapTsingKhai found later then replaces it
+  // once; any user choice afterwards is kept (SdCardFontSystem::begin).
+  uint8_t zhTwEmbeddedFontAuto = 0;
   // The first-run BookOrbit setup guide was handled: the user chose "Later", or BookOrbit was seen fully
   // configured once. Set once, never cleared (clearing credentials does not reset it); separate from the
   // credentials. See BookOrbitSetupPolicy.h and BookOrbitSetupGuideActivity::recordHandledIfConfigured.

@@ -10,6 +10,7 @@
 #include <vector>
 
 class GfxRenderer;
+class EmbeddedEpdFont;
 class TtfEpdFont;
 class VectorFontSource;
 
@@ -28,6 +29,7 @@ class SdCardFontSystem {
   /// Call before entering the reader or after settings change.
   /// Also re-discovers if the registry has been marked dirty (e.g. by web upload).
   void ensureLoaded(GfxRenderer& renderer);
+  // Destructor needs EmbeddedEpdFont complete: defined in the .cpp.
 
   /// Resolve an SD card font ID from family name + reader point size.
   /// Returns 0 if not found. Used by CrossPointSettings::getReaderFontId().
@@ -59,6 +61,20 @@ class SdCardFontSystem {
   // No-op when no SD family is loaded. Safe to call repeatedly (sizes already
   // loaded are reused).
   void setupUiFallbacks(GfxRenderer& renderer);
+  void ensureLoadedImpl(GfxRenderer& renderer);
+  // manager_.loadFamily(), plus, in embedded-font images only: a legacy zh-TW family whose file at
+  // this size does not load (corrupt, truncated) is read through the embedded family at the same
+  // size. Nothing on the card is changed and the setting keeps its name, so the files win again as
+  // soon as they load. Every other family fails exactly as before.
+  bool loadReaderFamily(const SdCardFontFamilyInfo& family, GfxRenderer& renderer, uint8_t pointSize);
+  // The embedded family is standing in for a legacy zh-TW family that did not load.
+  bool legacyFallback_ = false;
+  // Embedded-font images: any UI role still without a CJK fallback (a built-in or Latin-only
+  // reader family, or one without the UI size) gets OrbitInk Kai at the UI size, so the zh-TW UI
+  // never shows tofu whatever the reader font is. Unused instances drop their glyph cache.
+  void ensureEmbeddedUiFallbacks(GfxRenderer& renderer);
+  std::vector<std::unique_ptr<EmbeddedEpdFont>> embeddedUi_;
+  std::vector<int> embeddedUiIds_;
 
 #if CROSSPOINT_VECTOR_FONTS
   // X4C vector path (VectorFontSupport.h). True when the family is now rendered from its

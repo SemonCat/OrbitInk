@@ -115,6 +115,8 @@ pio run -e x3_zh_tw_custom
 `/fonts/GuanKiapTsingKhai/GuanKiapTsingKhai_{14,18,20,22,24,26,28}.cpfont` 必須在開機前已放在 SD 卡上，
 才會套用一次性的繁中移轉；缺少任一大小時 UI 維持英文，並在下次開機重試。本套件**不散布**這些字型
 （授權未確認），請沿用 X3 既有 SD 卡上的同一組檔案（見 `docs/x3-zh-tw-custom.md`）。
+另有僅供本機測試、可選擇建置的內嵌字型版本（OrbitInk Kai），空白 SD 卡也能顯示繁中；SD 上的字型檔仍優先，
+見 `docs/zh-tw-embedded-font.md`。
 
 本環境刻意**不**使用 `extends = base`：pioarduino 只要環境「有」`custom_sdkconfig`
 （繼承或空值都算）就會重建整個 Arduino 核心；X4C 直接使用預建 S3 函式庫（已含

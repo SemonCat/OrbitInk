@@ -30,7 +30,7 @@ inline SettingInfo buildFontFamilySetting(const SdCardFontRegistry* registry) {
     const auto& families = registry->getFamilies();
     enumStringValues.reserve(families.size());
     std::transform(families.begin(), families.end(), std::back_inserter(enumStringValues),
-                   [](const SdCardFontFamilyInfo& f) { return f.name; });
+                   [](const SdCardFontFamilyInfo& f) { return f.label(); });
   }
 
   // Capture the SD font count for the lambdas
@@ -71,6 +71,12 @@ inline SettingInfo buildFontFamilySetting(const SdCardFontRegistry* registry) {
       for (int i = 0; i < static_cast<int>(sdFamilyNames.size()); i++) {
         if (sdFamilyNames[i] == SETTINGS.sdFontFamilyName) {
           return static_cast<uint8_t>(CrossPointSettings::BUILTIN_FONT_COUNT + i);
+        }
+      }
+      // A legacy zh-TW name read through the embedded family shows that family.
+      if (std::strcmp(SETTINGS.sdFontFamilyName, "GuanKiapTsingKhai") == 0) {
+        for (int i = 0; i < static_cast<int>(sdFamilyNames.size()); i++) {
+          if (sdFamilyNames[i] == "OrbitInkKai") return static_cast<uint8_t>(CrossPointSettings::BUILTIN_FONT_COUNT + i);
         }
       }
       // SD font name not found in registry — fall through to built-in

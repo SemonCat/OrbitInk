@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Build the embedded zh-TW font asset ("OrbitInk Kai") for opt-in local images.
 
-    python3 lib/EpdFont/scripts/embedded_font/build_embedded_font.py \\
+    python3 scripts/embedded_font/build_embedded_font.py \\
         --ttf <GuanKiapTsingKhai.ttf> --expect-sha256 <hex> \\
         --corpus <dir with GuanKiapTsingKhai_*.cpfont> --out-dir <private dir>
 
@@ -37,7 +37,7 @@ import sys
 import tempfile
 from pathlib import Path
 
-REPO_ROOT = Path(__file__).resolve().parents[4]
+REPO_ROOT = Path(__file__).resolve().parents[2]
 FAMILY = "OrbitInkKai"
 UI_YAML = REPO_ROOT / "lib/I18n/translations/chinese-traditional.yaml"
 OFL = REPO_ROOT / "licenses/OrbitInkKai-OFL.txt"

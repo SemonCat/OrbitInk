@@ -7,6 +7,7 @@
 #include <gtest/gtest.h>
 
 #include <cstring>
+#include <string>
 #include <vector>
 
 #include "HalStorage.h"
@@ -109,4 +110,49 @@ TEST(VectorFontRegistry, DiscoveryMatchesTheBuild) {
   EXPECT_EQ(vectorOnly, nullptr);
   EXPECT_FALSE(vector_fonts::vectorFontsUsable());
 #endif
+}
+
+// Embedded zh-TW font images: the registry's embedded entries (SdCardFontRegistry::
+// addEmbeddedFamilies). Real files always win; the embedded family is offered under its own name.
+TEST(EmbeddedFontRegistry, RealFilesWinAndTheEmbeddedFamilyIsAlwaysOffered) {
+  std::vector<SdCardFontFamilyInfo> families(2);
+  families[0].name = "GuanKiapTsingKhai";
+  families[0].files.push_back({"/fonts/GuanKiapTsingKhai/GuanKiapTsingKhai_28.cpfont", 28, 0});
+  families[0].files.push_back({"/fonts/GuanKiapTsingKhai/GuanKiapTsingKhai_14.cpfont", 14, 0});
+  families[1].name = "Bookerly";
+  families[1].files.push_back({"/fonts/Bookerly/Bookerly_12.cpfont", 12, 0});
+  SdCardFontRegistry::addEmbeddedFamilies(families);
+  ASSERT_EQ(families.size(), 3u);
+  EXPECT_EQ(families[0].name, "Bookerly");
+  EXPECT_EQ(families[0].files.size(), 1u) << "other families are untouched";
+  EXPECT_EQ(families[1].name, "GuanKiapTsingKhai");
+  EXPECT_EQ(families[1].files.size(), 7u) << "the partial package is topped up";
+  EXPECT_FALSE(families[1].findFile(28)->embedded);
+  EXPECT_FALSE(families[1].findFile(14)->embedded);
+  EXPECT_TRUE(families[1].findFile(22)->embedded);
+  EXPECT_EQ(families[1].realSizeMask(), (1u << 14) | (1u << 28)) << "only real files count as the package";
+  EXPECT_EQ(families[1].label(), "GuanKiapTsingKhai");
+  EXPECT_EQ(families[2].name, "OrbitInkKai");
+  EXPECT_EQ(families[2].label(), "OrbitInk Kai");
+  EXPECT_EQ(families[2].availableSizes(), (std::vector<uint8_t>{14, 18, 20, 22, 24, 26, 28}));
+  EXPECT_FALSE(families[2].hasRealFiles()) << "nothing to list or delete on the web font page";
+  EXPECT_EQ(families[2].realSizeMask(), 0u);
+  EXPECT_TRUE(families[1].hasRealFiles());
+
+  // A full registry keeps its cap; the embedded family is still offered.
+  std::vector<SdCardFontFamilyInfo> full(SdCardFontRegistry::MAX_SD_FAMILIES);
+  for (int i = 0; i < SdCardFontRegistry::MAX_SD_FAMILIES; ++i) full[i].name = "F" + std::to_string(1000 + i);
+  SdCardFontRegistry::addEmbeddedFamilies(full);
+  EXPECT_EQ(full.size(), static_cast<size_t>(SdCardFontRegistry::MAX_SD_FAMILIES));
+  bool found = false;
+  for (const auto& f : full) found = found || f.name == "OrbitInkKai";
+  EXPECT_TRUE(found);
+}
+
+TEST(EmbeddedFontRegistry, WithoutALinkedAssetDiscoveryIsUnchanged) {
+  hostTree.clear();
+  SdCardFontRegistry registry;
+  registry.discover();
+  EXPECT_EQ(registry.getFamilyCount(), 0) << "the default build never invents a family";
+  EXPECT_EQ(registry.findFamilyOrEmbedded("GuanKiapTsingKhai"), nullptr);
 }

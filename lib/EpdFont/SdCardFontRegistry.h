@@ -13,6 +13,8 @@ struct SdCardFontFileInfo {
   uint8_t pointSize;  // parsed from filename: 14
   uint8_t style;      // always 0 in v4 (all 4 styles bundled in one file);
                       // kept for potential future formats
+  // Rendered by the embedded font (EmbeddedFontAsset.h) instead of a file; `path` is empty.
+  bool embedded = false;
 };
 
 struct SdCardFontFamilyInfo {
@@ -23,6 +25,14 @@ struct SdCardFontFamilyInfo {
   // Empty everywhere else, so the X3 never sees a vector font.
   std::string vectorPath;
   bool hasVector() const { return !vectorPath.empty(); }
+  // What the font picker shows; the embedded family has its own typeface name, every other
+  // family shows its directory name.
+  std::string displayName;
+  const std::string& label() const { return displayName.empty() ? name : displayName; }
+  // True when at least one size is an actual file on the card (or a vector file).
+  bool hasRealFiles() const;
+  // Point sizes provided by real .cpfont files only.
+  uint32_t realSizeMask() const;
 
   const SdCardFontFileInfo* findFile(uint8_t size, uint8_t style = 0) const;
   // Installed file closest to `pointSize` (ties → smaller). nullptr when the
@@ -55,6 +65,16 @@ class SdCardFontRegistry {
 
   const std::vector<SdCardFontFamilyInfo>& getFamilies() const { return families_; }
   const SdCardFontFamilyInfo* findFamily(const std::string& name) const;
+  // findFamily(), except that a stored legacy zh-TW family name (EmbeddedFontAsset.h
+  // LEGACY_SD_FAMILY) whose files are all gone resolves to the embedded family, so the setting
+  // stays readable at its size and the SD family wins again as soon as its files are back.
+  // Without an embedded font this is findFamily().
+  const SdCardFontFamilyInfo* findFamilyOrEmbedded(const std::string& name) const;
+
+  // Embedded builds: adds the embedded family (all its sizes) and fills the sizes a legacy zh-TW
+  // family is missing on the card with embedded entries. Real files always win. Pure (host tests);
+  // discover() applies it when an embedded font is linked.
+  static void addEmbeddedFamilies(std::vector<SdCardFontFamilyInfo>& families);
   int getFamilyIndex(const std::string& name) const;
   int getFamilyCount() const { return static_cast<int>(families_.size()); }
 

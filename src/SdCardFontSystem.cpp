@@ -1,5 +1,7 @@
 #include "SdCardFontSystem.h"
 
+#include <EmbeddedEpdFont.h>
+#include <EmbeddedFontAsset.h>
 #include <GfxRenderer.h>
 #include <I18n.h>
 #include <Logging.h>
@@ -140,6 +142,10 @@ constexpr uint16_t VECTOR_UI_MAX_GLYPHS = 768;
 SdCardFontSystem::SdCardFontSystem() = default;
 SdCardFontSystem::~SdCardFontSystem() = default;
 
+static_assert(sizeof(CustomZhTwProfile::EMBEDDED_FONT_FAMILY) == sizeof(embedded_font::FAMILY_NAME) &&
+                  sizeof(CustomZhTwProfile::FONT_FAMILY) == sizeof(embedded_font::LEGACY_SD_FAMILY),
+              "CustomZhTwProfile and EmbeddedFontAsset.h must name the same families");
+
 void SdCardFontSystem::begin(GfxRenderer& renderer) {
   registry_.discover();
 
@@ -158,49 +164,91 @@ void SdCardFontSystem::begin(GfxRenderer& renderer) {
   // only after every packaged size is visible on SD. This keeps a missing or
   // partially-copied font folder from switching the UI to a language the
   // built-in Latin fonts cannot render.
-  uint32_t availableSizeMask = 0;
+  // Sizes counted from real files only: the embedded entries a partial package is topped up with
+  // (SdCardFontRegistry::addEmbeddedFamilies) never make it "complete".
   const auto* customFamily = registry_.findFamily(CustomZhTwProfile::FONT_FAMILY);
-  if (customFamily) {
-    for (const auto& file : customFamily->files) {
-      availableSizeMask |= CustomZhTwProfile::sizeBit(file.pointSize);
-    }
-  }
-  if (CustomZhTwProfile::shouldApplyDefaults(SETTINGS.zhTwCustomProfileApplied != 0,
-                                             availableSizeMask)) {
-    // File names alone are not enough: prove the two resident files parse and
+  const uint32_t availableSizeMask = customFamily ? customFamily->realSizeMask() : 0;
+  const auto* embeddedFamily = embedded_font::linkedAsset() != nullptr
+                                   ? registry_.findFamily(CustomZhTwProfile::EMBEDDED_FONT_FAMILY)
+                                   : nullptr;
+  const auto profileFont = CustomZhTwProfile::profileFont(SETTINGS.zhTwCustomProfileApplied != 0, availableSizeMask,
+                                                          embeddedFamily != nullptr);
+  auto appliedFont = profileFont;
+  if (profileFont != CustomZhTwProfile::ProfileFont::None) {
+    // File names alone are not enough: prove the two resident fonts parse and
     // allocate before persisting a language that depends on them. A truncated
     // package therefore remains in the safe Latin UI instead of booting into
-    // tofu and marking the migration complete forever.
-    const bool readerLoaded = manager_.loadFamily(*customFamily, renderer,
-                                                  CustomZhTwProfile::READER_POINT_SIZE);
-    const int uiFontId = readerLoaded ? manager_.loadFamilyExtraSize(
-                                            *customFamily, renderer, CustomZhTwProfile::UI_POINT_SIZE)
-                                      : 0;
-    if (readerLoaded && uiFontId != 0) {
-      std::strncpy(SETTINGS.sdFontFamilyName, CustomZhTwProfile::FONT_FAMILY,
-                   sizeof(SETTINGS.sdFontFamilyName) - 1);
+    // tofu and marking the migration complete forever -- unless the image embeds
+    // the font, which then applies the profile instead (the files stay as they are,
+    // and replace it once they load: shouldMoveToSdPackage below).
+    const auto tryProfile = [&](const SdCardFontFamilyInfo* candidate) {
+      if (candidate == nullptr) return false;
+      const bool readerLoaded = manager_.loadFamily(*candidate, renderer, CustomZhTwProfile::READER_POINT_SIZE);
+      const int uiFontId =
+          readerLoaded ? manager_.loadFamilyExtraSize(*candidate, renderer, CustomZhTwProfile::UI_POINT_SIZE) : 0;
+      if (readerLoaded && uiFontId != 0) return true;
+      manager_.unloadAll(renderer);
+      return false;
+    };
+    const auto* family = profileFont == CustomZhTwProfile::ProfileFont::Sd ? customFamily : embeddedFamily;
+    bool loaded = tryProfile(family);
+    if (!loaded && profileFont == CustomZhTwProfile::ProfileFont::Sd && embeddedFamily != nullptr) {
+      LOG_ERR("SDFS", "X3 zh-TW SD font package failed validation; applying the embedded font instead");
+      family = embeddedFamily;
+      appliedFont = CustomZhTwProfile::ProfileFont::Embedded;
+      loaded = tryProfile(family);
+    }
+    if (loaded) {
+      std::strncpy(SETTINGS.sdFontFamilyName, family->name.c_str(), sizeof(SETTINGS.sdFontFamilyName) - 1);
       SETTINGS.sdFontFamilyName[sizeof(SETTINGS.sdFontFamilyName) - 1] = '\0';
       SETTINGS.fontPointSize = CustomZhTwProfile::READER_POINT_SIZE;
       SETTINGS.language = static_cast<uint8_t>(Language::ZH_TW);
       SETTINGS.zhTwCustomProfileApplied = 1;
+      SETTINGS.zhTwEmbeddedFontAuto = appliedFont == CustomZhTwProfile::ProfileFont::Embedded ? 1 : 0;
       setupUiFallbacks(renderer);
       SETTINGS.saveToFile();
       I18N.setLanguage(Language::ZH_TW);
       profileAlreadyLoaded = true;
-      LOG_INF("SDFS", "Applied complete X3 zh-TW font profile");
+      LOG_INF("SDFS", "Applied X3 zh-TW font profile (%s)",
+              appliedFont == CustomZhTwProfile::ProfileFont::Sd ? "SD package" : "embedded OrbitInk Kai");
     } else {
-      manager_.unloadAll(renderer);
       LOG_ERR("SDFS", "X3 zh-TW font profile files failed validation; keeping safe language/font settings");
     }
   } else if (SETTINGS.zhTwCustomProfileApplied == 0) {
     LOG_ERR("SDFS", "X3 zh-TW font profile incomplete (mask=0x%08lx); keeping safe language/font settings",
             static_cast<unsigned long>(availableSizeMask));
   }
+  // The profile chose the embedded font for lack of a complete package; the package is on the
+  // card now, so its original-quality files take over (once; a later user choice is kept).
+  if (CustomZhTwProfile::shouldMoveToSdPackage(
+          SETTINGS.zhTwCustomProfileApplied != 0, SETTINGS.zhTwEmbeddedFontAuto != 0,
+          std::strcmp(SETTINGS.sdFontFamilyName, CustomZhTwProfile::EMBEDDED_FONT_FAMILY) == 0, availableSizeMask)) {
+    // Only a package whose reader and UI sizes actually load replaces it; a broken one is left on
+    // the card untouched and tried again next boot.
+    if (profileAlreadyLoaded) manager_.unloadAll(renderer);
+    const uint8_t readerSize = snapReaderPointSize(&registry_, CustomZhTwProfile::FONT_FAMILY, SETTINGS.fontPointSize);
+    const bool readerOk = manager_.loadFamily(*customFamily, renderer, readerSize);
+    const bool uiOk = readerOk && manager_.loadFamilyExtraSize(*customFamily, renderer, CustomZhTwProfile::UI_POINT_SIZE) != 0;
+    if (readerOk && uiOk) {
+      std::strncpy(SETTINGS.sdFontFamilyName, CustomZhTwProfile::FONT_FAMILY, sizeof(SETTINGS.sdFontFamilyName) - 1);
+      SETTINGS.sdFontFamilyName[sizeof(SETTINGS.sdFontFamilyName) - 1] = '\0';
+      SETTINGS.zhTwEmbeddedFontAuto = 0;
+      snapFontPointSizeTo(manager_.currentPointSize());
+      setupUiFallbacks(renderer);
+      SETTINGS.saveToFile();
+      profileAlreadyLoaded = true;
+      LOG_INF("SDFS", "Complete zh-TW SD font package found; it replaces the embedded font");
+    } else {
+      manager_.unloadAll(renderer);
+      profileAlreadyLoaded = false;  // the stored embedded selection loads below
+      LOG_ERR("SDFS", "zh-TW SD font package present but does not load; keeping the embedded font");
+    }
+  }
 #endif
 
   // If user has a saved SD font selection, load it
   if (!profileAlreadyLoaded && SETTINGS.sdFontFamilyName[0] != '\0') {
-    const auto* family = registry_.findFamily(SETTINGS.sdFontFamilyName);
+    const auto* family = registry_.findFamilyOrEmbedded(SETTINGS.sdFontFamilyName);
     bool handled = false;
 #if CROSSPOINT_VECTOR_FONTS
     if (family && family->hasVector()) {
@@ -219,7 +267,7 @@ void SdCardFontSystem::begin(GfxRenderer& renderer) {
     } else if (family) {
       const uint8_t readerPointSize =
           snapReaderPointSize(&registry_, SETTINGS.sdFontFamilyName, SETTINGS.fontPointSize);
-      if (manager_.loadFamily(*family, renderer, readerPointSize)) {
+      if (loadReaderFamily(*family, renderer, readerPointSize)) {
         snapFontPointSizeTo(manager_.currentPointSize());
         setupUiFallbacks(renderer);
         LOG_DBG("SDFS", "Loaded SD card font family: %s", SETTINGS.sdFontFamilyName);
@@ -270,10 +318,16 @@ void SdCardFontSystem::begin(GfxRenderer& renderer) {
   }
 #endif
 
+  ensureEmbeddedUiFallbacks(renderer);
   LOG_DBG("SDFS", "SD font system ready (%d families discovered)", registry_.getFamilyCount());
 }
 
 void SdCardFontSystem::ensureLoaded(GfxRenderer& renderer) {
+  ensureLoadedImpl(renderer);
+  ensureEmbeddedUiFallbacks(renderer);
+}
+
+void SdCardFontSystem::ensureLoadedImpl(GfxRenderer& renderer) {
   // If the web server (or another task) installed/deleted fonts, re-discover.
   // Track whether we just re-discovered so we can force a reload below even
   // when the wanted family/size still maps to the same point size — the file
@@ -285,10 +339,14 @@ void SdCardFontSystem::ensureLoaded(GfxRenderer& renderer) {
   }
 
   const char* wantedFamily = SETTINGS.sdFontFamilyName;
+  // The family that renders the selection: itself, or for a legacy zh-TW name whose files are gone,
+  // the embedded family (SdCardFontRegistry::findFamilyOrEmbedded). The setting keeps its name.
+  const SdCardFontFamilyInfo* wantedInfo = wantedFamily[0] != '\0' ? registry_.findFamilyOrEmbedded(wantedFamily) : nullptr;
+  const std::string wantedName = wantedInfo ? wantedInfo->name : std::string(wantedFamily);
 
 #if CROSSPOINT_VECTOR_FONTS
   if (wantedFamily[0] != '\0') {
-    if (const auto* vfam = registry_.findFamily(wantedFamily); vfam && vfam->hasVector()) {
+    if (const auto* vfam = wantedInfo; vfam && vfam->hasVector()) {
       if (loadVectorFamily(*vfam, renderer, registryWasDirty)) return;
       if (vfam->files.empty()) {
         // No .cpfont to fall back to: the built-in font renders this session; the selection stays.
@@ -308,6 +366,7 @@ void SdCardFontSystem::ensureLoaded(GfxRenderer& renderer) {
   const std::string& currentFamily = manager_.currentFamilyName();
 
   if (wantedFamily[0] == '\0') {
+    legacyFallback_ = false;
     if (!currentFamily.empty()) {
       manager_.unloadAll(renderer);
     }
@@ -323,9 +382,20 @@ void SdCardFontSystem::ensureLoaded(GfxRenderer& renderer) {
   // Reload if family changed OR if the user-selected size maps to a
   // different file than what's currently loaded OR if the registry was
   // just rediscovered (file may have been replaced on disk).
-  bool familyMatches = (currentFamily == wantedFamily);
+  // The embedded family already stands in for this legacy selection at the wanted size: keep it
+  // (retrying the broken file on every call would re-read it from SD for nothing). A rediscovered
+  // registry (files replaced) or another size tries the files again below.
+  if (legacyFallback_ && !registryWasDirty && wantedName == embedded_font::LEGACY_SD_FAMILY &&
+      currentFamily == embedded_font::FAMILY_NAME && wantedInfo) {
+    const auto* selected = wantedInfo->findNearestSize(wantedPointSize);
+    if (selected && selected->pointSize == manager_.currentPointSize()) {
+      snapFontPointSizeTo(selected->pointSize);
+      return;
+    }
+  }
+  bool familyMatches = (currentFamily == wantedName);
   if (familyMatches) {
-    const auto* family = registry_.findFamily(wantedFamily);
+    const auto* family = wantedInfo;
     if (!family) {
       LOG_DBG("SDFS", "SD font family disappeared: %s (clearing)", wantedFamily);
       manager_.unloadAll(renderer);
@@ -361,8 +431,13 @@ void SdCardFontSystem::ensureLoaded(GfxRenderer& renderer) {
         LOG_DBG("SDFS", "Swapped reader size for %s, kept UI fallback sizes loaded", wantedFamily);
         return;
       }
-      // reloadReaderSize() already unloaded everything on failure; fall through to the shared
-      // "clear the family" handling below by way of the reload path.
+      // reloadReaderSize() already unloaded everything on failure. Embedded images read a legacy
+      // zh-TW size that does not load through the embedded font instead of clearing it.
+      if (loadReaderFamily(*family, renderer, wantedPointSize)) {
+        snapFontPointSizeTo(manager_.currentPointSize());
+        setupUiFallbacks(renderer);
+        return;
+      }
       LOG_ERR("SDFS", "Failed to swap reader size for %s (clearing)", wantedFamily);
       SETTINGS.clearSdFontFamily();
       return;
@@ -373,9 +448,9 @@ void SdCardFontSystem::ensureLoaded(GfxRenderer& renderer) {
     manager_.unloadAll(renderer);
   }
 
-  const auto* family = registry_.findFamily(wantedFamily);
+  const auto* family = wantedInfo;
   if (family) {
-    if (manager_.loadFamily(*family, renderer, wantedPointSize)) {
+    if (loadReaderFamily(*family, renderer, wantedPointSize)) {
       snapFontPointSizeTo(manager_.currentPointSize());
       setupUiFallbacks(renderer);
       LOG_DBG("SDFS", "Loaded SD font family: %s", wantedFamily);
@@ -389,17 +464,34 @@ void SdCardFontSystem::ensureLoaded(GfxRenderer& renderer) {
   }
 }
 
-void SdCardFontSystem::setupUiFallbacks(GfxRenderer& renderer) {
-  const std::string& familyName = manager_.currentFamilyName();
-  if (familyName.empty()) return;  // no SD family loaded — nothing to fall back to
+bool SdCardFontSystem::loadReaderFamily(const SdCardFontFamilyInfo& family, GfxRenderer& renderer,
+                                        const uint8_t pointSize) {
+  legacyFallback_ = false;
+  if (manager_.loadFamily(family, renderer, pointSize)) return true;
+  if (embedded_font::linkedAsset() == nullptr || family.name != embedded_font::LEGACY_SD_FAMILY) return false;
+  const auto* embedded = registry_.findFamily(embedded_font::FAMILY_NAME);
+  if (embedded == nullptr || !manager_.loadFamily(*embedded, renderer, pointSize)) return false;
+  legacyFallback_ = true;
+  LOG_ERR("SDFS", "%s %upt does not load; reading it with the embedded font (files left untouched)",
+          family.name.c_str(), static_cast<unsigned>(pointSize));
+  return true;
+}
 
-  const auto* family = registry_.findFamily(familyName);
+void SdCardFontSystem::setupUiFallbacks(GfxRenderer& renderer) {
+  const std::string& loadedName = manager_.currentFamilyName();
+  if (loadedName.empty()) return;  // no SD family loaded — nothing to fall back to
+
+  // While the embedded font stands in for a legacy zh-TW reader size that does not load, the UI
+  // sizes still come from that family's own files where they load (its original quality); a UI
+  // size that does not load is covered by ensureEmbeddedUiFallbacks().
+  const auto* family = registry_.findFamily(legacyFallback_ ? std::string(embedded_font::LEGACY_SD_FAMILY) : loadedName);
+  if (!family) family = registry_.findFamily(loadedName);
   if (!family) return;
 
   // Probe the already-loaded reader-size font before paying for the UI sizes:
   // resolveTextFontId only redirects on CJK codepoints, so a Latin-only family
   // can never act as a fallback and its UI sizes would be dead weight in RAM.
-  const auto readerIt = renderer.getFontMap().find(manager_.getFontId(familyName));
+  const auto readerIt = renderer.getFontMap().find(manager_.getFontId(loadedName));
   if (readerIt == renderer.getFontMap().end()) return;
   // One representative codepoint per script: Han, Hiragana, Katakana, Hangul.
   static constexpr uint32_t kCjkProbes[] = {0x4E00, 0x3042, 0x30A2, 0xAC00};
@@ -411,7 +503,7 @@ void SdCardFontSystem::setupUiFallbacks(GfxRenderer& renderer) {
     }
   }
   if (!hasCjk) {
-    LOG_DBG("SDFS", "%s has no CJK coverage - skipping UI fallback sizes", familyName.c_str());
+    LOG_DBG("SDFS", "%s has no CJK coverage - skipping UI fallback sizes", family->name.c_str());
     return;
   }
 
@@ -420,7 +512,7 @@ void SdCardFontSystem::setupUiFallbacks(GfxRenderer& renderer) {
     if (sdFontId != 0) {
       renderer.setFallbackFont(ui.fontId, sdFontId);
     } else {
-      LOG_DBG("SDFS", "No %u pt SD glyphs for UI fallback in %s", ui.pointSize, familyName.c_str());
+      LOG_DBG("SDFS", "No %u pt SD glyphs for UI fallback in %s", ui.pointSize, family->name.c_str());
     }
   }
 }
@@ -531,5 +623,49 @@ int SdCardFontSystem::resolveFontId(const char* familyName, uint8_t /*pointSize*
   // The manager holds exactly one reader-size font, already selected for
   // SETTINGS.fontPointSize, so the size argument is implicit — always return
   // that font's ID. ensureLoaded() must have run for the current settings first.
-  return manager_.getFontId(familyName);
+  // Runs in the page render loop: compare in place, no string is built.
+  const std::string& loaded = manager_.currentFamilyName();
+  if (loaded.empty()) return 0;
+  // A legacy zh-TW name is rendered by the embedded family only when ensureLoaded() aliased it
+  // (its files are gone), so the loaded name alone decides.
+  if (loaded == familyName ||
+      (std::strcmp(familyName, embedded_font::LEGACY_SD_FAMILY) == 0 && loaded == embedded_font::FAMILY_NAME)) {
+    return manager_.getFontId(loaded);
+  }
+  return 0;
+}
+
+void SdCardFontSystem::ensureEmbeddedUiFallbacks(GfxRenderer& renderer) {
+  const embedded_font::Asset* asset = embedded_font::linkedAsset();
+  if (asset == nullptr) return;
+  for (const auto& ui : kUiFontSizes) {
+    if (renderer.fallbackFontFor(ui.fontId) != 0) continue;  // the reader family already covers it
+    int id = 0;
+    for (size_t i = 0; i < embeddedUi_.size(); ++i) {
+      if (embeddedUi_[i]->pointSize() == ui.pointSize) id = embeddedUiIds_[i];
+    }
+    if (id == 0) {
+      auto font = std::unique_ptr<EmbeddedEpdFont>(new (std::nothrow) EmbeddedEpdFont());
+      if (!font || !font->load(*asset, ui.pointSize, EmbeddedEpdFont::UI_CACHE_BYTES)) {
+        LOG_ERR("SDFS", "Embedded UI font %upt unavailable", ui.pointSize);
+        continue;
+      }
+      // Its own id (the "-UI" role), so it never collides with the reader family's same size.
+      id = EmbeddedEpdFont::fontId(*asset, "OrbitInkKai-UI", ui.pointSize);
+      if (renderer.getFontMap().count(id) != 0) {
+        LOG_ERR("SDFS", "Embedded UI font id %d collides; not registered", id);
+        continue;
+      }
+      renderer.insertFont(id, font->family());
+      embeddedUi_.push_back(std::move(font));
+      embeddedUiIds_.push_back(id);
+    }
+    renderer.setFallbackFont(ui.fontId, id);
+  }
+  // An embedded UI instance no UI role uses right now keeps no glyph cache.
+  for (size_t i = 0; i < embeddedUi_.size(); ++i) {
+    bool used = false;
+    for (const auto& ui : kUiFontSizes) used = used || renderer.fallbackFontFor(ui.fontId) == embeddedUiIds_[i];
+    if (!used) embeddedUi_[i]->releaseCache();
+  }
 }

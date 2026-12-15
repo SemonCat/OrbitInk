@@ -123,3 +123,18 @@ ruby -rdigest -e 'puts [
   "./notoserif_28_bold.h",
 ].map{|f| Digest::SHA256.hexdigest(File.read(f)).to_i(16) }.sum % (2 ** 32) - (2 ** 31)'
 ))"
+
+echo ""
+echo "// ORBITINK_EMBEDDED_ZH_TW_FONT images (scripts/embedded_font_build.py) do not link the built-in"
+echo "// Noto Serif/Sans italic and bold-italic styles (they resolve to regular/bold). The ids hash the"
+echo "// linked styles only -- regular + bold -- so a section cache laid out with real italics is never"
+echo "// reused by such an image, nor the other way round."
+echo "#if defined(ORBITINK_EMBEDDED_ZH_TW_FONT) && ORBITINK_EMBEDDED_ZH_TW_FONT"
+for fam in notoserif notosans; do
+  for size in 10 12 14 16 18; do
+    name="$(echo "$fam" | tr a-z A-Z)_${size}_FONT_ID"
+    echo "#undef ${name}"
+    echo "#define ${name} ($(ruby -rdigest -e "puts [\"./${fam}_${size}_regular.h\", \"./${fam}_${size}_bold.h\"].map{|f| Digest::SHA256.hexdigest(File.read(f)).to_i(16) }.sum % (2 ** 32) - (2 ** 31)"))"
+  done
+done
+echo "#endif"

@@ -6,6 +6,7 @@
 
 class GfxRenderer;
 class SdCardFont;
+class EmbeddedEpdFont;
 struct SdCardFontFamilyInfo;
 struct SdCardFontFileInfo;
 
@@ -67,15 +68,19 @@ class SdCardFontManager {
 
  private:
   struct LoadedFont {
-    SdCardFont* font;  // heap-allocated, owned
+    SdCardFont* font;          // heap-allocated, owned; nullptr for an embedded entry
+    EmbeddedEpdFont* embedded;  // heap-allocated, owned; nullptr for a .cpfont
     int fontId;
     uint8_t size;
   };
+  static void destroy(LoadedFont& lf);
   static int computeFontId(uint32_t contentHash, const char* familyName, uint8_t pointSize);
 
   // Load+register a single .cpfont file and append it to loaded_.
   // Returns the font id, or 0 on failure (allocation, read, or id collision).
-  int loadFile(const SdCardFontFileInfo& file, const char* familyName, GfxRenderer& renderer);
+  // `reader`: the reader-size font (larger embedded glyph cache) rather than a UI size.
+  int loadFile(const SdCardFontFileInfo& file, const char* familyName, GfxRenderer& renderer, bool reader);
+  int loadEmbedded(const SdCardFontFileInfo& file, const char* familyName, GfxRenderer& renderer, bool reader);
 
   std::string loadedFamilyName_;
   uint8_t loadedPointSize_ = 0;

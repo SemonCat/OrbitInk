@@ -68,68 +68,118 @@ FontCacheManager fontCacheManager(renderer.getFontMap(), renderer.getSdCardFonts
 static unsigned long allowSleepAt = 0;
 
 // Fonts
+// ORBITINK_EMBEDDED_ZH_TW_FONT images (scripts/embedded_font_build.py) leave the built-in Noto
+// Serif/Sans italic and bold-italic styles unlinked to make room for the embedded zh-TW font:
+// EpdFontFamily resolves a missing italic to regular and a missing bold-italic to bold, so both
+// families keep every size and real metrics; their font ids differ (fontIds.h), so no section
+// cache crosses variants.
+#if defined(ORBITINK_EMBEDDED_ZH_TW_FONT) && ORBITINK_EMBEDDED_ZH_TW_FONT
+#define ORBITINK_BUILTIN_ITALIC(font) nullptr
+#else
+#define ORBITINK_BUILTIN_ITALIC(font) (&font)
+#endif
 EpdFont notoserif14RegularFont(&notoserif_14_regular);
 EpdFont notoserif14BoldFont(&notoserif_14_bold);
+#if !(defined(ORBITINK_EMBEDDED_ZH_TW_FONT) && ORBITINK_EMBEDDED_ZH_TW_FONT)
 EpdFont notoserif14ItalicFont(&notoserif_14_italic);
+#endif
+#if !(defined(ORBITINK_EMBEDDED_ZH_TW_FONT) && ORBITINK_EMBEDDED_ZH_TW_FONT)
 EpdFont notoserif14BoldItalicFont(&notoserif_14_bolditalic);
-EpdFontFamily notoserif14FontFamily(&notoserif14RegularFont, &notoserif14BoldFont, &notoserif14ItalicFont,
-                                    &notoserif14BoldItalicFont);
+#endif
+EpdFontFamily notoserif14FontFamily(&notoserif14RegularFont, &notoserif14BoldFont, ORBITINK_BUILTIN_ITALIC(notoserif14ItalicFont),
+                                    ORBITINK_BUILTIN_ITALIC(notoserif14BoldItalicFont));
 #ifndef OMIT_FONTS
 EpdFont notoserif10RegularFont(&notoserif_10_regular);
 EpdFont notoserif10BoldFont(&notoserif_10_bold);
+#if !(defined(ORBITINK_EMBEDDED_ZH_TW_FONT) && ORBITINK_EMBEDDED_ZH_TW_FONT)
 EpdFont notoserif10ItalicFont(&notoserif_10_italic);
+#endif
+#if !(defined(ORBITINK_EMBEDDED_ZH_TW_FONT) && ORBITINK_EMBEDDED_ZH_TW_FONT)
 EpdFont notoserif10BoldItalicFont(&notoserif_10_bolditalic);
-EpdFontFamily notoserif10FontFamily(&notoserif10RegularFont, &notoserif10BoldFont, &notoserif10ItalicFont,
-                                    &notoserif10BoldItalicFont);
+#endif
+EpdFontFamily notoserif10FontFamily(&notoserif10RegularFont, &notoserif10BoldFont, ORBITINK_BUILTIN_ITALIC(notoserif10ItalicFont),
+                                    ORBITINK_BUILTIN_ITALIC(notoserif10BoldItalicFont));
 EpdFont notoserif12RegularFont(&notoserif_12_regular);
 EpdFont notoserif12BoldFont(&notoserif_12_bold);
+#if !(defined(ORBITINK_EMBEDDED_ZH_TW_FONT) && ORBITINK_EMBEDDED_ZH_TW_FONT)
 EpdFont notoserif12ItalicFont(&notoserif_12_italic);
+#endif
+#if !(defined(ORBITINK_EMBEDDED_ZH_TW_FONT) && ORBITINK_EMBEDDED_ZH_TW_FONT)
 EpdFont notoserif12BoldItalicFont(&notoserif_12_bolditalic);
-EpdFontFamily notoserif12FontFamily(&notoserif12RegularFont, &notoserif12BoldFont, &notoserif12ItalicFont,
-                                    &notoserif12BoldItalicFont);
+#endif
+EpdFontFamily notoserif12FontFamily(&notoserif12RegularFont, &notoserif12BoldFont, ORBITINK_BUILTIN_ITALIC(notoserif12ItalicFont),
+                                    ORBITINK_BUILTIN_ITALIC(notoserif12BoldItalicFont));
 EpdFont notoserif16RegularFont(&notoserif_16_regular);
 EpdFont notoserif16BoldFont(&notoserif_16_bold);
+#if !(defined(ORBITINK_EMBEDDED_ZH_TW_FONT) && ORBITINK_EMBEDDED_ZH_TW_FONT)
 EpdFont notoserif16ItalicFont(&notoserif_16_italic);
+#endif
+#if !(defined(ORBITINK_EMBEDDED_ZH_TW_FONT) && ORBITINK_EMBEDDED_ZH_TW_FONT)
 EpdFont notoserif16BoldItalicFont(&notoserif_16_bolditalic);
-EpdFontFamily notoserif16FontFamily(&notoserif16RegularFont, &notoserif16BoldFont, &notoserif16ItalicFont,
-                                    &notoserif16BoldItalicFont);
+#endif
+EpdFontFamily notoserif16FontFamily(&notoserif16RegularFont, &notoserif16BoldFont, ORBITINK_BUILTIN_ITALIC(notoserif16ItalicFont),
+                                    ORBITINK_BUILTIN_ITALIC(notoserif16BoldItalicFont));
 EpdFont notoserif18RegularFont(&notoserif_18_regular);
 EpdFont notoserif18BoldFont(&notoserif_18_bold);
+#if !(defined(ORBITINK_EMBEDDED_ZH_TW_FONT) && ORBITINK_EMBEDDED_ZH_TW_FONT)
 EpdFont notoserif18ItalicFont(&notoserif_18_italic);
+#endif
+#if !(defined(ORBITINK_EMBEDDED_ZH_TW_FONT) && ORBITINK_EMBEDDED_ZH_TW_FONT)
 EpdFont notoserif18BoldItalicFont(&notoserif_18_bolditalic);
-EpdFontFamily notoserif18FontFamily(&notoserif18RegularFont, &notoserif18BoldFont, &notoserif18ItalicFont,
-                                    &notoserif18BoldItalicFont);
+#endif
+EpdFontFamily notoserif18FontFamily(&notoserif18RegularFont, &notoserif18BoldFont, ORBITINK_BUILTIN_ITALIC(notoserif18ItalicFont),
+                                    ORBITINK_BUILTIN_ITALIC(notoserif18BoldItalicFont));
 
 EpdFont notosans10RegularFont(&notosans_10_regular);
 EpdFont notosans10BoldFont(&notosans_10_bold);
+#if !(defined(ORBITINK_EMBEDDED_ZH_TW_FONT) && ORBITINK_EMBEDDED_ZH_TW_FONT)
 EpdFont notosans10ItalicFont(&notosans_10_italic);
+#endif
+#if !(defined(ORBITINK_EMBEDDED_ZH_TW_FONT) && ORBITINK_EMBEDDED_ZH_TW_FONT)
 EpdFont notosans10BoldItalicFont(&notosans_10_bolditalic);
-EpdFontFamily notosans10FontFamily(&notosans10RegularFont, &notosans10BoldFont, &notosans10ItalicFont,
-                                   &notosans10BoldItalicFont);
+#endif
+EpdFontFamily notosans10FontFamily(&notosans10RegularFont, &notosans10BoldFont, ORBITINK_BUILTIN_ITALIC(notosans10ItalicFont),
+                                   ORBITINK_BUILTIN_ITALIC(notosans10BoldItalicFont));
 EpdFont notosans12RegularFont(&notosans_12_regular);
 EpdFont notosans12BoldFont(&notosans_12_bold);
+#if !(defined(ORBITINK_EMBEDDED_ZH_TW_FONT) && ORBITINK_EMBEDDED_ZH_TW_FONT)
 EpdFont notosans12ItalicFont(&notosans_12_italic);
+#endif
+#if !(defined(ORBITINK_EMBEDDED_ZH_TW_FONT) && ORBITINK_EMBEDDED_ZH_TW_FONT)
 EpdFont notosans12BoldItalicFont(&notosans_12_bolditalic);
-EpdFontFamily notosans12FontFamily(&notosans12RegularFont, &notosans12BoldFont, &notosans12ItalicFont,
-                                   &notosans12BoldItalicFont);
+#endif
+EpdFontFamily notosans12FontFamily(&notosans12RegularFont, &notosans12BoldFont, ORBITINK_BUILTIN_ITALIC(notosans12ItalicFont),
+                                   ORBITINK_BUILTIN_ITALIC(notosans12BoldItalicFont));
 EpdFont notosans14RegularFont(&notosans_14_regular);
 EpdFont notosans14BoldFont(&notosans_14_bold);
+#if !(defined(ORBITINK_EMBEDDED_ZH_TW_FONT) && ORBITINK_EMBEDDED_ZH_TW_FONT)
 EpdFont notosans14ItalicFont(&notosans_14_italic);
+#endif
+#if !(defined(ORBITINK_EMBEDDED_ZH_TW_FONT) && ORBITINK_EMBEDDED_ZH_TW_FONT)
 EpdFont notosans14BoldItalicFont(&notosans_14_bolditalic);
-EpdFontFamily notosans14FontFamily(&notosans14RegularFont, &notosans14BoldFont, &notosans14ItalicFont,
-                                   &notosans14BoldItalicFont);
+#endif
+EpdFontFamily notosans14FontFamily(&notosans14RegularFont, &notosans14BoldFont, ORBITINK_BUILTIN_ITALIC(notosans14ItalicFont),
+                                   ORBITINK_BUILTIN_ITALIC(notosans14BoldItalicFont));
 EpdFont notosans16RegularFont(&notosans_16_regular);
 EpdFont notosans16BoldFont(&notosans_16_bold);
+#if !(defined(ORBITINK_EMBEDDED_ZH_TW_FONT) && ORBITINK_EMBEDDED_ZH_TW_FONT)
 EpdFont notosans16ItalicFont(&notosans_16_italic);
+#endif
+#if !(defined(ORBITINK_EMBEDDED_ZH_TW_FONT) && ORBITINK_EMBEDDED_ZH_TW_FONT)
 EpdFont notosans16BoldItalicFont(&notosans_16_bolditalic);
-EpdFontFamily notosans16FontFamily(&notosans16RegularFont, &notosans16BoldFont, &notosans16ItalicFont,
-                                   &notosans16BoldItalicFont);
+#endif
+EpdFontFamily notosans16FontFamily(&notosans16RegularFont, &notosans16BoldFont, ORBITINK_BUILTIN_ITALIC(notosans16ItalicFont),
+                                   ORBITINK_BUILTIN_ITALIC(notosans16BoldItalicFont));
 EpdFont notosans18RegularFont(&notosans_18_regular);
 EpdFont notosans18BoldFont(&notosans_18_bold);
+#if !(defined(ORBITINK_EMBEDDED_ZH_TW_FONT) && ORBITINK_EMBEDDED_ZH_TW_FONT)
 EpdFont notosans18ItalicFont(&notosans_18_italic);
+#endif
+#if !(defined(ORBITINK_EMBEDDED_ZH_TW_FONT) && ORBITINK_EMBEDDED_ZH_TW_FONT)
 EpdFont notosans18BoldItalicFont(&notosans_18_bolditalic);
-EpdFontFamily notosans18FontFamily(&notosans18RegularFont, &notosans18BoldFont, &notosans18ItalicFont,
-                                   &notosans18BoldItalicFont);
+#endif
+EpdFontFamily notosans18FontFamily(&notosans18RegularFont, &notosans18BoldFont, ORBITINK_BUILTIN_ITALIC(notosans18ItalicFont),
+                                   ORBITINK_BUILTIN_ITALIC(notosans18BoldItalicFont));
 
 #endif  // OMIT_FONTS
 

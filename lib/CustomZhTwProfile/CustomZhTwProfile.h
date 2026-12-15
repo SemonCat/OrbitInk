@@ -36,6 +36,29 @@ constexpr bool shouldApplyDefaults(const bool alreadyApplied, const uint32_t ava
   return !alreadyApplied && assetsComplete(availableSizeMask);
 }
 
+// Embedded-font images (ORBITINK_EMBEDDED_ZH_TW_FONT): the profile's font when the card does not
+// carry the complete package. The embedded typeface has its own name (the source reserves its
+// names); FONT_FAMILY above names only real files on the card.
+inline constexpr char EMBEDDED_FONT_FAMILY[] = "OrbitInkKai";
+
+enum class ProfileFont : uint8_t { None, Sd, Embedded };
+
+// Which font the one-time profile applies: the complete SD package when present (as before),
+// else the embedded font when the image has one, else nothing (safe Latin UI, as before).
+// `realSdMask`: sizes present as real .cpfont files.
+constexpr ProfileFont profileFont(const bool alreadyApplied, const uint32_t realSdMask, const bool embeddedAvailable) {
+  if (alreadyApplied) return ProfileFont::None;
+  if (assetsComplete(realSdMask)) return ProfileFont::Sd;
+  return embeddedAvailable ? ProfileFont::Embedded : ProfileFont::None;
+}
+
+// The embedded font the profile chose gives way, once, to a complete SD copy found later. A font
+// the user picked is never replaced (the marker is only set by the profile itself).
+constexpr bool shouldMoveToSdPackage(const bool fontProfileApplied, const bool embeddedChosenByProfile,
+                                     const bool selectionIsEmbedded, const uint32_t realSdMask) {
+  return fontProfileApplied && embeddedChosenByProfile && selectionIsEmbedded && assetsComplete(realSdMask);
+}
+
 constexpr bool shouldApplyPerformanceDefaults(const bool fontProfileApplied,
                                               const bool performanceProfileApplied) {
   return fontProfileApplied && !performanceProfileApplied;

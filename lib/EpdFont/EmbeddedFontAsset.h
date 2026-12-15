@@ -22,6 +22,9 @@ namespace embedded_font {
 // carries its own name. See licenses/OrbitInkKai-OFL.txt.
 inline constexpr char FAMILY_NAME[] = "OrbitInkKai";
 inline constexpr char DISPLAY_NAME[] = "OrbitInk Kai";
+// The zh-TW package's SD family. Only real files on the card carry this name; a stored setting
+// naming it stays readable through the embedded font (SdCardFontRegistry::findFamilyOrEmbedded).
+inline constexpr char LEGACY_SD_FAMILY[] = "GuanKiapTsingKhai";
 // Point sizes the embedded family offers (the zh-TW package's .cpfont sizes; 14 serves the UI).
 inline constexpr uint8_t POINT_SIZES[] = {14, 18, 20, 22, 24, 26, 28};
 

@@ -165,6 +165,7 @@ void CrossPointSettings::toJson(JsonDocument& doc) const {
   doc["zhTwPerformanceProfileApplied"] = zhTwPerformanceProfileApplied;
   doc["zhTwHomeProfileApplied"] = zhTwHomeProfileApplied;
   doc["zhTwJournalProfileApplied"] = zhTwJournalProfileApplied;
+  doc["zhTwEmbeddedFontAuto"] = zhTwEmbeddedFontAuto;
   doc["bookOrbitSetupGuideDismissed"] = bookOrbitSetupGuideDismissed;
 
   // Identity stamp, not a compatibility gate: unlike book.bin/library_index.bin's binary FORK_MAGIC
@@ -336,6 +337,7 @@ bool CrossPointSettings::fromJson(JsonVariantConst doc) {
   zhTwPerformanceProfileApplied = doc["zhTwPerformanceProfileApplied"] | static_cast<uint8_t>(0);
   zhTwHomeProfileApplied = doc["zhTwHomeProfileApplied"] | static_cast<uint8_t>(0);
   zhTwJournalProfileApplied = doc["zhTwJournalProfileApplied"] | static_cast<uint8_t>(0);
+  zhTwEmbeddedFontAuto = doc["zhTwEmbeddedFontAuto"] | static_cast<uint8_t>(0);
   bookOrbitSetupGuideDismissed = doc["bookOrbitSetupGuideDismissed"] | static_cast<uint8_t>(0);
 
   if (needsResave) {

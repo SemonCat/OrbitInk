@@ -2,7 +2,7 @@
 
 // OrbitInk embedded bitmap font asset ("OIEF" v1): one 1-bit master raster of every glyph, coded
 // with a static context model (EmbeddedFontCodec.h), scaled per glyph at runtime
-// (EmbeddedFontScaler.h). Built by lib/EpdFont/scripts/embedded_font/build_embedded_font.py; the
+// (EmbeddedFontScaler.h). Built by scripts/embedded_font/build_embedded_font.py; the
 // asset itself is generated privately and linked only into opt-in builds (EmbeddedFontAsset.h).
 //
 // Layout (little-endian, every offset from the start of the asset):
