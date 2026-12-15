@@ -34,12 +34,18 @@ const char* statusName(const Status s) {
       return "BAD_CHECKSUM";
     case Status::BAD_SHA:
       return "BAD_SHA";
+    case Status::BAD_BOARD:
+      return "BAD_BOARD";
   }
   return "?";
 }
 
-StreamingValidator::StreamingValidator(const size_t maxSize, const uint16_t expectedChip)
-    : maxSize(maxSize), expectedChip(expectedChip), xorAccum(CHECKSUM_SEED) {
+StreamingValidator::StreamingValidator(const size_t maxSize, const uint16_t expectedChip, const char* requiredBoard)
+    : maxSize(maxSize),
+      expectedChip(expectedChip),
+      boardRequired(requiredBoard != nullptr),
+      board(requiredBoard ? requiredBoard : ""),
+      xorAccum(CHECKSUM_SEED) {
   mbedtls_sha256_init(&sha);
   mbedtls_sha256_starts(&sha, /*is224=*/0);
 }
@@ -54,6 +60,11 @@ bool StreamingValidator::feed(const uint8_t* data, const size_t len) {
     return false;
   }
   consume(data, len);
+  if (boardRequired && failed == Status::OK) {
+    // Every byte (header, segments, trailer) is scanned: the tag lives in .rodata.
+    board.feed(data, len);
+    if (board.mismatch()) failed = Status::BAD_BOARD;
+  }
   return failed == Status::OK;
 }
 
@@ -179,6 +190,12 @@ Status StreamingValidator::finish() {
   if (finished) return failed;
   finished = true;
   if (failed == Status::TOO_LARGE) return failed;
+  // Board-checked builds (X4C): a prefix-decided rejection keeps its own name even though the
+  // caller stopped feeding (otherwise a cross-device image would read as TOO_SMALL). Builds without
+  // a board requirement (X3) keep the historic precedence below unchanged.
+  if (boardRequired && (failed == Status::BAD_MAGIC || failed == Status::BAD_CHIP || failed == Status::BAD_BOARD)) {
+    return failed;
+  }
   if (total < MIN_IMAGE_SIZE) return failed = Status::TOO_SMALL;
   if (failed != Status::OK) return failed;
 
@@ -201,6 +218,7 @@ Status StreamingValidator::finish() {
     mbedtls_sha256_finish(&sha, computed);
     if (std::memcmp(computed, shaTrailer, SHA_TRAILER) != 0) return failed = Status::BAD_SHA;
   }
+  if (boardRequired && !board.compatible()) return failed = Status::BAD_BOARD;
   return Status::OK;
 }
 

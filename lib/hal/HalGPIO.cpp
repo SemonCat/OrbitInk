@@ -1,3 +1,4 @@
+#include <BatteryMonitor.h>
 #include <HalGPIO.h>
 #include <Logging.h>
 #include <PowerManager.h>
@@ -202,6 +203,12 @@ void HalGPIO::begin() {
     pinMode(BAT_GPIO0, INPUT);
     pinMode(UART0_RXD, INPUT);
   }
+#elif defined(ORBITINK_TARGET_X4C) && ORBITINK_TARGET_X4C
+  static_assert(FREEINK_DEVICE_X4CLASSIC && !FREEINK_DEVICE_X3 && !FREEINK_DEVICE_X4,
+                "x4c_zh_tw_custom must compile exactly the X4 Classic board profile");
+  // Single-board image: the profile is fixed at compile time (eight GPIO keys, no touch, no
+  // frontlight). GPIO1 (power.latch0) was already asserted by BoardConfig::holdPowerRails().
+  BoardConfig::selectDevice(BoardConfig::Board::XteinkX4Classic);
 #else
   _deviceType = DeviceType::X4;
 #endif
@@ -300,6 +307,15 @@ bool HalGPIO::verifyPowerButtonWakeup(uint16_t requiredDurationMs, bool shortPre
 }
 
 bool HalGPIO::isUsbConnected() const {
+#if defined(ORBITINK_TARGET_X4C) && ORBITINK_TARGET_X4C
+  // No USB-detect GPIO (native S3 USB). Infer external power from the CW2017 gauge / GPIO21 STAT
+  // charge line, the way CrossPoint 2.0.0 does for boards without a detect pin. Read-only.
+  static const BatteryMonitor battery;
+  bool known = false;
+  const bool present = battery.isExternalPowerPresent(&known);
+  if (known) return present;
+  return battery.isCharging();
+#endif
   if (deviceIsX3()) {
     // X3: infer USB/charging via BQ27220 Current() register (0x0C, signed mA).
     // Positive current means charging.

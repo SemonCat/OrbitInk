@@ -4,12 +4,15 @@
 
 #include <cstdint>
 #include <cstring>
+#include <string>
 #include <vector>
 
 // Builds a structurally valid ESP32 app image (header, segments, 16-byte aligned XOR checksum pad,
 // optional SHA256 trailer) -- the same layout esptool emits and the bootloader verifies.
+// `embed` (optional) is written at the start of the first segment's data, e.g. a board tag literal
+// as it would sit in .rodata; it must fit in that segment.
 inline std::vector<uint8_t> buildEspImage(const std::vector<size_t>& segmentSizes, bool hashAppended = true,
-                                          uint16_t chipId = 0x0005) {
+                                          uint16_t chipId = 0x0005, const std::string& embed = std::string()) {
   std::vector<uint8_t> img(24, 0);
   img[0] = 0xE9;
   img[1] = static_cast<uint8_t>(segmentSizes.size());
@@ -23,9 +26,10 @@ inline std::vector<uint8_t> buildEspImage(const std::vector<size_t>& segmentSize
     const uint32_t len = static_cast<uint32_t>(size);
     std::memcpy(segHdr + 4, &len, sizeof(len));
     img.insert(img.end(), segHdr, segHdr + 8);
+    const bool first = img.size() == 24 + 8;
     for (size_t i = 0; i < size; i++) {
       seed = seed * 1103515245u + 12345u;
-      const uint8_t b = static_cast<uint8_t>(seed >> 16);
+      const uint8_t b = (first && i < embed.size()) ? static_cast<uint8_t>(embed[i]) : static_cast<uint8_t>(seed >> 16);
       checksum ^= b;
       img.push_back(b);
     }

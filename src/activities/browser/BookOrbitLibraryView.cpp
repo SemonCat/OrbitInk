@@ -10,6 +10,7 @@
 
 #include "components/UITheme.h"
 #include "fontIds.h"
+#include "util/DeviceTarget.h"
 
 namespace {
 using CatalogClient = BookOrbitCatalogClient;
@@ -125,7 +126,7 @@ void BookOrbitCatalogBrowserActivity::fetchVisibleCover() {
     const bool fetched = coverCache->fetch(catalogSession(), books[i].id, [this] {
       gpio.update();
       return mappedInput.wasAnyPressed();
-    }, visibleIds, gpio.deviceIsX3());
+    }, visibleIds, device_target::supportsStockBookOrbitThumbnails());
     if (fetched) requestUpdate();
     // Only one optional request per loop; input always gets another turn.
     return;

@@ -33,6 +33,7 @@
 #include "html/js/jszip_minJs.generated.h"
 #include "util/BookCacheUtils.h"
 #include "util/TaskWatchdog.h"
+#include "util/DeviceTarget.h"
 
 namespace {
 // Folders/files to hide from the web interface file browser
@@ -462,7 +463,7 @@ void CrossPointWebServer::handleStatus() const {
   doc["rssi"] = apMode ? 0 : WiFi.RSSI();
   doc["freeHeap"] = ESP.getFreeHeap();
   doc["uptime"] = millis() / 1000;
-  doc["device"] = gpio.deviceIsX3() ? "X3" : "X4";
+  doc["device"] = device_target::name();
 
   char snBuf[33] = {0};
   bool valid = false;

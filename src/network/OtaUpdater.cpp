@@ -302,7 +302,9 @@ OtaUpdater::OtaUpdaterError OtaUpdater::checkCustomChannel() {
                                     esp_image::StreamingValidator::MIN_IMAGE_SIZE,
                                     firmware_staging::partitionLimit(),
                                     ota_channel::RELEASE_PREFIX,
-                                    ota_channel::CHANNEL};
+                                    ota_channel::CHANNEL,
+                                    ota_channel::STABLE,
+                                    ota_channel::NIGHTLY};
   result = ota_manifest::checkPolicy(*manifest, policy);
   if (result == ota_manifest::Result::NOT_NEWER) {
     LOG_INF("OTA", "Signed manifest build %u is not newer than %u", static_cast<unsigned>(manifest->build),

@@ -16,6 +16,9 @@
 #include <PerfTrace.h>
 #include <SPI.h>
 #include <WiFi.h>
+#if defined(ORBITINK_TARGET_X4C) && ORBITINK_TARGET_X4C
+#include <XteinkDetect.h>
+#endif
 #include <builtinFonts/all.h>
 #include <esp_ota_ops.h>
 
@@ -53,6 +56,7 @@
 #include "util/ProgressSyncReceipt.h"
 #include "util/ProgressSyncRetry.h"
 #include "util/ScreenshotUtil.h"
+#include "util/DeviceTarget.h"
 
 GfxRenderer renderer(display);
 MappedInputManager mappedInputManager(gpio, renderer);
@@ -367,6 +371,18 @@ static void returnToSleep(const ProgressSyncReceipt::Trigger trigger) {
 }
 
 void setupDisplayAndFonts(bool seamless = false) {
+#if defined(ORBITINK_TARGET_X4C) && ORBITINK_TARGET_X4C
+  // X4C panel auto-detect (SSD1677 / UC8179 / UC8279 on the same pinout): the SDK's half-duplex VER
+  // probe picks the driver; it must run before display.begin() selects and initializes one. Same
+  // call site as CrossPoint 2.0.0 setupDisplayAndFonts(). NVS hw_calib/screenType is only read.
+  static bool controllerResolved = false;
+  if (!controllerResolved) {
+    controllerResolved = true;
+    if (freeink::applyXteinkDisplayController()) {
+      LOG_INF("MAIN", "Panel controller: UltraChip UC81xx variant selected");
+    }
+  }
+#endif
   display.begin(seamless);
   renderer.begin();
   activityManager.begin();
@@ -514,7 +530,13 @@ void setup() {
   halClock.begin();
   PERF_MARK("boot.hw");
 
-  LOG_INF("MAIN", "Hardware detect: %s", gpio.deviceIsX3() ? "X3" : "X4");
+  LOG_INF("MAIN", "Hardware detect: %s", device_target::name());
+#if defined(ORBITINK_TARGET_X4C) && ORBITINK_TARGET_X4C
+  // Acceptance evidence: large allocations (font arenas, cover decode buffers > 4 KiB) prefer PSRAM
+  // via CONFIG_SPIRAM_USE_MALLOC and fall back to internal RAM if PSRAM is absent or exhausted.
+  LOG_INF("MAIN", "PSRAM: %s, %u bytes free; internal heap %u free", psramFound() ? "present" : "ABSENT",
+          static_cast<unsigned>(ESP.getFreePsram()), static_cast<unsigned>(ESP.getFreeHeap()));
+#endif
 
   // SD Card Initialization
   // We need 6 open files concurrently when parsing a new chapter
@@ -561,10 +583,17 @@ void setup() {
       }
       break;
     case HalGPIO::WakeupReason::AfterUSBPower:
-      // If USB power caused a cold boot, go back to sleep
       LOG_DBG("MAIN", "Wakeup reason: After USB Power");
+#if defined(ORBITINK_TARGET_X4C) && ORBITINK_TARGET_X4C
+      // X4C (native S3 USB): a post-flash reset reads as POWERON with USB present. Sleeping here
+      // would strand the device in a USB-replug boot loop and drop USB Serial/JTAG, so stay up
+      // (CrossPoint 2.0.0 does the same for its X4C/X4 Pro builds).
+      break;
+#else
+      // If USB power caused a cold boot, go back to sleep
       returnToSleep(ProgressSyncReceipt::Trigger::UsbBoot);
       break;
+#endif
     case HalGPIO::WakeupReason::AfterFlash:
       // After flashing, just proceed to boot
     case HalGPIO::WakeupReason::Other:
@@ -596,9 +625,12 @@ void setup() {
       gpio.update();
       delay(10);
     }
-    if (gpio.isPressed(HalGPIO::BTN_UP)) {
+    // X4C maps BTN_UP to GPIO0, an ESP32-S3 boot strap: holding it through reset enters the ROM
+    // download mode, so the recovery chord uses the non-strap Down side key (GPIO7) there.
+    constexpr uint8_t recoveryButton = device_target::X4C ? HalGPIO::BTN_DOWN : HalGPIO::BTN_UP;
+    if (gpio.isPressed(recoveryButton)) {
       recoveryFirmwareMode = true;
-      LOG_INF("MAIN", "Recovery firmware mode (UP + POWER held at boot)");
+      LOG_INF("MAIN", "Recovery firmware mode (%s + POWER held at boot)", device_target::X4C ? "DOWN" : "UP");
     } else if (gpio.isPressed(HalGPIO::BTN_BACK)) {
       safeHomeMode = true;
       LOG_INF("MAIN", "Safe Home mode (BACK + POWER held at boot)");

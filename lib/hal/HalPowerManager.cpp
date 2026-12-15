@@ -13,6 +13,9 @@
 #include <cassert>
 
 #include "HalGPIO.h"
+#if defined(ORBITINK_TARGET_X4C) && ORBITINK_TARGET_X4C
+#include "HalStorage.h"
+#endif
 #include "X3Battery.h"
 #include "X3BatteryGuard.h"
 
@@ -112,6 +115,25 @@ void HalPowerManager::startDeepSleep(HalGPIO& gpio, uint64_t retryDelayMicros) c
     gpio_set_direction(GPIO_SPIWP, GPIO_MODE_OUTPUT);
     gpio_set_level(GPIO_SPIWP, 0);
     gpio_hold_en(GPIO_SPIWP);
+  }
+#endif
+
+#if defined(ORBITINK_TARGET_X4C) && ORBITINK_TARGET_X4C
+  // X4C: release the SDMMC card first (no SD access follows on this path; startDeepSleep never
+  // returns), then the GPIO6 enable is held off by powerDownRailsForSleep() below.
+  Storage.prepareForDeepSleep();
+  // X4C: hold the GPIO1 master peripheral/panel rail (power.latch0) HIGH through deep sleep.
+  // PowerManager::deepSleep() isolates every pad (esp_sleep_config_gpio_isolate), so an unheld
+  // latch floats: the panel rail drops while the SDK still holds display RESET HIGH (it assumes a
+  // powered panel, display.powerEnable is unassigned), back-powering the controller. Same fix as
+  // CrossPoint 2.0.0 (crosspoint-reader#3215). hold_dis first: a held pad ignores the drive.
+  for (const int8_t pin : {BoardConfig::ACTIVE.power.latch0, BoardConfig::ACTIVE.power.latch1}) {
+    if (pin < 0) continue;
+    const auto g = static_cast<gpio_num_t>(pin);
+    gpio_hold_dis(g);
+    pinMode(pin, OUTPUT);
+    digitalWrite(pin, HIGH);
+    gpio_hold_en(g);
   }
 #endif
 

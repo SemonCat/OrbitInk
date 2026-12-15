@@ -75,3 +75,32 @@ class PublicSnapshot(unittest.TestCase):
                 (root / "src/main.cpp").write_text("dirty source")
                 with self.assertRaises(ValueError):
                     export.export(root, head, Path(temporary) / "bad.tar.gz")
+
+    def test_x4c_sdk_gitlink_and_files_are_exported_when_present(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary) / "source"
+            root.mkdir()
+            subprocess.run(["git", "init", "-q", str(root)], check=True)
+            for name in ("src/main.cpp", "partitions_x4c.csv", "docs/x4c-zh-tw-custom.md"):
+                path = root / name
+                path.parent.mkdir(parents=True, exist_ok=True)
+                path.write_text(f"fixture {name}")
+            subprocess.run(["git", "add", "."], cwd=root, check=True)
+            for sha, path in (("a" * 40, "freeink-sdk"), ("b" * 40, "freeink-sdk-x4c")):
+                subprocess.run(["git", "update-index", "--add", "--cacheinfo", f"160000,{sha},{path}"], cwd=root,
+                               check=True)
+                (root / path).mkdir()
+            subprocess.run(["git", "-c", "user.name=Test", "-c", "user.email=test@example.invalid",
+                            "commit", "-qm", "fixture"], cwd=root, check=True)
+            head = subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=root, text=True).strip()
+            output = Path(temporary) / "source.tar.gz"
+            with patch.object(export, "PROJECT_PATHS", ["src"]):
+                export.export(root, head, output)
+            with tarfile.open(output) as archive:
+                names = archive.getnames()
+                receipt = json.load(archive.extractfile("PUBLIC-SOURCE-PROVENANCE.json"))
+            self.assertIn("partitions_x4c.csv", names)
+            self.assertIn("docs/x4c-zh-tw-custom.md", names)
+            self.assertEqual(receipt["freeink_sdk_gitlink"], "a" * 40)
+            self.assertEqual(receipt["freeink_sdk_x4c_gitlink"], "b" * 40)
+            self.assertEqual(receipt["sdk_x4c_gitlink_import_argv"][-1], "160000," + "b" * 40 + ",freeink-sdk-x4c")

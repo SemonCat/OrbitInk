@@ -165,6 +165,67 @@ class SignVerify(unittest.TestCase):
         self.assertEqual(path.read_bytes(), before)
 
 
+def fake_x4c_firmware(build=1100, channel="orbitink-x4c", tags=("x4c",), chip=0x0009, size=200_000):
+    img = bytearray(fake_firmware(build=build, chip=chip, size=size))
+    img = bytearray(bytes(img).replace(f"CrossFade-OTA/bookorbit-x3/x3-zh-TW/build={build}".encode(),
+                                       f"CrossFade-OTA/{channel}/x4c-zh-TW/build={build}".encode()))
+    pos = 20000
+    for tag in tags:
+        lit = f"CROSSPOINT-BOARD-V1:{tag};\x00".encode()
+        img[pos:pos + len(lit)] = lit
+        pos += 128
+    return bytes(img)
+
+
+class X4cTarget(unittest.TestCase):
+    """X4C (ESP32-S3) target: same trusted key, separately signed target/channels."""
+
+    def test_identity_and_board(self):
+        ident = m.read_identity(fake_x4c_firmware())
+        self.assertEqual(ident, {"channel": "orbitink-x4c", "target": "x4c-zh-TW", "version": "1.3.3", "build": 1100})
+        self.assertEqual(m.read_identity(fake_x4c_firmware(channel="orbitink-x4c-nightly"))["channel"],
+                         "orbitink-x4c-nightly")
+
+    def test_cross_device_and_cross_board_images_rejected(self):
+        for bad in (fake_x4c_firmware(chip=0x0005),           # X4C identity on a C3 image
+                    fake_x4c_firmware(tags=()),               # no board tag
+                    fake_x4c_firmware(tags=("x4pro",)),       # same chip, other S3 board
+                    fake_x4c_firmware(tags=("x4c", "x4pro")),  # conflicting tags
+                    fake_x4c_firmware(channel="bookorbit-x3"),  # X3 channel on X4C target
+                    fake_x4c_firmware(size=0x640001)):        # over the cross-layout cap
+            with self.assertRaises(m.ManifestError):
+                m.read_identity(bad)
+        # And the X3 target keeps refusing S3 images.
+        with self.assertRaises(m.ManifestError):
+            m.read_identity(fake_firmware(chip=0x0009))
+
+    def test_x4c_urls_stay_under_the_orbitink_prefix(self):
+        man = m.build_manifest(fake_x4c_firmware(), "SemonCat/OrbitInk", "orbitink-x4c-b1100")
+        self.assertEqual(man["url"],
+                         "https://github.com/SemonCat/OrbitInk/releases/download/orbitink-x4c-b1100/firmware.bin")
+        with self.assertRaises(m.ManifestError):
+            m.build_manifest(fake_x4c_firmware(), "SemonCat/BookOrbit-X3", "x3-b2")
+
+    def test_sign_verify_with_throwaway_key_and_default_repo(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp = Path(tmp)
+            keys = Keys(tmp)
+            fw = tmp / "firmware.bin"
+            fw.write_bytes(fake_x4c_firmware())
+            out = tmp / "manifest.json"
+            self.assertEqual(m.main(["sign", "--firmware", str(fw), "--key", str(keys.priv), "--tag",
+                                     "orbitink-x4c-b1100", "--out", str(out), "--pubkey-header", str(keys.header)]), 0)
+            man = json.loads(out.read_text())
+            self.assertEqual((man["target"], man["channel"]), ("x4c-zh-TW", "orbitink-x4c"))
+            self.assertTrue(man["url"].startswith("https://github.com/SemonCat/OrbitInk/releases/download/"))
+            self.assertEqual(m.main(["verify", "--firmware", str(fw), "--manifest", str(out),
+                                     "--pubkey-header", str(keys.header)]), 0)
+            # Relabelling the signed manifest as X3 breaks both identity and signature.
+            out.write_text(json.dumps({**man, "target": "x3-zh-TW"}))
+            self.assertEqual(m.main(["verify", "--firmware", str(fw), "--manifest", str(out),
+                                     "--pubkey-header", str(keys.header)]), 1)
+
+
 class CommittedKey(unittest.TestCase):
     def test_committed_header_parses(self):
         point = m.header_point(m.PUBKEY_HEADER.read_text())
