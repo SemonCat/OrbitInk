@@ -29,5 +29,7 @@ class BookOrbitManualSyncActivity final : public Activity {
   State state = SYNCING;
   BookOrbitAutoSync::SyncNowResult result = BookOrbitAutoSync::SyncNowResult::ALREADY_SYNCED;
   std::string errorDetail;
+  // Durable per-book state after this attempt (local / pending / verified / needs attention).
+  BookOrbitSyncState::State bookState = BookOrbitSyncState::State::Local;
   void performSync();
 };

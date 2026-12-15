@@ -1,4 +1,6 @@
 #pragma once
+#include <BookOrbitSyncState.h>
+
 #include <string>
 
 class GfxRenderer;
@@ -48,6 +50,8 @@ enum class SyncNowResult {
   PULLED,           // Remote was further ahead; local position was updated from it.
   PUSHED,           // Local was further ahead; remote was updated from it.
   CHRONOLOGY_UNAVAILABLE,  // No safe timestamp comparison was possible; progress was preserved.
+  CONFLICT,         // Server kept a different position for this local event; both were preserved.
+  ACCOUNT_HELD,     // Local position was first synced under another BookOrbit account; not uploaded.
   LOCAL_LOAD_FAILED  // Could not load/build the EPUB cache needed to compare positions.
 };
 
@@ -58,5 +62,8 @@ enum class SyncNowResult {
 // which direction fired. On any failure returning NETWORK_ERROR, `errorDetail` (out-param) is set
 // to a human-readable string from BookOrbitSyncClient::errorString(); left empty otherwise.
 SyncNowResult syncNow(const std::string& epubPath, GfxRenderer& renderer, std::string& errorDetail);
+
+// Durable sync state of this book for the configured account (manual sync screen).
+BookOrbitSyncState::State bookState(const std::string& epubPath);
 
 }  // namespace BookOrbitAutoSync

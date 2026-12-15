@@ -15,6 +15,7 @@
 #include "CrossPointState.h"
 #include "Epub.h"
 #include "ProgressMapper.h"
+#include "BookOrbitSyncStateStore.h"
 #include "ProgressSyncNetwork.h"
 #include "activities/reader/EpubReaderUtils.h"
 #include "components/UITheme.h"
@@ -58,6 +59,7 @@ bool persistClear(bool disableQuickResume = false, const DeferredProgress* appli
   const std::string oldResetDocument = APP_STATE.bookOrbitResetDocument;
   const uint64_t oldResetTimestamp = APP_STATE.bookOrbitResetTimestamp;
   const bool oldResetAcknowledged = APP_STATE.bookOrbitResetAcknowledged;
+  const std::string oldResetOwner = APP_STATE.bookOrbitResetOwner;
   APP_STATE.deferredProgress.clear();
   if (disableQuickResume) APP_STATE.quickResumeSkipRenderEligible = false;
   if (applied && applied->provider == 2) {
@@ -66,12 +68,16 @@ bool persistClear(bool disableQuickResume = false, const DeferredProgress* appli
       APP_STATE.bookOrbitResetDocument = applied->document;
       APP_STATE.bookOrbitResetTimestamp = applied->timestamp;
       APP_STATE.bookOrbitResetAcknowledged = false;
+      APP_STATE.bookOrbitResetOwner = applied->owner;  // the account whose reset was applied
     } else if (APP_STATE.bookOrbitResetPath == applied->path &&
-               APP_STATE.bookOrbitResetDocument == applied->document) {
+               APP_STATE.bookOrbitResetDocument == applied->document &&
+               (APP_STATE.bookOrbitResetOwner.empty() || APP_STATE.bookOrbitResetOwner == applied->owner)) {
+      // This account moved on from its own (or an unattributed) reset; another account's stays.
       APP_STATE.bookOrbitResetPath.clear();
       APP_STATE.bookOrbitResetDocument.clear();
       APP_STATE.bookOrbitResetTimestamp = 0;
       APP_STATE.bookOrbitResetAcknowledged = false;
+      APP_STATE.bookOrbitResetOwner.clear();
     }
   }
   if (APP_STATE.saveToFile()) return true;
@@ -81,8 +87,21 @@ bool persistClear(bool disableQuickResume = false, const DeferredProgress* appli
   APP_STATE.bookOrbitResetDocument = oldResetDocument;
   APP_STATE.bookOrbitResetTimestamp = oldResetTimestamp;
   APP_STATE.bookOrbitResetAcknowledged = oldResetAcknowledged;
+  APP_STATE.bookOrbitResetOwner = oldResetOwner;
   LOG_ERR("SyncDef", "Could not clear deferred progress state");
   return false;
+}
+
+// A BookOrbit handoff applies only under the account that fetched it. Entries without an owner
+// were staged by firmware before 1215 and cannot be attributed: credential changes never cleared
+// them, so they may belong to a replaced account. They are kept (state.json) but never applied;
+// the current account's next GET re-stages whatever its server holds, so nothing of the right
+// account is lost, and a later candidate replaces the legacy entry. KOReader (provider 1) is
+// unaffected.
+bool ownerMatches(const DeferredProgress& deferred) {
+  if (deferred.provider != 2) return true;
+  if (deferred.owner.empty()) return false;
+  return deferred.owner == BookOrbitSyncStateStore::currentOwner();
 }
 
 std::string expectedDocument(const DeferredProgress& deferred) {
@@ -101,6 +120,11 @@ bool stage(const DeferredProgress& candidate) {
   // A retired provider's clock must not outrank the current BookOrbit account.
   // This replacement is persisted and rolled back with the rest of the handoff below.
   if (candidate.provider == 2 && APP_STATE.deferredProgress.provider == 1) APP_STATE.deferredProgress.clear();
+  // Likewise another (or an unattributed legacy) account's handoff never outranks or covers the
+  // current account's; the newest candidate of this account takes the single slot.
+  if (candidate.provider == 2 && APP_STATE.deferredProgress.owner != candidate.owner) {
+    APP_STATE.deferredProgress.clear();
+  }
   if (!APP_STATE.deferredProgress.consider(candidate)) {
     return APP_STATE.deferredProgress.covers(candidate);
   }
@@ -122,7 +146,7 @@ bool stage(const DeferredProgress& candidate) {
 
 bool pendingForBook(const std::string& path, DeferredProgress& out) {
   const auto& deferred = APP_STATE.deferredProgress;
-  if (deferred.provider != 2 || !deferred.forBook(path)) return false;
+  if (deferred.provider != 2 || !deferred.forBook(path) || !ownerMatches(deferred)) return false;
   out = deferred;
   return true;
 }
@@ -134,6 +158,7 @@ std::optional<int> readerSpine(const std::shared_ptr<Epub>& epub) {
     persistClear();
     return std::nullopt;
   }
+  if (!ownerMatches(deferred)) return std::nullopt;  // another or unknown account: keep, never apply
   int spine = 0, page = 0, pages = 0;
   uint64_t timestamp = 0;
   bool legacy = false;
@@ -158,6 +183,10 @@ bool applyForBook(const std::string& path, GfxRenderer& renderer) {
   if (document.empty() || document != deferred.document) {
     LOG_ERR("SyncDef", "Discarding deferred progress after book/provider identity changed");
     persistClear();
+    return false;
+  }
+  if (!ownerMatches(deferred)) {
+    LOG_INF("SyncDef", "Keeping deferred progress of another or unknown BookOrbit account unapplied");
     return false;
   }
 
@@ -244,8 +273,12 @@ bool applyForBook(const std::string& path, GfxRenderer& renderer) {
     // preserving the same timestamp prevents a local push/pull oscillation on the next GET.
   }
 
+  // The applied position is the fetching account's record: save it with that account, so it is
+  // never mistaken for another account's reading (BookOrbit only; KOReader records no owner).
+  const ProgressRecord::Owner owner =
+      deferred.provider == 2 ? BookOrbitSyncState::ownerFromHex(deferred.owner) : ProgressRecord::Owner{};
   if (!EpubReaderUtils::saveProgress(*epub, mapped->spineIndex, mapped->pageNumber, mapped->totalPages,
-                                     deferred.timestamp)) {
+                                     deferred.timestamp, /*preserveLegacy=*/false, owner)) {
     LOG_ERR("SyncDef", "Failed to save deferred remote progress");
     return false;
   }

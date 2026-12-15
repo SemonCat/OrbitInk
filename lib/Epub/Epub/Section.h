@@ -29,7 +29,9 @@ class Section {
     uint32_t fileOffset;
     uint16_t paragraphIndex;
     uint16_t listItemIndex;
+    uint32_t visibleEntry;  // VisibleText.h offset; NO_TEXT_FLAG = page without text (offset carried)
   };
+  std::optional<uint32_t> visibleEntryForPage(uint16_t page) const;
   // Held only while an incremental build is in progress (see startBuild). Carries the
   // live parser plus the strings it references (the parser stores them by reference)
   // and the in-RAM page-offset table.
@@ -160,4 +162,16 @@ class Section {
 
   // Look up the synthetic paragraph index for the given rendered page.
   std::optional<uint16_t> getParagraphIndexForPage(uint16_t page) const;
+
+  // Visible-text offset (Epub/VisibleText.h) where `page` starts: its first text line's first
+  // code point. Text-less pages (image/rule only) report the previous page's offset. Served from
+  // the in-progress build when it has reached the page, else from the section file.
+  std::optional<uint32_t> getVisibleTextOffsetForPage(uint16_t page) const;
+  // False for a page whose LUT entry is flagged text-less; nullopt when unknown.
+  std::optional<bool> pageHasText(uint16_t page) const;
+  // Page showing `offset`: the last page whose start <= offset (the first of equal starts, so a
+  // text page wins over the image pages after it). Reads the LUT in fixed 64-entry batches.
+  // nullopt when the layout has no visible-offset LUT or the offset lies past the built pages
+  // of an in-progress build (keep building).
+  std::optional<uint16_t> getPageForVisibleTextOffset(uint32_t offset) const;
 };

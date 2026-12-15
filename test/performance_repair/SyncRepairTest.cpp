@@ -22,6 +22,9 @@
 #include "ProgressSyncDeferred.h"
 #include "ProgressSyncNetwork.h"
 #include "ProgressSyncPosition.h"
+#include "BookOrbitSyncStateStore.h"
+
+extern std::string g_testBookOrbitOwner;
 
 namespace {
 class SyncRepair : public testing::Test {
@@ -39,6 +42,8 @@ class SyncRepair : public testing::Test {
     LowBatteryGuardStub::pollRequests = 0;
     KOReaderDocumentId::reads = 0;
     KOReaderDocumentId::identity = std::string(32, 'a');
+    g_testBookOrbitOwner = std::string(32, 'c');  // the configured BookOrbit account
+    EpubReaderUtils::owner = {};
     EpubReaderUtils::haveProgress = false;
     EpubReaderUtils::saveWorks = true;
     EpubReaderUtils::saves = 0;
@@ -53,12 +58,18 @@ class SyncRepair : public testing::Test {
     progress.xpath = start ? "/body/DocFragment[2]/body" : "/body/DocFragment[2]/body/p[2]/text().1";
     progress.percentage = 0.7f;
     progress.timestamp = 1800000000;
+    progress.owner = std::string(32, 'c');  // staged under the configured account
     return progress;
   }
-  static void finalizedSection(int spine = 0) {
+  // v35 layout: paragraph LUT, li LUT, then the visible-text LUT (page starts 0 and 3 = "two").
+  static void finalizedSection(int spine = 0, uint32_t secondPageEntry = 3) {
     constexpr uint16_t count = 2;
     constexpr uint32_t lutOffset = 128;
-    std::vector<uint8_t> bytes(lutOffset + sizeof(count) * (count + 1), 0);
+    constexpr uint32_t liLutOffset = lutOffset + sizeof(count) * (count + 1);
+    constexpr uint32_t visibleLutOffset = liLutOffset + sizeof(uint16_t) * count;
+    std::vector<uint8_t> bytes(visibleLutOffset + sizeof(uint32_t) * count, 0);
+    std::memcpy(bytes.data() + sectionmetadata::HEADER_SIZE - sizeof(uint32_t), &liLutOffset, sizeof(liLutOffset));
+    std::memcpy(bytes.data() + visibleLutOffset + sizeof(uint32_t), &secondPageEntry, sizeof(secondPageEntry));
     bytes[0] = sectionmetadata::FILE_VERSION;
     std::memcpy(bytes.data() + sectionmetadata::HEADER_SIZE - sizeof(uint32_t) * 4 - sizeof(count), &count, sizeof(count));
     std::memcpy(bytes.data() + sectionmetadata::HEADER_SIZE - sizeof(uint32_t) * 2, &lutOffset, sizeof(lutOffset));
@@ -299,12 +310,14 @@ TEST_F(SyncRepair, AutomaticMappingUsesTheSamePageStartBoundaryAsTheReader) {
   Epub::defaultCachedPages = 2;
   finalizedSection();
   CrossPointPosition readerPosition{0, 1, 2};
-  // The LUT stores the paragraph at page completion; the preceding entry starts page 1.
+  // The reader passes the page's LUT start offset (3 = "two"), as headless sync reads it.
   readerPosition.paragraphIndex = 1;
   readerPosition.hasParagraphIndex = true;
+  readerPosition.visibleTextOffset = 3;
+  readerPosition.hasVisibleTextOffset = true;
   const auto expected = ProgressMapper::toSavedProgress(book, readerPosition);
   const auto actual = ProgressSyncPosition::resolve(book, {0, 1, 2}, std::string(32, 'a'));
-  ASSERT_NE(expected.xpath.find("/p[1]"), std::string::npos);
+  ASSERT_EQ(expected.xpath, "/body/DocFragment[1]/body/p[2]/text()[1].0");
   EXPECT_EQ(actual.xpath, expected.xpath);
   EXPECT_EQ(actual.percentage, expected.percentage);
   const auto streams = book->streamCalls();
@@ -315,7 +328,7 @@ TEST_F(SyncRepair, AutomaticMappingUsesTheSamePageStartBoundaryAsTheReader) {
   JsonDocument old;
   ASSERT_FALSE(deserializeJson(old, cache));
   cache.close();
-  for (int version : {1, 2}) {
+  for (int version : {1, 2, 3}) {  // v3 held paragraph anchors: recomputed, never reused
     old["version"] = version;
     old["xpath"] = "/body/DocFragment[1]/body/p[2]";
     std::string stale;
@@ -333,6 +346,8 @@ TEST_F(SyncRepair, HeadlessCacheMissCannotReplaceTheReadersParagraphBoundary) {
   CrossPointPosition readerPosition{0, 1, 2};
   readerPosition.paragraphIndex = 1;
   readerPosition.hasParagraphIndex = true;
+  readerPosition.visibleTextOffset = 3;
+  readerPosition.hasVisibleTextOffset = true;
   const auto expected = ProgressMapper::toSavedProgress(book, readerPosition);
   const auto headless = ProgressSyncPosition::resolve(book, {0, 1, 2}, std::string(32, 'a'));
   EXPECT_EQ(headless.xpath, expected.xpath);
@@ -355,7 +370,7 @@ TEST_F(SyncRepair, FailedParagraphMetadataReadRetriesBeforeCachingTheAnchor) {
     const auto streams = book->streamCalls();
     HalStorage::setReadFailure("/cache/sections/0.bin", std::numeric_limits<size_t>::max());
     const auto repaired = ProgressSyncPosition::resolve(book, {0, 1, 2}, std::string(32, 'a'));
-    EXPECT_NE(repaired.xpath.find("/p[1]"), std::string::npos);
+    EXPECT_EQ(repaired.xpath, "/body/DocFragment[1]/body/p[2]/text()[1].0");  // page-start anchor
     EXPECT_GT(book->streamCalls(), streams);
     const auto warmStreams = book->streamCalls();
     EXPECT_EQ(ProgressSyncPosition::resolve(book, {0, 1, 2}, std::string(32, 'a')).xpath, repaired.xpath);
@@ -388,6 +403,30 @@ TEST_F(SyncRepair, SectionMetadataValidatesFinalizationBoundsAndIoFailures) {
   HalStorage::registerTestFile("/cache/sections/0.bin", std::move(bytes));
   auto truncated = Storage.open("/cache/sections/0.bin");
   EXPECT_FALSE(sectionmetadata::paragraphIndexForPage(truncated, 0));
+}
+
+TEST_F(SyncRepair, VisibleTextLutGivesPageStartAndImageOnlyPagesFallBack) {
+  finalizedSection();
+  auto file = Storage.open("/cache/sections/0.bin");
+  EXPECT_EQ(sectionmetadata::visibleTextEntryForPage(file, 0), 0u);
+  EXPECT_EQ(sectionmetadata::visibleTextEntryForPage(file, 1), 3u);
+  EXPECT_FALSE(sectionmetadata::visibleTextEntryForPage(file, 2));
+  auto book = std::make_shared<Epub>("/book.epub", "/cache");
+  // An image-only page carries the previous start, flagged: headless sync must not anchor at it.
+  finalizedSection(0, 0x80000000u);
+  Storage.remove("/cache/sync_position.json");
+  const auto imageOnly = ProgressSyncPosition::resolve(book, {0, 1, 2}, std::string(32, 'a'));
+  EXPECT_FALSE(imageOnly.xpath.empty());
+  EXPECT_EQ(imageOnly.xpath.find("text()[1].0"), std::string::npos) << imageOnly.xpath;
+  // Truncated LUT (pre-v35 shape): no visible anchor, nothing cached, older anchors still work.
+  finalizedSection();
+  auto bytes = HalStorage::readTestFile("/cache/sections/0.bin");
+  bytes.resize(bytes.size() - 4);
+  HalStorage::registerTestFile("/cache/sections/0.bin", std::move(bytes));
+  Storage.remove("/cache/sync_position.json");
+  const auto truncated = ProgressSyncPosition::resolve(book, {0, 1, 2}, std::string(32, 'a'));
+  EXPECT_FALSE(truncated.xpath.empty());
+  EXPECT_FALSE(Storage.exists("/cache/sync_position.json"));
 }
 
 TEST(SyncReaderContract, EveryProviderEntryUsesSharedLocalPositionValidation) {
@@ -478,3 +517,228 @@ TEST(SyncReaderContract, PendingAnchorUsesBudgetedBuildAndSuppressesPlaceholderS
   EXPECT_EQ(failure.find("ProgressSyncDeferred::clear"), std::string::npos);
 }
 }  // namespace
+
+TEST_F(SyncRepair, AccountChangeDiscardsAnotherAccountsHandoffAndKeepsProgress) {
+  g_testBookOrbitOwner = std::string(32, 'a');
+  auto candidate = remote();
+  candidate.owner = g_testBookOrbitOwner;
+  ASSERT_TRUE(ProgressSyncDeferred::stage(candidate));
+  DeferredProgress out;
+  EXPECT_TRUE(ProgressSyncDeferred::pendingForBook("/book.epub", out));
+  g_testBookOrbitOwner = std::string(32, 'b');  // user switched BookOrbit account
+  EXPECT_FALSE(ProgressSyncDeferred::pendingForBook("/book.epub", out));
+  GfxRenderer renderer;
+  EXPECT_FALSE(ProgressSyncDeferred::applyForBook("/book.epub", renderer));
+  EXPECT_FALSE(ProgressSyncDeferred::readerSpine(std::make_shared<Epub>("/book.epub", "/cache")).has_value());
+  EXPECT_EQ(EpubReaderUtils::saves, 0);
+  ASSERT_TRUE(APP_STATE.deferredProgress.valid());  // kept for A, never applied under B
+  EXPECT_EQ(APP_STATE.deferredProgress.owner, std::string(32, 'a'));
+  g_testBookOrbitOwner = std::string(32, 'a');  // back to A: A's handoff is A's again
+  EXPECT_TRUE(ProgressSyncDeferred::pendingForBook("/book.epub", out));
+  g_testBookOrbitOwner = std::string(32, 'b');
+  // The new account's own (even older) candidate is not blocked by the old one.
+  auto mine = remote();
+  mine.owner = g_testBookOrbitOwner;
+  mine.timestamp = candidate.timestamp - 100;
+  ASSERT_TRUE(ProgressSyncDeferred::stage(mine));
+  EXPECT_EQ(APP_STATE.deferredProgress.owner, g_testBookOrbitOwner);
+}
+
+TEST_F(SyncRepair, UnattributedLegacyHandoffIsKeptButNeverAppliedToAnyAccount) {
+  auto legacy = remote();
+  legacy.owner.clear();  // staged by 5c88962, before handoffs carried an account
+  APP_STATE.deferredProgress = legacy;
+  DeferredProgress out;
+  EXPECT_FALSE(ProgressSyncDeferred::pendingForBook("/book.epub", out));
+  EXPECT_FALSE(ProgressSyncDeferred::readerSpine(std::make_shared<Epub>("/book.epub", "/cache")).has_value());
+  GfxRenderer renderer;
+  EXPECT_FALSE(ProgressSyncDeferred::applyForBook("/book.epub", renderer));
+  EXPECT_EQ(EpubReaderUtils::saves, 0);
+  EXPECT_TRUE(APP_STATE.deferredProgress.valid());  // preserved, not discarded
+  // The current account's fresh GET re-stages its own remote, even with an older timestamp.
+  auto fresh = remote();
+  fresh.timestamp = legacy.timestamp - 60;
+  ASSERT_TRUE(ProgressSyncDeferred::stage(fresh));
+  EXPECT_EQ(APP_STATE.deferredProgress.owner, fresh.owner);
+  EXPECT_TRUE(ProgressSyncDeferred::pendingForBook("/book.epub", out));
+  // No account configured: even an owned entry stays unapplied.
+  g_testBookOrbitOwner.clear();
+  EXPECT_FALSE(ProgressSyncDeferred::pendingForBook("/book.epub", out));
+}
+
+namespace {
+using BookOrbitSyncState::PushResult;
+using BookOrbitSyncState::State;
+const std::string kOwnerA(32, 'a');
+const std::string kOwnerB(32, 'b');
+const std::string kDoc1 = "0123456789abcdef0123456789abcdef";
+const std::string kDoc2 = "fedcba9876543210fedcba9876543210";
+BookOrbitSyncState::LocalSnapshot eventAt(uint64_t ts) {
+  BookOrbitSyncState::LocalSnapshot l;
+  l.has = true;
+  l.timestamp = ts;
+  l.spine = 1;
+  l.page = 2;
+  l.pages = 9;
+  return l;
+}
+}  // namespace
+
+TEST_F(SyncRepair, SyncStatePartitionsSurviveAccountAndEditionRoundTrips) {
+  const auto local = eventAt(1800000000);
+  // A: the server kept another position -> conflict with a recoverable remote.
+  const auto conflictA = BookOrbitSyncState::afterPush(kOwnerA, kDoc1, local, PushResult::NotConfirmed,
+                                                       "/body/DocFragment[2]/body/p[9]/text()[1].0", 0.6f, 1799999700);
+  ASSERT_EQ(conflictA.state, State::Conflict);
+  ASSERT_TRUE(BookOrbitSyncStateStore::save("/cache", conflictA));
+  // B syncs the same book and confirms; then another edition of the file under A.
+  ASSERT_TRUE(BookOrbitSyncStateStore::save(
+      "/cache", BookOrbitSyncState::afterPush(kOwnerB, kDoc1, local, PushResult::Confirmed, "", 0, 0)));
+  ASSERT_TRUE(BookOrbitSyncStateStore::save(
+      "/cache", BookOrbitSyncState::afterPush(kOwnerA, kDoc2, local, PushResult::Confirmed, "", 0, 0)));
+  // Back to A, original edition: the hold and the remote position are intact.
+  BookOrbitSyncState::Record back;
+  ASSERT_TRUE(BookOrbitSyncStateStore::load("/cache", kOwnerA, kDoc1, back));
+  EXPECT_EQ(back.state, State::Conflict);
+  EXPECT_EQ(back.remoteXpath, "/body/DocFragment[2]/body/p[9]/text()[1].0");
+  EXPECT_EQ(back.remoteTimestamp, 1799999700u);
+  EXPECT_TRUE(BookOrbitSyncState::suppressRepeatPush(&back, kOwnerA, kDoc1, local, back.remoteXpath,
+                                                     back.remoteTimestamp));
+  BookOrbitSyncState::Record b;
+  ASSERT_TRUE(BookOrbitSyncStateStore::load("/cache", kOwnerB, kDoc1, b));
+  EXPECT_EQ(b.state, State::Verified);
+  EXPECT_TRUE(Storage.exists(("/cache/bosync_" + kOwnerA + "_" + kDoc1 + ".json").c_str()));
+  EXPECT_TRUE(Storage.exists(("/cache/bosync_" + kOwnerB + "_" + kDoc1 + ".json").c_str()));
+}
+
+TEST_F(SyncRepair, SyncStateRefusesUnsafeIdsAndForeignOrDamagedFiles) {
+  const auto local = eventAt(1800000000);
+  auto record = BookOrbitSyncState::afterPush(kOwnerA, kDoc1, local, PushResult::Confirmed, "", 0, 0);
+  for (const std::string bad : {std::string(""), std::string("../../x"), std::string(32, 'A'), std::string(31, 'a')}) {
+    auto r = record;
+    r.owner = bad;
+    EXPECT_FALSE(BookOrbitSyncStateStore::save("/cache", r)) << bad;
+    BookOrbitSyncState::Record out;
+    EXPECT_FALSE(BookOrbitSyncStateStore::load("/cache", bad, kDoc1, out)) << bad;
+  }
+  // A file copied into another account's partition is not that account's record.
+  ASSERT_TRUE(BookOrbitSyncStateStore::save("/cache", record));
+  const auto bytes = HalStorage::readTestFile("/cache/bosync_" + kOwnerA + "_" + kDoc1 + ".json");
+  HalStorage::registerTestFile("/cache/bosync_" + kOwnerB + "_" + kDoc1 + ".json", bytes);
+  BookOrbitSyncState::Record out;
+  EXPECT_FALSE(BookOrbitSyncStateStore::load("/cache", kOwnerB, kDoc1, out));
+  // A failed write keeps the previous record (temp+rename), and an offline result does not
+  // overwrite a confirmation of the same event.
+  HalStorage::setWriteFailure("/cache/bosync_" + kOwnerA + "_" + kDoc1 + ".json.tmp", 3);
+  EXPECT_FALSE(BookOrbitSyncStateStore::save(
+      "/cache", BookOrbitSyncState::afterPush(kOwnerA, kDoc1, eventAt(1800000100), PushResult::Failed, "", 0, 0)));
+  HalStorage::setWriteFailure("/cache/bosync_" + kOwnerA + "_" + kDoc1 + ".json.tmp", std::numeric_limits<size_t>::max());
+  ASSERT_TRUE(BookOrbitSyncStateStore::load("/cache", kOwnerA, kDoc1, out));
+  EXPECT_EQ(out.state, State::Verified);
+  ASSERT_TRUE(BookOrbitSyncStateStore::save(
+      "/cache", BookOrbitSyncState::afterPush(kOwnerA, kDoc1, local, PushResult::Failed, "", 0, 0)));
+  ASSERT_TRUE(BookOrbitSyncStateStore::load("/cache", kOwnerA, kDoc1, out));
+  EXPECT_EQ(out.state, State::Verified);
+}
+
+TEST_F(SyncRepair, PreviousAccountsLocalEventIsForeignToTheNewAccountAcrossABA) {
+  using BookOrbitSyncState::ClaimDecision;
+  const auto pending = eventAt(1800000000);  // read under A, push failed offline
+  EXPECT_EQ(BookOrbitSyncStateStore::claimLocal("/cache", kOwnerA, pending), ClaimDecision::Take);
+  EXPECT_EQ(BookOrbitSyncStateStore::claimLocal("/cache", kOwnerA, pending), ClaimDecision::Own);
+  // Switch to B: the automatic retry sees A's event and must not upload it.
+  EXPECT_EQ(BookOrbitSyncStateStore::claimLocal("/cache", kOwnerB, pending), ClaimDecision::Foreign);
+  EXPECT_EQ(BookOrbitSyncStateStore::claimLocal("/cache", kOwnerB, pending), ClaimDecision::Foreign);  // not stolen
+  // Back to A: still A's.
+  EXPECT_EQ(BookOrbitSyncStateStore::claimLocal("/cache", kOwnerA, pending), ClaimDecision::Own);
+  // B reads on: a new event, B's own; A now sees it as foreign.
+  const auto readOn = eventAt(1800000300);
+  EXPECT_EQ(BookOrbitSyncStateStore::claimLocal("/cache", kOwnerB, readOn), ClaimDecision::Take);
+  EXPECT_EQ(BookOrbitSyncStateStore::claimLocal("/cache", kOwnerA, readOn), ClaimDecision::Foreign);
+  // No account configured or unsafe owner: never claims, never blocks.
+  EXPECT_EQ(BookOrbitSyncStateStore::claimLocal("/cache", "", readOn), ClaimDecision::Own);
+  EXPECT_EQ(BookOrbitSyncStateStore::claimLocal("/cache", "../x", readOn), ClaimDecision::Own);
+  // A damaged claim file counts as absent (the current account takes the event).
+  HalStorage::registerTestFile("/cache/bosync_claim.json", {'{', 'x'});
+  EXPECT_EQ(BookOrbitSyncStateStore::claimLocal("/cache", kOwnerA, readOn), ClaimDecision::Take);
+}
+
+TEST(SyncReaderContract, ForeignLocalEventsAreHeldBeforeEveryBookOrbitUpload) {
+  std::ifstream file(std::string(REPO_ROOT) + "/src/util/BookOrbitAutoSync.cpp");
+  const std::string src((std::istreambuf_iterator<char>(file)), {});
+  for (const char* fn : {"ProgressSyncRetry::Outcome synchronizeProgress(", "SyncNowResult syncNow("}) {
+    const size_t start = src.find(fn);
+    ASSERT_NE(start, std::string::npos) << fn;
+    const std::string body = src.substr(start, src.find("\n}\n", start) - start);
+    const size_t gate = body.find("note.foreign");
+    const size_t push = body.find("updateProgressAndVerify(toPush");
+    ASSERT_NE(gate, std::string::npos) << fn;
+    ASSERT_NE(push, std::string::npos) << fn;
+    EXPECT_LT(gate, push) << fn;
+    EXPECT_NE(body.find("!note.foreign"), std::string::npos) << fn;  // reset-advance push gated too
+    EXPECT_NE(body.find("remoteCandidate.owner = note.owner"), std::string::npos) << fn;
+  }
+}
+
+TEST_F(SyncRepair, PulledProgressIsSavedAsTheFetchingAccountsEventWithItsOriginTime) {
+  GfxRenderer renderer;
+  const auto candidate = remote(true);  // fetched by the configured account 'c'
+  ASSERT_TRUE(ProgressSyncDeferred::stage(candidate));
+  ASSERT_TRUE(ProgressSyncDeferred::applyForBook("/book.epub", renderer));
+  EXPECT_EQ(EpubReaderUtils::timestamp, candidate.timestamp);  // server origin time, never restamped
+  EXPECT_EQ(BookOrbitSyncState::ownerHexOf(EpubReaderUtils::owner), std::string(32, 'c'));
+}
+
+TEST_F(SyncRepair, AppliedResetMarksItsAccountAndOtherAccountsNeverClearIt) {
+  GfxRenderer renderer;
+  auto reset = remote(true);
+  reset.xpath = "/body/DocFragment[1]/body";
+  reset.percentage = 0.0f;
+  reset.bookOrbitReset = true;  // account 'c' reset this book on the web
+  ASSERT_TRUE(ProgressSyncDeferred::stage(reset));
+  ASSERT_TRUE(ProgressSyncDeferred::applyForBook("/book.epub", renderer));
+  EXPECT_EQ(APP_STATE.bookOrbitResetPath, "/book.epub");
+  EXPECT_EQ(APP_STATE.bookOrbitResetOwner, std::string(32, 'c'));
+  // Account 'd' pulls its own (non-reset) position for the same book: 'c''s marker stays.
+  g_testBookOrbitOwner = std::string(32, 'd');
+  auto other = remote(true);
+  other.owner = g_testBookOrbitOwner;
+  other.timestamp = reset.timestamp + 10;
+  EpubReaderUtils::timestamp = 0;
+  EpubReaderUtils::haveProgress = false;
+  ASSERT_TRUE(ProgressSyncDeferred::stage(other));
+  ASSERT_TRUE(ProgressSyncDeferred::applyForBook("/book.epub", renderer));
+  EXPECT_EQ(APP_STATE.bookOrbitResetOwner, std::string(32, 'c'));
+  EXPECT_FALSE(APP_STATE.bookOrbitResetPath.empty());
+  // A failed state save rolls the marker (and its owner) back with the rest of the handoff.
+  g_testBookOrbitOwner = std::string(32, 'c');
+  auto moveOn = remote(true);
+  moveOn.timestamp = other.timestamp + 10;
+  EpubReaderUtils::haveProgress = false;
+  ASSERT_TRUE(ProgressSyncDeferred::stage(moveOn));
+  APP_STATE.saveWorks = false;
+  ProgressSyncDeferred::applyForBook("/book.epub", renderer);
+  EXPECT_EQ(APP_STATE.bookOrbitResetOwner, std::string(32, 'c'));
+  APP_STATE.saveWorks = true;
+  // 'c' itself moving on clears its own marker (the retry finds progress already saved and only
+  // finishes the handoff).
+  ProgressSyncDeferred::applyForBook("/book.epub", renderer);
+  EXPECT_FALSE(APP_STATE.deferredProgress.valid());
+  EXPECT_TRUE(APP_STATE.bookOrbitResetPath.empty());
+  EXPECT_TRUE(APP_STATE.bookOrbitResetOwner.empty());
+}
+
+TEST(SyncReaderContract, StandingResetIsMatchedByAccountBeforeAnyAck) {
+  std::ifstream file(std::string(REPO_ROOT) + "/src/util/BookOrbitAutoSync.cpp");
+  const std::string src((std::istreambuf_iterator<char>(file)), {});
+  const size_t start = src.find("StandingResetResult handleStandingReset(");
+  ASSERT_NE(start, std::string::npos);
+  const std::string body = src.substr(start, src.find("\n}\n", start) - start);
+  const size_t match = body.find("resetMarkerMatches(path, document, owner, mayPushLocal)");
+  const size_t ack = body.find("session.updateProgress(ack");
+  ASSERT_NE(match, std::string::npos);
+  ASSERT_NE(ack, std::string::npos);
+  EXPECT_LT(match, ack);
+  EXPECT_NE(body.find("persistResetMarkerAcknowledged(owner)"), std::string::npos);
+  EXPECT_NE(src.find("BookOrbitResetPolicy::markerBelongsTo(APP_STATE.bookOrbitResetOwner"), std::string::npos);
+}

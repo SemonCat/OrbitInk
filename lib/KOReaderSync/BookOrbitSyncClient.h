@@ -149,7 +149,13 @@ class BookOrbitSyncClient {
     // Normal pushes require a readback. A mismatch preserves local progress and must not
     // trigger another PUT in this transaction. Reset-start acknowledgement uses raw PUT:
     // BookOrbit deliberately keeps returning its synthetic reset until advance converges.
-    Error updateProgressAndVerify(const BookOrbitProgress& progress, const AbortCallback& shouldAbort = nullptr);
+    // `selected` (optional) receives the readback record whenever the GET succeeded, so callers
+    // can tell "another device is newer" from "the server kept an older but further position".
+    // A readback served as the shared web record ("web"/"bookorbit-web", server time >= ours)
+    // with our exact XPath and percentage counts as confirmed: BookOrbit 3.11 echoes accepted
+    // pushes that way.
+    Error updateProgressAndVerify(const BookOrbitProgress& progress, const AbortCallback& shouldAbort = nullptr,
+                                  BookOrbitProgress* selected = nullptr);
 
     /**
      * POST .../plugin/page-stats for one document. Moved here unchanged (payload shape, server

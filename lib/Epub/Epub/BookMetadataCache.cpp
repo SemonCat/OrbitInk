@@ -283,45 +283,54 @@ bool BookMetadataCache::buildBookBin(const std::string& epubPath, const BookMeta
   // This is O(n*log(m)) instead of O(n*m) while avoiding memory exhaustion.
   // See: https://github.com/crosspoint-reader/crosspoint-reader/issues/134
 
-  std::deque<uint32_t> spineSizes;
-  bool useBatchSizes = false;
-
-  if (spineCount >= LARGE_SPINE_THRESHOLD) {
-    LOG_DBG("BMC", "Using batch size lookup for %d spine items", spineCount);
-
-    std::deque<ZipFile::SizeTarget> targets;
-    targets.resize(spineCount);
-
-    spineIn.seek(0);
-    for (int i = 0; i < spineCount; i++) {
-      auto entry = readSpineEntryFrom(spineIn);
-      std::string path = FsHelpers::normalisePath(entry.href);
-
-      ZipFile::SizeTarget t;
-      t.hash = ZipFile::fnvHash64(path.c_str(), path.size());
-      t.len = static_cast<uint16_t>(path.size());
-      t.index = static_cast<uint16_t>(i);
-      targets[i] = t;
+  // Large spines look sizes up in bounded chunks (CrossPoint #3733): one central-directory scan
+  // per chunk with at most SIZE_BATCH targets alive, instead of one target per spine item (a
+  // 5,000-item book needed ~100 KB at once and aborted on a failed allocation). The chunk arrays
+  // are nothrow; on OOM the chunk halves, and at the floor every item uses the per-entry lookup.
+  const bool useBatchSizes = spineCount >= LARGE_SPINE_THRESHOLD;
+  std::unique_ptr<ZipFile::SizeTarget[]> targets;
+  std::unique_ptr<uint32_t[]> chunkSizes;
+  size_t chunkCapacity = 0;
+  if (useBatchSizes) {
+    for (size_t want = std::min<size_t>(SIZE_BATCH, spineCount); want >= MIN_SIZE_BATCH; want /= 2) {
+      targets = makeUniqueNoThrow<ZipFile::SizeTarget[]>(want);
+      chunkSizes = makeUniqueNoThrow<uint32_t[]>(want);
+      if (targets && chunkSizes) {
+        chunkCapacity = want;
+        break;
+      }
+      targets.reset();
+      chunkSizes.reset();
     }
-
-    std::sort(targets.begin(), targets.end(), [](const ZipFile::SizeTarget& a, const ZipFile::SizeTarget& b) {
-      return a.hash < b.hash || (a.hash == b.hash && a.len < b.len);
-    });
-
-    spineSizes.resize(spineCount, 0);
-    int matched = zip.fillUncompressedSizes(targets, spineSizes);
-    LOG_DBG("BMC", "Batch lookup matched %d/%d spine items", matched, spineCount);
-
-    targets.clear();
-    targets.shrink_to_fit();
-
-    useBatchSizes = true;
+    LOG_DBG("BMC", "Chunked size lookup for %d spine items (%u per scan)", spineCount,
+            static_cast<unsigned>(chunkCapacity));
   }
+  size_t chunkStart = 0;
+  size_t chunkCount = 0;
 
   uint32_t cumSize = 0;
   spineIn.seek(0);
   int lastSpineTocIndex = -1;
   for (int i = 0; i < spineCount; i++) {
+    if (chunkCapacity > 0 && static_cast<size_t>(i) == chunkStart + chunkCount) {
+      // Next chunk: read its hrefs ahead, look them up in one scan, then rewind and stream on.
+      const uint32_t resume = spineIn.position();
+      chunkStart = static_cast<size_t>(i);
+      chunkCount = std::min(chunkCapacity, static_cast<size_t>(spineCount) - chunkStart);
+      for (size_t k = 0; k < chunkCount; ++k) {
+        const std::string path = FsHelpers::normalisePath(readSpineEntryFrom(spineIn).href);
+        targets[k] = {ZipFile::fnvHash64(path.c_str(), path.size()), static_cast<uint16_t>(path.size()),
+                      static_cast<uint16_t>(k)};
+        chunkSizes[k] = 0;
+      }
+      std::sort(targets.get(), targets.get() + chunkCount, [](const ZipFile::SizeTarget& a, const ZipFile::SizeTarget& b) {
+        return a.hash < b.hash || (a.hash == b.hash && a.len < b.len);
+      });
+      const int matched = zip.fillUncompressedSizes(targets.get(), chunkCount, chunkSizes.get(), chunkCount);
+      LOG_DBG("BMC", "Chunk %u+%u matched %d", static_cast<unsigned>(chunkStart), static_cast<unsigned>(chunkCount),
+              matched);
+      spineIn.seek(resume);
+    }
     auto spineEntry = readSpineEntryFrom(spineIn);
 
     spineEntry.tocIndex = spineToTocIndex[i];
@@ -335,16 +344,9 @@ bool BookMetadataCache::buildBookBin(const std::string& epubPath, const BookMeta
     }
     lastSpineTocIndex = spineEntry.tocIndex;
 
-    size_t itemSize = 0;
-    if (useBatchSizes) {
-      itemSize = spineSizes[i];
-      if (itemSize == 0) {
-        const std::string path = FsHelpers::normalisePath(spineEntry.href);
-        if (!zip.getInflatedFileSize(path.c_str(), &itemSize)) {
-          LOG_ERR("BMC", "Warning: Could not get size for spine item: %s", path.c_str());
-        }
-      }
-    } else {
+    size_t itemSize = chunkCapacity > 0 ? chunkSizes[static_cast<size_t>(i) - chunkStart] : 0;
+    if (itemSize == 0) {
+      // Unmatched in its batch (or no batch): one directory lookup, cursor-resumed.
       const std::string path = FsHelpers::normalisePath(spineEntry.href);
       if (!zip.getInflatedFileSize(path.c_str(), &itemSize)) {
         LOG_ERR("BMC", "Warning: Could not get size for spine item: %s", path.c_str());

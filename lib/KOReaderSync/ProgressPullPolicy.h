@@ -68,6 +68,12 @@ inline SyncAction decide(const DecisionInput& input) {
     return SyncAction::NoProgress;
   }
 
+  // A newer server record that names our exact local position (3.11 echoes accepted pushes as
+  // the shared web record at server time) is not a reading event: pulling it would only restamp
+  // progress.bin with the server's clock.
+  if (winner == Winner::Local && input.localSameAsRemote && input.remoteTimestamp > winnerTimestamp) {
+    return SyncAction::AlreadySynced;
+  }
   if (winner == Winner::None || input.remoteTimestamp > winnerTimestamp) {
     return SyncAction::PullRemote;
   }

@@ -2,6 +2,7 @@
 
 #include <ArduinoJson.h>
 #include <Epub/SectionMetadata.h>
+#include <Epub/VisibleText.h>
 #include <HalStorage.h>
 
 #include <cmath>
@@ -10,7 +11,10 @@
 
 namespace ProgressSyncPosition {
 namespace {
-constexpr int POSITION_CACHE_VERSION = 3;  // Previous versions could retain unenriched headless positions.
+// v3: previous versions could retain unenriched headless positions.
+// v4: page-start visible-text anchors in CREngine units (VisibleText.h RULE_VERSION 1); v3 entries
+//     held paragraph-based XPaths and are recomputed, never reused.
+constexpr int POSITION_CACHE_VERSION = 4;
 }
 
 std::optional<float> chapterProgress(const CrossPointPosition& position, int spineCount) {
@@ -58,6 +62,15 @@ SavedProgressPosition resolve(const std::shared_ptr<Epub>& epub, CrossPointPosit
     if (!cachedPages) {
       cacheable = false;
     } else if (*cachedPages == position.totalPages) {
+      // Same layout as the saved page: its LUT start offset is exact. Text-less (image-only)
+      // pages fall back to the paragraph anchor below.
+      const auto entry = sectionmetadata::visibleTextEntryForPage(sectionFile, static_cast<uint16_t>(position.pageNumber));
+      if (entry && (*entry & visibletext::NO_TEXT_FLAG) == 0) {
+        position.visibleTextOffset = *entry;
+        position.hasVisibleTextOffset = true;
+      } else if (!entry) {
+        cacheable = false;  // I/O failure or truncated LUT: retry rather than persist a coarse anchor
+      }
       if (const auto paragraph = sectionmetadata::paragraphIndexForPage(sectionFile, position.pageNumber - 1)) {
         position.paragraphIndex = *paragraph;
         position.hasParagraphIndex = *paragraph > 0;

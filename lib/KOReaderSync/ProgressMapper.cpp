@@ -709,7 +709,12 @@ SavedProgressPosition ProgressMapper::toSavedProgress(const std::shared_ptr<Epub
   float intra =
       (pos.totalPages > 1) ? static_cast<float>(pos.pageNumber) / static_cast<float>(pos.totalPages - 1) : 0.0f;
   result.percentage = epub->calculateProgress(pos.spineIndex, intra);
-  if (pos.hasParagraphIndex && pos.paragraphIndex > 0) {
+  // Page start text first: it names the same code point on every layout. A page with no text at
+  // or after its start (trailing image) falls through to the older anchors.
+  if (pos.hasVisibleTextOffset && pos.pageNumber > 0) {
+    result.xpath = ChapterXPathResolver::findXPathForVisibleTextOffset(epub, pos.spineIndex, pos.visibleTextOffset);
+  }
+  if (result.xpath.empty() && pos.hasParagraphIndex && pos.paragraphIndex > 0) {
     result.xpath = ChapterXPathResolver::findXPathForParagraph(epub, pos.spineIndex, pos.paragraphIndex);
   }
   // Fall back to progress-based XPath, then synthetic progress mapping.
@@ -868,6 +873,28 @@ CrossPointPosition ProgressMapper::toCrossPoint(const std::shared_ptr<Epub>& epu
   if (xpathSpineTrusted && isChapterStartXPath(koPos.xpath)) {
     result.pageNumber = 0;
     return result;
+  }
+
+  // Most precise inbound anchor: XPointer -> raw visible offset -> the local page whose LUT range
+  // holds it. Exact on any layout once this chapter's section cache exists; without a cache the
+  // older ratio paths below estimate, and the offset rides along for the reader to refine.
+  if (xpathSpineTrusted) {
+    if (const auto offset =
+            ChapterXPathResolver::findVisibleTextOffsetForXPath(epub, result.spineIndex, koPos.xpath)) {
+      result.visibleTextOffset = *offset;
+      result.hasVisibleTextOffset = true;
+      Section tempSection(epub, result.spineIndex, renderer);
+      const auto cachedCount = tempSection.getCachedPageCount();
+      if (cachedCount && *cachedCount > 0) {
+        if (const auto page = tempSection.getPageForVisibleTextOffset(*offset)) {
+          result.totalPages = *cachedCount;
+          result.pageNumber = std::min<int>(*page, result.totalPages - 1);
+          LOG_DBG("PM", "<- XPath %s -> offset %u -> page %d/%d", koPos.xpath.c_str(), *offset, result.pageNumber,
+                  result.totalPages);
+          return result;
+        }
+      }
+    }
   }
 
   float intra = 0.0f;

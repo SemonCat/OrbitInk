@@ -270,6 +270,7 @@ void ChapterHtmlSlimParser::flushPendingAnchor() {
 void ChapterHtmlSlimParser::flushPartWordBuffer() {
   if (!currentTextBlock) {
     partWordBufferIndex = 0;
+    partWordStartOffset_ = UINT32_MAX;
     nextWordContinues = false;
     return;
   }
@@ -299,7 +300,8 @@ void ChapterHtmlSlimParser::flushPartWordBuffer() {
   if (insideTableCell && !tableRowStacked && tableCellTextBytes + wordBytes > MAX_GRID_TABLE_CELL_BYTES) {
     fallbackTableRowToStacked();
   }
-  currentTextBlock->addWord(partWordBuffer, fontStyle, false, nextWordContinues);
+  currentTextBlock->addWord(partWordBuffer, fontStyle, false, nextWordContinues, partWordStartOffset_);
+  partWordStartOffset_ = UINT32_MAX;
   if (insideTableCell && !tableRowStacked) {
     tableCellTextBytes += wordBytes;
     if (currentTextBlock->size() > MAX_GRID_TABLE_CELL_WORDS) fallbackTableRowToStacked();
@@ -618,6 +620,7 @@ void ChapterHtmlSlimParser::finishTableRow() {
 
 void XMLCALL ChapterHtmlSlimParser::startElement(void* userData, const XML_Char* name, const XML_Char** atts) {
   auto* self = static_cast<ChapterHtmlSlimParser*>(userData);
+  self->visibleTracker_.onStart(name);  // before any skip: offsets must not depend on layout choices
 
   // Middle of skip
   if (self->skipUntilDepth < self->depth) {
@@ -1287,7 +1290,9 @@ void XMLCALL ChapterHtmlSlimParser::startElement(void* userData, const XML_Char*
       self->updateEffectiveInlineStyle();
 
       if (strcmp(name, "li") == 0) {
-        self->currentTextBlock->addWord("\xe2\x80\xa2", EpdFontFamily::REGULAR);
+        // The bullet is synthetic: give it the offset of the item's first text.
+        self->currentTextBlock->addWord("\xe2\x80\xa2", EpdFontFamily::REGULAR, false, false,
+                                        self->visibleTextOffset_);
         self->listItemBulletOnly = true;
       }
     }
@@ -1408,6 +1413,22 @@ void XMLCALL ChapterHtmlSlimParser::startElement(void* userData, const XML_Char*
 void XMLCALL ChapterHtmlSlimParser::characterData(void* userData, const XML_Char* s, const int len) {
   auto* self = static_cast<ChapterHtmlSlimParser*>(userData);
 
+  // Count first, whatever this text's layout fate (skipped, table, footnote): the offset is the
+  // shared sync unit and must match ChapterXPathResolver's tokenizer byte for byte.
+  const uint32_t chunkStart = self->visibleTextOffset_;
+  if (self->visibleTracker_.counting() && len > 0) {
+    self->visibleTextOffset_ += visibletext::countCodepoints(s, static_cast<size_t>(len));
+  }
+  int leadsScanned = 0;
+  uint32_t leadsBefore = 0;
+  // Offset of the code point starting at byte i of this chunk.
+  const auto offsetAt = [&](const int i) -> uint32_t {
+    for (; leadsScanned < i; ++leadsScanned) {
+      if (visibletext::isUtf8Lead(static_cast<uint8_t>(s[leadsScanned]))) leadsBefore++;
+    }
+    return chunkStart + leadsBefore;
+  };
+
   // Nested content needs an enclosing bounded cell collector.
   if (self->tableDepth > 1 && !self->insideTableCell) {
     return;
@@ -1508,6 +1529,7 @@ void XMLCALL ChapterHtmlSlimParser::characterData(void* userData, const XML_Char
         self->flushPartWordBuffer();
       }
 
+      self->partWordStartOffset_ = offsetAt(i);
       self->partWordBuffer[0] = ' ';
       self->partWordBuffer[1] = '\0';
       self->partWordBufferIndex = 1;
@@ -1527,6 +1549,7 @@ void XMLCALL ChapterHtmlSlimParser::characterData(void* userData, const XML_Char
         self->flushPartWordBuffer();
       }
 
+      self->partWordStartOffset_ = offsetAt(i);
       self->partWordBuffer[0] = ' ';
       self->partWordBuffer[1] = '\0';
       self->partWordBufferIndex = 1;
@@ -1575,12 +1598,14 @@ void XMLCALL ChapterHtmlSlimParser::characterData(void* userData, const XML_Char
           self->partWordBuffer[j] = saved[j];
         }
         self->partWordBufferIndex = overflow;
+        self->partWordStartOffset_ = offsetAt(i) - 1;  // the held bytes start the code point before s[i]
       } else {
         self->flushPartWordBuffer();
         self->nextWordContinues = true;
       }
     }
 
+    if (self->partWordBufferIndex == 0) self->partWordStartOffset_ = offsetAt(i);
     self->partWordBuffer[self->partWordBufferIndex++] = s[i];
   }
 
@@ -1626,6 +1651,7 @@ void XMLCALL ChapterHtmlSlimParser::defaultHandlerExpand(void* userData, const X
 
 void XMLCALL ChapterHtmlSlimParser::endElement(void* userData, const XML_Char* name) {
   auto* self = static_cast<ChapterHtmlSlimParser*>(userData);
+  self->visibleTracker_.onEnd(name);
   // Only the document root can make later bytes ignorable. Dictionary fragments
   // can contain an inner <html>; closing it must not mask a later XML error.
   if (strcmp(name, "html") == 0 && self->depth == 1) self->htmlEnded_ = true;
@@ -1958,6 +1984,8 @@ void ChapterHtmlSlimParser::addLineToPage(std::shared_ptr<TextBlock> line) {
   // Apply horizontal left inset (margin + padding) as x position offset
   const int16_t xOffset = line->getBlockStyle().leftInset();
   currentPage->elements.push_back(std::make_shared<PageLine>(line, xOffset, currentPageNextY));
+  // The page's LUT offset is its first text line's; image/rule-only pages keep UINT32_MAX.
+  if (currentPage->visibleTextOffset == UINT32_MAX) currentPage->visibleTextOffset = line->sourceOffset();
   currentPageNextY += lineHeight;
 }
 

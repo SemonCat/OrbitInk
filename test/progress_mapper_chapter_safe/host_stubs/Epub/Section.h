@@ -39,6 +39,10 @@ class Section {
     return epub_->pageForListItem(spineIndex_, listItem);
   }
   std::optional<uint16_t> getPageForAnchor(const std::string&) const { return std::nullopt; }
+  std::optional<uint16_t> getPageForVisibleTextOffset(uint32_t offset) const {
+    return epub_->pageForOffset(spineIndex_, offset);
+  }
+  std::optional<uint32_t> getVisibleTextOffsetForPage(uint16_t page) const { return epub_->startOfPage(spineIndex_, page); }
 
   uint16_t pageCount = 0;
 

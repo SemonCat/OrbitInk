@@ -4,6 +4,7 @@
 # this repo). No Epub/HalStorage/ZIP stack needed -- the tokenizer only cares about bytes in.
 add_executable(ChapterXPathResolverTest
   ChapterXPathResolverTest.cpp
+  VisibleOffsetTest.cpp
   ${REPO_ROOT}/lib/Utf8/Utf8.cpp
   ${REPO_ROOT}/lib/Epub/Epub/htmlEntities.cpp
 )

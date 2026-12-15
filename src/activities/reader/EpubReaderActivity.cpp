@@ -48,6 +48,7 @@
 #include "activities/settings/TextSettingsActivity.h"
 #include "components/UITheme.h"
 #include "fontIds.h"
+#include "util/BookOrbitSyncStateStore.h"
 #include "util/BookmarkUtil.h"
 #include "util/KOReaderAutoSync.h"
 #include "util/ProgressSyncDeferred.h"
@@ -260,7 +261,8 @@ void EpubReaderActivity::onEnter() {
 
   const bool hadSavedProgress = EpubReaderUtils::loadProgress(epub->getCachePath(), currentSpineIndex,
                                                               nextPageNumber, cachedChapterTotalPageCount,
-                                                              progressEventTimestamp, progressIsLegacy);
+                                                              progressEventTimestamp, progressIsLegacy,
+                                        progressEventOwner);
   if (hadSavedProgress) {
     cachedSpineIndex = currentSpineIndex;
     LOG_DBG("ERS", "Loaded cache: %d, %d", currentSpineIndex, nextPageNumber);
@@ -571,7 +573,8 @@ void EpubReaderActivity::loop() {
       const bool applied = ProgressSyncDeferred::applyForBook(epub->getPath(), renderer);
       if ((applied || !ProgressSyncDeferred::pendingForBook(epub->getPath(), pending)) &&
           EpubReaderUtils::loadProgress(epub->getCachePath(), currentSpineIndex, nextPageNumber,
-                                        cachedChapterTotalPageCount, progressEventTimestamp, progressIsLegacy)) {
+                                        cachedChapterTotalPageCount, progressEventTimestamp, progressIsLegacy,
+                                        progressEventOwner)) {
         remotePositionPending = false;
         pageDwell.pageShown(static_cast<uint32_t>(millis()));
         section.reset();
@@ -1017,6 +1020,9 @@ void EpubReaderActivity::onReaderMenuConfirm(EpubReaderMenuActivity::MenuAction 
                                if (section) {
                                  cachedSpineIndex = currentSpineIndex;
                                  cachedChapterTotalPageCount = section->pageCount;
+                                 reflowVisibleOffset = section->pageHasText(section->currentPage).value_or(false)
+                                                           ? section->getVisibleTextOffsetForPage(section->currentPage)
+                                                           : std::nullopt;
                                  nextPageNumber = section->currentPage;
                                }
                                section.reset();
@@ -1129,6 +1135,9 @@ void EpubReaderActivity::applyOrientation(const uint8_t orientation) {
     if (section) {
       cachedSpineIndex = currentSpineIndex;
       cachedChapterTotalPageCount = section->pageCount;
+      reflowVisibleOffset = section->pageHasText(section->currentPage).value_or(false)
+                                ? section->getVisibleTextOffsetForPage(section->currentPage)
+                                : std::nullopt;
       nextPageNumber = section->currentPage;
     }
 
@@ -1163,6 +1172,9 @@ void EpubReaderActivity::toggleAutoPageTurn(const uint8_t selectedPageTurnOption
     if (section) {
       cachedSpineIndex = currentSpineIndex;
       cachedChapterTotalPageCount = section->pageCount;
+      reflowVisibleOffset = section->pageHasText(section->currentPage).value_or(false)
+                                ? section->getVisibleTextOffsetForPage(section->currentPage)
+                                : std::nullopt;
       nextPageNumber = section->currentPage;
     }
     section.reset();
@@ -1829,6 +1841,19 @@ bool EpubReaderActivity::applyDeferredReposition() {
   // Only remap when the chapter actually re-paginated (e.g. after a settings change). A plain
   // resume has identical pagination, so section->pageCount == cachedChapterTotalPageCount and
   // nothing moves.
+  const auto offset = reflowVisibleOffset;
+  reflowVisibleOffset.reset();
+  if (currentSpineIndex == cachedSpineIndex && offset) {
+    // Exact: the page of the new layout whose LUT range holds the old page's first text.
+    if (const auto page = section->getPageForVisibleTextOffset(*offset)) {
+      cachedChapterTotalPageCount = 0;
+      if (*page != section->currentPage) {
+        section->currentPage = *page;
+        return true;
+      }
+      return false;
+    }
+  }
   if (currentSpineIndex == cachedSpineIndex && section->pageCount != cachedChapterTotalPageCount) {
     const float progress = static_cast<float>(section->currentPage) / static_cast<float>(cachedChapterTotalPageCount);
     int newPage = static_cast<int>(progress * static_cast<float>(section->pageCount));
@@ -1847,11 +1872,13 @@ bool EpubReaderActivity::applyDeferredReposition() {
 
 bool EpubReaderActivity::saveProgress(int spineIndex, int currentPage, int pageCount) {
   return EpubReaderUtils::saveProgress(*epub, spineIndex, currentPage, pageCount, progressEventTimestamp,
-                                       progressIsLegacy);
+                                       progressIsLegacy, progressEventOwner);
 }
 
 void EpubReaderActivity::markReadingPositionChanged() {
   progressIsLegacy = false;
+  // Bound now, offline and before any sync gate: the account configured while this was read.
+  progressEventOwner = BookOrbitSyncStateStore::currentEventOwner();
   uint64_t timestamp = 0;
   if (!halClock.getEpochSeconds(timestamp)) timestamp = 0;
   progressEventTimestamp = ReadingPositionPolicy::timestampAfterChange(progressEventTimestamp, timestamp);
@@ -2577,6 +2604,14 @@ CrossPointPosition EpubReaderActivity::getCurrentPosition() const {
   if (paragraphIndex.has_value()) {
     localPos.paragraphIndex = *paragraphIndex;
     localPos.hasParagraphIndex = true;
+  }
+  // Same page-start anchor headless sync reads from the section file (ProgressSyncPosition).
+  if (section && currentPage >= 0 && currentPage < section->pageCount &&
+      section->pageHasText(static_cast<uint16_t>(currentPage)).value_or(false)) {
+    if (const auto offset = section->getVisibleTextOffsetForPage(static_cast<uint16_t>(currentPage))) {
+      localPos.visibleTextOffset = *offset;
+      localPos.hasVisibleTextOffset = true;
+    }
   }
   return localPos;
 }
