@@ -12,6 +12,10 @@ struct FakeRadio {
   bool connected = false;
   bool connecting = false;
   bool scanning = false;
+  // X4C SDK: end(timeout) may return before the stack is down. This many more end() calls are
+  // needed after the first; meanwhile stopping() is true.
+  int stopCallsLeft = 0;
+  bool stoppingNow = false;
   bool reportsAddr = true;  // false: the X3 SDK generation (name only)
   std::string linkedAddr;  // the ACTUAL peer of the current link
   std::string linkedName;

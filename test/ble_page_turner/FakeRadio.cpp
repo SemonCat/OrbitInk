@@ -14,10 +14,16 @@ bool end(uint32_t) {
   radio.running = false;
   radio.connected = false;
   radio.scanning = false;
+  if (radio.stopCallsLeft > 0) {
+    --radio.stopCallsLeft;
+    radio.stoppingNow = true;
+    return false;
+  }
+  radio.stoppingNow = false;
   return true;
 }
 bool running() { return radio.running; }
-bool stopping() { return false; }
+bool stopping() { return radio.stoppingNow; }
 bool connected() {
   if (!radio.connected) radio.cacheValid = false;
   return radio.connected;

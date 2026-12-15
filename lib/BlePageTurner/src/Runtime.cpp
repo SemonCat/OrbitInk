@@ -34,6 +34,7 @@ std::atomic<bool> heapReleaseRequested{false};
 // Wi-Fi arbitration: set by beforeWifi(), kept until Wi-Fi has been seen off for kWifiReleaseMs.
 bool wifiHold = false;
 uint32_t wifiOffSinceMs = 0;
+bool wifiOffClockRunning = false;
 constexpr uint32_t kWifiReleaseMs = 3000;
 bool sleeping = false;
 // Clocks.
@@ -219,8 +220,14 @@ bool tick(const Scene& s) {
   // Wi-Fi seen off long enough: the hold set by beforeWifi() ends.
   if (s.wifiOn) {
     wifiOffSinceMs = 0;
+    wifiOffClockRunning = false;
   } else if (wifiHold) {
-    if (wifiOffSinceMs == 0) wifiOffSinceMs = now == 0 ? 1 : now;
+    // An explicit flag, not a zero sentinel: the clock may read 0 (first pass) and the unsigned
+    // difference must stay wrap-safe; the old "stamp 0 as 1" made 0 - 1 release the hold at once.
+    if (!wifiOffClockRunning) {
+      wifiOffClockRunning = true;
+      wifiOffSinceMs = now;
+    }
     if (now - wifiOffSinceMs >= kWifiReleaseMs) wifiHold = false;
   }
   if (s.where == Where::Reader || pairingScreen) {
@@ -308,10 +315,22 @@ bool tick(const Scene& s) {
 bool beforeWifi(const uint32_t timeoutMs) {
   wifiHold = true;
   wifiOffSinceMs = 0;
+  wifiOffClockRunning = false;
   drainKeys();
   const bool stopped = stopRadio(timeoutMs);
   if (!stopped) say(true, "Radio did not stop before Wi-Fi\n");
   return stopped;
+}
+
+void requestStopForWifi() {
+  wifiHold = true;
+  wifiOffSinceMs = 0;
+  wifiOffClockRunning = false;
+  drainKeys();
+  if (port::running() || port::stopping()) {
+    port::scan(0);
+    port::end(0);  // X4C: returns at once, still stopping; X3: the SDK's end() is synchronous
+  }
 }
 
 bool beforeSleep(const uint32_t timeoutMs) {
@@ -466,6 +485,7 @@ void resetForTests() {
   heapReleaseRequested.store(false);
   wifiHold = false;
   wifiOffSinceMs = 0;
+  wifiOffClockRunning = false;
   sleeping = false;
   lastLinkMs = 0;
   radioUpMs = 0;

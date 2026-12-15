@@ -16,6 +16,9 @@ bool tick();
 // Every Wi-Fi start goes through here first: the radio is stopped and kept off while Wi-Fi runs.
 // False when the radio did not stop in time; the caller then must not start Wi-Fi.
 bool prepareForWifi();
+// Same hold, without waiting: the radio's stop is started and finishes over the next tick()s.
+// For a screen change that waits for it (ScreenChangeGate.h) instead of blocking the main loop.
+void prepareForWifiAsync();
 // Before deep sleep.
 void beforeSleep();
 // While true the CPU must stay at full speed (radio up or stopping).

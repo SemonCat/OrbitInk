@@ -183,6 +183,8 @@ bool tick() {
 
 bool prepareForWifi() { return bleturner::beforeWifi(3000); }
 
+void prepareForWifiAsync() { bleturner::requestStopForWifi(); }
+
 void beforeSleep() {
   if (!bleturner::beforeSleep(2000)) LOG_ERR("BLE", "Radio did not stop before sleep");
 }

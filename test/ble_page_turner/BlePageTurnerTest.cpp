@@ -486,3 +486,38 @@ TEST_F(BlePageTurner, KeyLearningAndPairingConfirmTheLivePeer) {
   EXPECT_FALSE(bleturner::service());
   EXPECT_STREQ(config.peerAddr, kRemote);
 }
+
+// --- CrossPoint #4533 port: the screen change starts the stop and the radio finishes it ----------
+TEST_F(BlePageTurner, AsyncWifiStopHoldsTheRadioOffAndFinishesOverLaterTicks) {
+  bleturner::tick(reader());
+  radio.link(kRemote, "Free3");
+  bleturner::tick(reader());
+  ASSERT_TRUE(bleturner::holdsCpu());
+  radio.stopCallsLeft = 2;  // the stack needs a few passes to come down
+  press(bleturner::kUsageRight);
+  bleturner::requestStopForWifi();
+  EXPECT_TRUE(bleturner::holdsCpu());  // still stopping: the screen change keeps waiting
+  EXPECT_TRUE(radio.keys.empty());     // a queued press never acts across the change
+  bleturner::tick(reader());
+  EXPECT_TRUE(bleturner::holdsCpu());
+  bleturner::tick(reader());
+  EXPECT_FALSE(bleturner::holdsCpu());  // down: the change proceeds and Wi-Fi may start
+  EXPECT_TRUE(gDelivered.empty());
+  // The same Wi-Fi hold as beforeWifi(): no restart while Wi-Fi runs or right after.
+  const int begins = radio.begins;
+  gWifi = true;
+  bleturner::tick(reader(2));
+  gWifi = false;
+  radio.now += 1000;
+  bleturner::tick(reader(3));
+  EXPECT_EQ(radio.begins, begins);
+  radio.now += 3000;
+  bleturner::tick(reader(4));
+  EXPECT_EQ(radio.begins, begins + 1);  // released only after Wi-Fi has been off for a while
+}
+
+TEST_F(BlePageTurner, AsyncWifiStopWithTheRadioOffIsANoOp) {
+  bleturner::requestStopForWifi();
+  EXPECT_FALSE(bleturner::holdsCpu());
+  EXPECT_EQ(radio.ends, 0);
+}
