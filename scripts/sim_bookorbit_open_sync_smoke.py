@@ -44,6 +44,52 @@ A_PERCENT = 0.069
 OPEN = ("ENTER", "RIGHT", "ENTER", "ENTER", "wait2500", "ENTER", "wait5000")  # Home -> library -> book -> download -> open
 
 
+SECTION_HEADER_SIZE = 38  # lib/Epub/Epub/SectionMetadata.h HEADER_SIZE (v36)
+PARTIAL_VERSION = 0xF6
+
+
+def write_long_epub(path: Path) -> None:
+    """The fixture EPUB with a first chapter long enough that its layout is still incomplete when a
+    reader leaves after a dozen quick page turns (stock 3.11 S1's 17-of-60-page partial)."""
+    import zipfile
+    fe = home.fixture_epub
+    with zipfile.ZipFile(path, "w", compression=zipfile.ZIP_DEFLATED) as z:
+        z.writestr(zipfile.ZipInfo("mimetype"), "application/epub+zip", compress_type=zipfile.ZIP_STORED)
+        z.writestr("META-INF/container.xml", fe.CONTAINER)
+        items = "".join(f'<item id="c{i}" href="c{i}.xhtml" media-type="application/xhtml+xml"/>' for i in range(3))
+        spine = "".join(f'<itemref idref="c{i}"/>' for i in range(3))
+        z.writestr("OEBPS/content.opf", fe.OPF.format(title=fe.TITLE, author=fe.AUTHOR, items=items, spine=spine))
+        toc = "".join(f'<li><a href="c{i}.xhtml">{h}</a></li>' for i, h in enumerate(fe.HEADINGS))
+        z.writestr("OEBPS/nav.xhtml", fe.XHTML.format(body=f'<nav epub:type="toc"><ol>{toc}</ol></nav>'))
+        z.writestr("OEBPS/cover.png", fe.png_cover())
+        for i, h in enumerate(fe.HEADINGS):
+            body = "".join(fe.PARAGRAPH.replace("<p>", f"<p>第{n}段：") for n in range(1500 if i == 0 else 18))
+            z.writestr(f"OEBPS/c{i}.xhtml", fe.XHTML.format(body=f"<h1>{h}</h1>" + body))
+
+
+def section_entry(work: Path, spine: int, page: int):
+    """(version, page-start entry) from the reader's section file for `spine`, or None."""
+    found = list((work / "fs_" / ".crosspoint").glob(f"epub_*/sections/{spine}.bin"))
+    if not found:
+        return None
+    d = found[0].read_bytes()
+    plut, lilut = struct.unpack_from("<II", d, SECTION_HEADER_SIZE - 8)
+    count = struct.unpack_from("<H", d, plut)[0]
+    if page >= count:
+        return d[0], None
+    return d[0], struct.unpack_from("<I", d, lilut + count * 2 + page * 4)[0]
+
+
+def page_start_bin(work: Path):
+    found = list((work / "fs_" / ".crosspoint").glob("epub_*/page_start.bin"))
+    if not found:
+        return None
+    d = found[0].read_bytes()
+    spine, page, pages = struct.unpack_from("<HHH", d, 4)
+    ts, off = struct.unpack_from("<QI", d, 10)
+    return {"spine": spine, "page": page, "pages": pages, "ts": ts, "offset": off}
+
+
 def progress_bin(work: Path):
     found = list((work / "fs_" / ".crosspoint").glob("epub_*/progress.bin"))
     if not found:
@@ -149,18 +195,68 @@ def main() -> int:
     # sleep ------------------------------------------------------------------------------------
     work, log, reqs, final = scenario("sleep", ("wait1500", "SLEEP", "wait5000"),
                                       {"fail_once": "/syncs/progress/" + doc})
+    need(any(r.get("injected") == "fail_once" for r in reqs), "sleep: the open GET fault was not hit")
+    need("[SLP] Sleep entry trigger=manual reader=1" in log and "Entering activity: Sleep" in log,
+         "sleep: the reader was not left by a manual sleep")
+    progress_gets = [r for r in reqs if r["method"] == "GET" and r["path"].endswith("/syncs/progress/" + doc)]
+    need(len(progress_gets) >= 2 and progress_gets[-1]["status"] == 200, "sleep: no successful GET on the sleep sync")
     need(final == a_record, f"sleep: A's record was overwritten: {final}")
     pb = progress_bin(work)
-    need(pb is None or (pb["spine"] == 1 and pb["ts"] == t_a), f"sleep: a page-0 event was saved: {pb}")
+    handoff = json.loads((work / "fs_/.crosspoint/state.json").read_text())
+    staged = handoff.get("deferredProgressXpath") == A_XPATH and handoff.get("deferredProgressTimestamp") == t_a
+    applied = pb is not None and pb["spine"] == 1 and pb["ts"] == t_a
+    need(pb is None or applied, f"sleep: a page-0 event was saved: {pb}")
+    need(staged or applied, "sleep: the sleep sync neither staged nor applied A's record")
 
     # navigate ---------------------------------------------------------------------------------
     work, log, reqs, final = scenario("navigate", ("wait1500", "DOWN", "wait1500", "BACK", "wait5000"),
                                       {"fail_once": "/syncs/progress/" + doc})
+    need(any(r.get("injected") == "fail_once" for r in reqs), "navigate: the open GET fault was not hit")
     pb = progress_bin(work)
     need(pb is not None and pb["ts"] > t_a, f"navigate: the page turn was not a newer reading event: {pb}")
     puts = [r for r in reqs if r["method"] == "PUT" and r["path"].endswith("/syncs/progress")]
     need(bool(puts) and final is not None and final.get("timestamp") == (pb or {}).get("ts"),
          f"navigate: the deliberate page turn was not pushed ({len(puts)} PUTs, server {final})")
+
+    # partial: a fresh device reads 12 pages of a chapter whose layout is still running and leaves.
+    # The pushed anchor is that page's actual first character (the reader's recorded page start, or
+    # the partial LUT), never the 12/estimate ratio. Section file and page_start.bin are checked
+    # against each other byte for byte.
+    long_fx = root / "fixture-long"
+    if long_fx.exists():
+        shutil.rmtree(long_fx)
+    shutil.copytree(fx, long_fx)
+    write_long_epub(long_fx / "dune.epub")
+    saved_fx = fx
+    fx = long_fx
+    long_doc = bridge.partial_md5(long_fx / "dune.epub")
+    doc_saved, doc = doc, long_doc
+    a_saved = dict(a_record)
+    a_record.clear()
+    work, log, reqs, final = scenario("partial", tuple(x for _ in range(12) for x in ("DOWN", "wait150")) + ("BACK", "wait5000"))
+    pb, ps = progress_bin(work), page_start_bin(work)
+    entry = section_entry(work, pb["spine"], pb["page"]) if pb else None
+    puts = [r for r in reqs if r["method"] == "PUT" and r["path"].endswith("/syncs/progress")]
+    print(f"  partial   progress.bin={pb} page_start={ps} section={entry} server={final}")
+    need(pb is not None and pb["page"] >= 6, f"partial: the page turns were not saved ({pb})")
+    if pb and entry and entry[0] == PARTIAL_VERSION:
+        need(ps is not None and (ps["spine"], ps["page"], ps["pages"], ps["ts"]) == (pb["spine"], pb["page"], pb["pages"], pb["ts"]),
+             f"partial: no page start recorded for the saved event ({ps} vs {pb})")
+        need(ps is None or entry[1] is None or ps["offset"] == entry[1],
+             f"partial: recorded start {ps and ps['offset']} != the layout's own entry {entry[1]}")
+    else:
+        failures.append(f"partial: the chapter layout was not incomplete at exit ({entry}); the scenario did not run")
+    resolved = [line for line in log.splitlines() if "[KOX] Resolved visible offset" in line]
+    pushed = (final or {}).get("progress") or ""
+    need(bool(puts) and bool(pushed) and pb is not None and (final or {}).get("timestamp") == pb["ts"],
+         f"partial: the saved event was not pushed ({len(puts)} PUTs, server {final})")
+    need(bool(resolved) and resolved[-1].rstrip().endswith("-> " + pushed) and
+         f"Resolved visible offset {ps['offset'] if ps else -1} " in resolved[-1],
+         f"partial: the pushed anchor {pushed!r} is not the resolved page start ({resolved[-1:] or 'none'})")
+    need(not any("[KOX] Resolved progress" in line for line in log.splitlines()),
+         "partial: a ratio fallback was resolved for a saved page")
+    fx, doc = saved_fx, doc_saved
+    a_record.update(a_saved)
 
     for name in ("adopt", "failed", "failed-reopen", "sleep", "navigate"):
         print(f"  {name:9} progress.bin={progress_bin(root / name)}")
@@ -169,7 +265,7 @@ def main() -> int:
         for f in failures:
             print("  - " + f)
         return 1
-    print("\n[open-sync] PASS: adopt, failed, failed-reopen, sleep, navigate")
+    print("\n[open-sync] PASS: adopt, failed, failed-reopen, sleep, navigate, partial")
     return 0
 
 

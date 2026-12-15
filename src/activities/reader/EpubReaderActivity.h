@@ -217,6 +217,8 @@ class EpubReaderActivity final : public Activity {
   BookOrbitSyncState::LocalSnapshot persistedEvent;
   std::string holdDocument;  // binary partial MD5, computed only when a hold is needed
   void notePersisted(int spineIndex, int currentPage, int pageCount);
+  void recordPageStart(int spineIndex, int currentPage, int pageCount,
+                       std::optional<uint32_t> knownStart = std::nullopt);
 
   void renderContents(std::unique_ptr<Page> page, int orientedMarginTop, int orientedMarginRight,
                       int orientedMarginBottom, int orientedMarginLeft, const RenderLock& lock);

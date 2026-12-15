@@ -5,6 +5,7 @@
 #include <ArduinoJson.h>
 #include <CrossPointState.h>
 #include <Epub/SectionMetadata.h>
+#include <Epub/VisibleText.h>
 #include <GfxRenderer.h>
 #include <HalGPIO.h>
 #include <HalStorage.h>
@@ -81,11 +82,24 @@ class SyncRepair : public testing::Test {
     }
     HalStorage::registerTestFile("/cache/sections/" + std::to_string(spine) + ".bin", std::move(bytes));
   }
+  // The same chapter as a SUSPENDED build (stock 3.11 S1: the reader left page 12 of an incomplete
+  // chapter): PARTIAL_VERSION, watermark count 2, so pageCount() reads nothing and the saved count
+  // is the reader's estimate.
+  static void partialSection(int spine = 0, uint32_t secondPageEntry = 3) {
+    finalizedSection(spine, secondPageEntry);
+    auto bytes = HalStorage::readTestFile("/cache/sections/" + std::to_string(spine) + ".bin");
+    bytes[0] = sectionmetadata::PARTIAL_VERSION;
+    const uint32_t consumed = 4096, total = 14692;  // watermark trailer after the LUTs
+    bytes.insert(bytes.end(), reinterpret_cast<const uint8_t*>(&consumed), reinterpret_cast<const uint8_t*>(&consumed) + 4);
+    bytes.insert(bytes.end(), reinterpret_cast<const uint8_t*>(&total), reinterpret_cast<const uint8_t*>(&total) + 4);
+    HalStorage::registerTestFile("/cache/sections/" + std::to_string(spine) + ".bin", std::move(bytes));
+  }
 };
 
 TEST_F(SyncRepair, SharedPositionCacheInvalidatesIdentityPageDenominatorAndLayout) {
   auto book = std::make_shared<Epub>("/book.epub", "/cache");
-  const CrossPointPosition position{1, 4, 10};
+  // An exact page start (finalized section, same page count): cached. Fallbacks are not (below).
+  const CrossPointPosition position{1, 1, 2};
   finalizedSection(1);
   const std::string identity(32, 'a');
   const auto first = ProgressSyncPosition::resolve(book, position, identity);
@@ -99,29 +113,32 @@ TEST_F(SyncRepair, SharedPositionCacheInvalidatesIdentityPageDenominatorAndLayou
   ProgressSyncPosition::resolve(book, position, std::string(32, 'b'));
   EXPECT_GT(book->streamCalls(), streams);
   int previous = book->streamCalls();
-  ProgressSyncPosition::resolve(book, {1, 5, 10}, std::string(32, 'b'));
-  EXPECT_GT(book->streamCalls(), previous);
-  previous = book->streamCalls();
-  ProgressSyncPosition::resolve(book, {1, 5, 20}, std::string(32, 'b'));
-  EXPECT_GT(book->streamCalls(), previous);
-  previous = book->streamCalls();
+  ProgressSyncPosition::resolve(book, position, std::string(32, 'b'));
+  EXPECT_EQ(book->streamCalls(), previous) << "the exact anchor is cached per identity";
   auto changedLayout = HalStorage::readTestFile("/cache/sections/1.bin");
   changedLayout[1] = 42;  // Different font ID, same finalized page-count metadata.
   HalStorage::registerTestFile("/cache/sections/1.bin", std::move(changedLayout));
-  ProgressSyncPosition::resolve(book, {1, 5, 20}, std::string(32, 'b'));
+  ProgressSyncPosition::resolve(book, position, std::string(32, 'b'));
   EXPECT_GT(book->streamCalls(), previous);
+  // A page whose start is unknown (count differs from the finished layout): an estimate, never
+  // cached, so a later exact page start is never hidden by it.
+  previous = book->streamCalls();
+  ProgressSyncPosition::resolve(book, {1, 4, 10}, std::string(32, 'b'));
+  ProgressSyncPosition::resolve(book, {1, 4, 10}, std::string(32, 'b'));
+  EXPECT_GE(book->streamCalls(), previous + 2);
 }
 
 TEST_F(SyncRepair, TornPositionFileFallsBackAndUnverifiedTempNeverBecomesLive) {
   auto book = std::make_shared<Epub>("/book.epub", "/cache");
+  finalizedSection(1);
   HalStorage::registerTestFile("/cache/sync_position.json", {'{'});
   HalStorage::registerTestFile("/cache/sync_position.json.tmp", {'{', '}'});
-  const auto position = ProgressSyncPosition::resolve(book, {1, 2, 10}, std::string(32, 'a'));
+  const auto position = ProgressSyncPosition::resolve(book, {1, 1, 2}, std::string(32, 'a'));
   EXPECT_FALSE(position.xpath.empty());
   EXPECT_GT(book->streamCalls(), 0);
   EXPECT_FALSE(Storage.exists("/cache/sync_position.json.tmp"));
   const auto streams = book->streamCalls();
-  ProgressSyncPosition::resolve(book, {1, 2, 10}, std::string(32, 'a'));
+  ProgressSyncPosition::resolve(book, {1, 1, 2}, std::string(32, 'a'));
   EXPECT_EQ(book->streamCalls(), streams);
 }
 
@@ -559,6 +576,48 @@ TEST_F(SyncRepair, AWebResetOfAnotherAccountAlsoHoldsTheReplacedEvent) {
   BookOrbitSyncState::LocalSnapshot held;
   ASSERT_TRUE(BookOrbitSyncStateStore::loadHeld("/cache", kAccountA, reset.document, held));
   EXPECT_EQ(held.spine, 1);
+}
+
+// Stock 3.11 S1: page 1 of an incomplete chapter saved with an ESTIMATED count (59). The outbound
+// anchor is the page's own start (3 = "two"), never the 1/59 ratio estimate, and the estimate is
+// never compared with the partial's watermark.
+TEST_F(SyncRepair, AnIncompleteChapterUploadsTheActualPageStartNotARatio) {
+  auto book = std::make_shared<Epub>("/book.epub", "/cache");
+  partialSection();
+  const auto actual = ProgressSyncPosition::resolve(book, {0, 1, 59}, std::string(32, 'a'), 1800000000);
+  EXPECT_EQ(actual.xpath, "/body/DocFragment[1]/body/p[2]/text()[1].0");
+  const auto ratio = ProgressMapper::toSavedProgress(book, CrossPointPosition{0, 1, 59});
+  EXPECT_NE(ratio.xpath, actual.xpath) << "the fixture must tell the ratio fallback apart";
+}
+
+// The reader's recorded page start for the saved event wins even when no section file is left
+// (cache cleared, or the build never reached SD); it binds to that event only.
+TEST_F(SyncRepair, TheRecordedPageStartBindsToItsEventAndFallbacksAreNotCached) {
+  auto book = std::make_shared<Epub>("/book.epub", "/cache");
+  ProgressSyncPosition::PageStart start;
+  start.spine = 0;
+  start.page = 1;
+  start.pages = 59;
+  start.timestamp = 1800000000;
+  start.visibleOffset = 3;
+  ASSERT_TRUE(ProgressSyncPosition::savePageStart("/cache", start));
+  EXPECT_EQ(ProgressSyncPosition::resolve(book, {0, 1, 59}, std::string(32, 'a'), 1800000000).xpath,
+            "/body/DocFragment[1]/body/p[2]/text()[1].0");
+  // Another event (time), page or count: not this record -> the fallback, which is not cached.
+  const auto ratio = ProgressMapper::toSavedProgress(book, CrossPointPosition{0, 1, 59});
+  EXPECT_EQ(ProgressSyncPosition::resolve(book, {0, 1, 59}, std::string(32, 'a'), 1800000060).xpath, ratio.xpath);
+  const int streams = book->streamCalls();
+  ProgressSyncPosition::resolve(book, {0, 1, 59}, std::string(32, 'a'), 1800000060);
+  EXPECT_GT(book->streamCalls(), streams) << "a ratio fallback was cached and would hide a later exact start";
+  EXPECT_FALSE(ProgressSyncPosition::loadPageStart("/cache", 0, 2, 59, 1800000000));
+  EXPECT_FALSE(ProgressSyncPosition::loadPageStart("/cache", 0, 1, 60, 1800000000));
+  start.visibleOffset = 3 | visibletext::NO_TEXT_FLAG;
+  EXPECT_FALSE(ProgressSyncPosition::savePageStart("/cache", start)) << "an image page has no text start";
+  // A torn record is ignored.
+  auto bytes = HalStorage::readTestFile("/cache/page_start.bin");
+  bytes[19] ^= 0x40;
+  HalStorage::registerTestFile("/cache/page_start.bin", bytes);
+  EXPECT_FALSE(ProgressSyncPosition::loadPageStart("/cache", 0, 1, 59, 1800000000));
 }
 
 TEST_F(SyncRepair, StaleV34AndBothLanesV35SectionsAreNeverReadForAnchors) {

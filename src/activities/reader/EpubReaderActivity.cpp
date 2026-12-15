@@ -52,6 +52,7 @@
 #include "util/BookmarkUtil.h"
 #include "util/KOReaderAutoSync.h"
 #include "util/ProgressSyncDeferred.h"
+#include "util/ProgressSyncPosition.h"
 #include "util/ScreenshotUtil.h"
 
 namespace {
@@ -1083,12 +1084,17 @@ void EpubReaderActivity::onReaderMenuConfirm(EpubReaderMenuActivity::MenuAction 
           uint16_t backupSpine = currentSpineIndex;
           uint16_t backupPage = section->currentPage;
           uint16_t backupPageCount = section->pageCount;
+          // The section LUT goes with the cache: keep this page's exact start for the outbound anchor.
+          const std::optional<uint32_t> backupStart =
+              section->pageHasText(backupPage) == true ? section->getVisibleTextOffsetForPage(backupPage)
+                                                       : std::nullopt;
           section.reset();
           epub->clearCache();
           epub->setupCacheDir();
           if (!saveProgress(backupSpine, backupPage, backupPageCount)) {
             LOG_ERR("ERS", "Failed to save progress before cache clear");
           } else {
+            if (positionEstablished) recordPageStart(backupSpine, backupPage, backupPageCount, backupStart);
             progressDebounce.markFlushed();
           }
         }
@@ -1904,7 +1910,30 @@ bool EpubReaderActivity::saveProgress(int spineIndex, int currentPage, int pageC
     return false;
   }
   notePersisted(spineIndex, currentPage, pageCount);
+  recordPageStart(spineIndex, currentPage, pageCount);
   return true;
+}
+
+void EpubReaderActivity::recordPageStart(const int spineIndex, const int currentPage, const int pageCount,
+                                         const std::optional<uint32_t> knownStart) {
+  // While the chapter is still being laid out only an estimated page count is saved, which no
+  // finished layout matches: keep what this page actually started with, for the outbound anchor
+  // (ProgressSyncPosition::resolve). A finished layout's LUT already answers, so no write then.
+  std::optional<uint32_t> start = knownStart;
+  if (!start && section && spineIndex == currentSpineIndex && (section->isBuilding() || section->isPartial()) &&
+      currentPage >= 0 && currentPage <= 0xFFFF && section->pageHasText(static_cast<uint16_t>(currentPage)) == true) {
+    start = section->getVisibleTextOffsetForPage(static_cast<uint16_t>(currentPage));
+  }
+  if (!start || currentPage <= 0 || spineIndex < 0 || spineIndex > 0xFFFF || pageCount < 0 || pageCount > 0xFFFF) {
+    return;
+  }
+  ProgressSyncPosition::PageStart s;
+  s.spine = static_cast<uint16_t>(spineIndex);
+  s.page = static_cast<uint16_t>(currentPage);
+  s.pages = static_cast<uint16_t>(pageCount);
+  s.timestamp = progressEventTimestamp;
+  s.visibleOffset = *start;
+  if (!ProgressSyncPosition::savePageStart(epub->getCachePath(), s)) LOG_ERR("ERS", "Could not record the page start");
 }
 
 void EpubReaderActivity::notePersisted(const int spineIndex, const int currentPage, const int pageCount) {
