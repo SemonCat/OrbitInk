@@ -86,7 +86,11 @@ class EnvIsolation(unittest.TestCase):
 class Partitions(unittest.TestCase):
     def test_x4c_table_is_the_documented_stock_layout(self):
         rel.validate_partitions((ROOT / "partitions_x4c.csv").read_text())
-        doc = (ROOT / "freeink-sdk-x4c/docs/xteink-x4c-support.md").read_text()
+        doc_path = ROOT / "freeink-sdk-x4c/docs/xteink-x4c-support.md"
+        if not doc_path.is_file():
+            # X3-only checkout: the X4C SDK is optional there (release_x3_zh_tw.X3_UNUSED_SUBMODULES).
+            self.skipTest("freeink-sdk-x4c not checked out (git submodule update --init --recursive)")
+        doc = doc_path.read_text()
         for name, off in (("app0", 0x10000), ("app1", 0x7F0000), ("spiffs", 0xFD0000), ("coredump", 0xFE4000)):
             self.assertRegex(doc, rf"`{name}`\s+@\s+0x{off:X}\b")
         rows = rel.parse_partitions((ROOT / "partitions_x4c.csv").read_text())
@@ -183,13 +187,75 @@ class ImageChecks(unittest.TestCase):
             self.check(fake_image(describe="v1-1-gaaaaaaa-dirty"), describe="v1-1-gaaaaaaa-dirty")
 
     def test_symbols(self):
-        good = "40000000 R esp_app_desc\n40000010 T __wrap_panic_print_backtrace\n40000020 T __wrap_panic_abort\n"
+        good = ("40000000 R esp_app_desc\n40000010 T __wrap_panic_print_backtrace\n40000020 T __wrap_panic_abort\n"
+                "40000040 T verifyRollbackLater\n")
         rel.verify_symbols(good)
         for bad in (good.replace(" R esp_app_desc", " W esp_app_desc"),
                     good + "40000030 T __wrap_bootloader_common_check_efuse_blk_validity\n",
-                    good.replace("40000020 T __wrap_panic_abort\n", "")):
+                    good.replace("40000020 T __wrap_panic_abort\n", ""),
+                    good.replace("T verifyRollbackLater", "W verifyRollbackLater"),  # Arduino weak default only
+                    good.replace("40000040 T verifyRollbackLater\n", ""),
+                    good + "40000050 T verifyRollbackLater\n"):
             with self.assertRaises(ReleaseError):
                 rel.verify_symbols(bad)
+
+
+class UploadGuard(unittest.TestCase):
+    """USB flashing is refused for the X4C env (scripts/x4c_upload_guard.py)."""
+
+    def setUp(self):
+        import x4c_upload_guard as guard
+        self.guard = guard
+
+    def test_flashing_targets_are_refused_by_default(self):
+        g = self.guard
+        for target in ("upload", "uploadfs", "uploadfsota", "erase", "erase_upload"):
+            self.assertEqual(g.blocked_targets("x4c_zh_tw_custom", ["buildprog", target], {}), [target])
+        # `pio test` / `pio debug` preload ask for "upload" alongside their own targets.
+        self.assertEqual(g.blocked_targets("x4c_zh_tw_custom", ["upload", "__test"], {}), ["upload"])
+        self.assertEqual(g.blocked_targets("x4c_zh_tw_custom", ["__debug", "upload"], {}), ["upload"])
+
+    def test_builds_other_envs_and_exact_override_pass(self):
+        g = self.guard
+        self.assertEqual(g.blocked_targets("x4c_zh_tw_custom", [], {}), [])
+        self.assertEqual(g.blocked_targets("x4c_zh_tw_custom", ["buildprog", "size", "download_fs"], {}), [])
+        self.assertEqual(g.blocked_targets("x3_zh_tw_custom", ["upload"], {}), [])
+        self.assertEqual(g.blocked_targets("x4c_zh_tw_custom", ["upload"], {g.OVERRIDE_ENV: g.OVERRIDE_VALUE}), [])
+        for wrong in ("1", "yes", g.OVERRIDE_VALUE.upper(), g.OVERRIDE_VALUE + " "):
+            self.assertEqual(g.blocked_targets("x4c_zh_tw_custom", ["upload"], {g.OVERRIDE_ENV: wrong}), ["upload"])
+
+    def test_selftest_takes_the_refusal_path_without_a_flashing_target(self):
+        g = self.guard
+        self.assertEqual(g.blocked_targets("x4c_zh_tw_custom", [], {g.SELFTEST_ENV: "1"}), ["<selftest>"])
+
+    def test_guard_runs_first_in_the_x4c_env(self):
+        lines = ini_lines("x4c_zh_tw_custom")
+        scripts = lines[lines.index("extra_scripts =") + 1:]
+        self.assertEqual(scripts[0], "pre:scripts/x4c_upload_guard.py")
+        self.assertIn("debug_load_mode = manual", lines)
+        self.assertNotIn("x4c_upload_guard", rel.env_section(INI, "x3_zh_tw_custom"))
+
+
+class StaticWiring(unittest.TestCase):
+    def test_web_ota_and_recheck_chip_delegate_to_the_strict_flasher_value(self):
+        info = (ROOT / "src/network/FirmwareDeviceInfo.cpp").read_text()
+        self.assertRegex(info, r"uint16_t deviceChipId\(\)\s*\{\s*return firmware_flash::runningPartitionChipId\(\);\s*\}")
+        flasher = (ROOT / "src/network/FirmwareFlasher.cpp").read_text()
+        self.assertIn("esp_image::expectedChip(id, CONFIG_IDF_FIRMWARE_CHIP_ID, STRICT_CHIP)", flasher)
+        for path in ("src/network/FirmwareStaging.cpp", "src/network/OtaUpdater.cpp", "src/network/CrossPointWebServer.cpp"):
+            text = (ROOT / path).read_text()
+            self.assertNotIn("ANY_CHIP", text, path)
+            self.assertNotIn("runningPartitionChipId", text, path)  # one source: deviceChipId()
+
+    def test_rollback_hook_is_strong_c_linkage_and_x4c_only(self):
+        text = (ROOT / "src/platform/X4cOtaRollback.cpp").read_text()
+        self.assertIn('extern "C" bool verifyRollbackLater() { return true; }', text)
+        code = "\n".join(l for l in text.splitlines() if not l.startswith("//"))
+        self.assertTrue(code.strip().startswith("#if defined(ORBITINK_TARGET_X4C) && ORBITINK_TARGET_X4C"))
+        main = (ROOT / "src/main.cpp").read_text()
+        # setup()'s own confirmation stays the only one: pending-verify only, never on a panic boot.
+        self.assertRegex(main, r"if \(!HalSystem::isRebootFromPanic\(\)\) \{[^}]*ESP_OTA_IMG_PENDING_VERIFY")
+        self.assertEqual(main.count("esp_ota_mark_app_valid_cancel_rollback()"), 1)
 
 
 if __name__ == "__main__":

@@ -173,8 +173,15 @@ TEST(ProgressSyncRetry, TimerWakeRoutesBeforeDisplayAndButtonVerification) {
   const auto hal = source("/lib/hal/HalGPIO.cpp");
   EXPECT_NE(hal.find("wakeupCause == ESP_SLEEP_WAKEUP_TIMER"), std::string::npos);
   EXPECT_NE(hal.find("return WakeupReason::Timer;"), std::string::npos);
-  EXPECT_NE(hal.find("wakeupCause == ESP_SLEEP_WAKEUP_GPIO || wakeupCause == ESP_SLEEP_WAKEUP_EXT1"),
-            std::string::npos);
+  // The ESP-IDF cause mapping stays in HalGPIO; the decision lives in WakeupPolicy.h, whose
+  // behaviour (timer first, GPIO/EXT1 deep-sleep wakes are button wakes) test/wakeup_policy checks.
+  EXPECT_NE(hal.find("wakeupCause == ESP_SLEEP_WAKEUP_GPIO    ? Cause::Gpio"), std::string::npos);
+  EXPECT_NE(hal.find("wakeupCause == ESP_SLEEP_WAKEUP_EXT1    ? Cause::Ext1"), std::string::npos);
+  const auto policy = source("/lib/hal/WakeupPolicy.h");
+  const auto timer = policy.find("if (reset == Reset::DeepSleep && cause == Cause::Timer) return Reason::Timer;");
+  ASSERT_NE(timer, std::string::npos);
+  EXPECT_LT(timer, policy.find("usbConnected()"));
+  EXPECT_NE(policy.find("cause == Cause::Gpio || cause == Cause::Ext1"), std::string::npos);
 }
 
 TEST(ProgressSyncRetry, HeadlessTimerPathDoesNotRenderAndAlwaysTearsRadioDown) {

@@ -2,6 +2,7 @@
 #include <HalGPIO.h>
 #include <Logging.h>
 #include <PowerManager.h>
+#include <WakeupPolicy.h>
 #include <Preferences.h>
 #include <SPI.h>
 #include <Wire.h>
@@ -206,7 +207,7 @@ void HalGPIO::begin() {
 #elif defined(ORBITINK_TARGET_X4C) && ORBITINK_TARGET_X4C
   static_assert(FREEINK_DEVICE_X4CLASSIC && !FREEINK_DEVICE_X3 && !FREEINK_DEVICE_X4,
                 "x4c_zh_tw_custom must compile exactly the X4 Classic board profile");
-  // Single-board image: the profile is fixed at compile time (eight GPIO keys, no touch, no
+  // Single-board image: the profile is fixed at compile time (seven GPIO keys, no touch, no
   // frontlight). GPIO1 (power.latch0) was already asserted by BoardConfig::holdPowerRails().
   BoardConfig::selectDevice(BoardConfig::Board::XteinkX4Classic);
 #else
@@ -335,26 +336,34 @@ bool HalGPIO::isUsbConnected() const {
 }
 
 HalGPIO::WakeupReason HalGPIO::getWakeupReason() const {
+  using namespace wakeup_policy;
   const auto wakeupCause = esp_sleep_get_wakeup_cause();
   const auto resetReason = esp_reset_reason();
-
-  if (resetReason == ESP_RST_DEEPSLEEP && wakeupCause == ESP_SLEEP_WAKEUP_TIMER) {
-    return WakeupReason::Timer;
-  }
-  const bool usbConnected = isUsbConnected();
-
-  if (resetReason == ESP_RST_DEEPSLEEP &&
-      (wakeupCause == ESP_SLEEP_WAKEUP_GPIO || wakeupCause == ESP_SLEEP_WAKEUP_EXT1)) {
-    return WakeupReason::PowerButton;
-  }
-  if (wakeupCause == ESP_SLEEP_WAKEUP_UNDEFINED && resetReason == ESP_RST_POWERON && !usbConnected) {
-    return WakeupReason::PowerButton;
-  }
-  if (wakeupCause == ESP_SLEEP_WAKEUP_UNDEFINED && resetReason == ESP_RST_UNKNOWN && usbConnected) {
-    return WakeupReason::AfterFlash;
-  }
-  if (wakeupCause == ESP_SLEEP_WAKEUP_UNDEFINED && resetReason == ESP_RST_POWERON && usbConnected) {
-    return WakeupReason::AfterUSBPower;
+  const Reset reset = resetReason == ESP_RST_POWERON     ? Reset::PowerOn
+                      : resetReason == ESP_RST_DEEPSLEEP ? Reset::DeepSleep
+                      : resetReason == ESP_RST_UNKNOWN   ? Reset::Unknown
+                                                         : Reset::Other;
+  const Cause cause = wakeupCause == ESP_SLEEP_WAKEUP_UNDEFINED ? Cause::Undefined
+                      : wakeupCause == ESP_SLEEP_WAKEUP_TIMER   ? Cause::Timer
+                      : wakeupCause == ESP_SLEEP_WAKEUP_GPIO    ? Cause::Gpio
+                      : wakeupCause == ESP_SLEEP_WAKEUP_EXT1    ? Cause::Ext1
+                                                                : Cause::Other;
+#if defined(ORBITINK_TARGET_X4C) && ORBITINK_TARGET_X4C
+  constexpr bool coldBootImpliesPowerButton = false;  // see WakeupPolicy.h
+#else
+  constexpr bool coldBootImpliesPowerButton = true;  // C3 X3/X4: unchanged
+#endif
+  switch (classify(reset, cause, coldBootImpliesPowerButton, [this] { return isUsbConnected(); })) {
+    case Reason::PowerButton:
+      return WakeupReason::PowerButton;
+    case Reason::AfterFlash:
+      return WakeupReason::AfterFlash;
+    case Reason::AfterUSBPower:
+      return WakeupReason::AfterUSBPower;
+    case Reason::Timer:
+      return WakeupReason::Timer;
+    case Reason::Other:
+      break;
   }
   return WakeupReason::Other;
 }

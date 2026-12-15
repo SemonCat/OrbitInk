@@ -64,7 +64,9 @@ under the MIT License: its [env:x4c] board/PSRAM/SDMMC configuration; the board 
 lib/FirmwareUpdate/BoardTag.h/.cpp to also refuse an untagged image); the panel-controller probe
 call before display.begin(); holding the power-latch pins HIGH through deep sleep
 (crosspoint-reader#3215); releasing the SDMMC card before deep sleep; staying awake after a
-USB-powered cold boot on native-USB boards; the non-strap Down key for the recovery chord on boards
+USB-powered cold boot on native-USB boards; booting (rather than demanding a button hold) on a
+power-on reset where no power-latch button topology exists (HalGPIO::coldBootImpliesPowerButton,
+lib/hal/WakeupPolicy.h); the non-strap Down key for the recovery chord on boards
 whose Up key is GPIO0; and the USB-locked device warning text. The X4C board support itself comes
 from the second pinned submodule freeink-sdk-x4c (Free-Ink/freeink-sdk, commit
 5e94fe7480f019c89fbf691aef87523eb1b46704), Copyright (c) 2026 FreeInk, licensed under the MIT

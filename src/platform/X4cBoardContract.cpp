@@ -16,6 +16,10 @@ constexpr const BoardProfile& P = XTEINK_X4_CLASSIC;
 static_assert(FREEINK_DEVICE_X4CLASSIC && !FREEINK_DEVICE_X3 && !FREEINK_DEVICE_X4 && !FREEINK_DEVICE_X4PRO,
               "X4C image must compile exactly one board profile");
 static_assert(!FREEINK_MCU_C3 && FREEINK_MCU_S3, "X4C is an ESP32-S3 board; no C3 paths may compile");
+// main.cpp calls BoardConfig::holdPowerRails() and (via getWakeupReason) BatteryMonitor before
+// HalGPIO::begin() runs selectDevice(): both read ACTIVE, which starts as DEFAULT_DEVICE.
+static_assert(DEFAULT_DEVICE.board == Board::XteinkX4Classic,
+              "ACTIVE must already be the X4C profile before selectDevice() (GPIO1 latch, CW2017 bus)");
 #if !defined(CONFIG_IDF_TARGET_ESP32S3)
 #error "x4c_zh_tw_custom must be built for the ESP32-S3"
 #endif
@@ -48,7 +52,8 @@ static_assert(FREEINK_SD_SDMMC, "SDMMC backend compiled");
 static_assert(P.sdmmc.busWidth == 1 && P.sdmmc.clk == 41 && P.sdmmc.cmd == 42 && P.sdmmc.d0 == 40, "SDMMC pins");
 static_assert(P.sd.powerEnable == 6 && !P.sd.powerActiveHigh, "GPIO6 active-low SD power");
 
-// Eight discrete active-low keys: back9 confirm8 left5 right2 up0 down7 power3.
+// Seven discrete active-low keys (six navigation + power): back9 confirm8 left5 right2 up0 down7 power3.
+// GPIO4 is a plain input in the stock image, not a key (role pending in the SDK doc).
 static_assert(P.inputStyle == InputStyle::DigitalButtons, "GPIO buttons, not an ADC ladder");
 static_assert(P.input.back == 9 && P.input.confirm == 8 && P.input.left == 5 && P.input.right == 2 &&
                   P.input.up == 0 && P.input.down == 7 && P.input.power == 3 && !P.input.powerActiveHigh,

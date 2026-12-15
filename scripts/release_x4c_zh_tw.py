@@ -19,7 +19,8 @@ Verification (fails closed):
   * ESP32-S3 chip_id, size <= 0x640000 (fits the generic AND the X4C stock 0x7E0000 slot),
     exactly one signed identity CrossFade-OTA/<orbitink-x4c|orbitink-x4c-nightly>/x4c-zh-TW/build=N,
     exactly the board tag "x4c", no X3 identity;
-  * ELF: one strong project esp_app_desc, no C3 eFuse shim, Xtensa panic capture linked;
+  * ELF: one strong project esp_app_desc, no C3 eFuse shim, Xtensa panic capture linked, and a
+    strong verifyRollbackLater (OTA confirmation deferred to the end of setup());
   * --reproduce: a clean second build must produce a byte-identical firmware.bin.
 """
 
@@ -69,6 +70,9 @@ STOCK_LAYOUT = [
 ]
 FORBIDDEN_SYMBOLS = ("__wrap_bootloader_common_check_efuse_blk_validity",)
 REQUIRED_SYMBOLS = ("__wrap_panic_print_backtrace", "__wrap_panic_abort")
+# Strong (T) definitions that must override Arduino's weak defaults (src/platform/X4cOtaRollback.cpp):
+# without it initArduino() confirms a pending OTA image before setup() runs.
+REQUIRED_STRONG_TEXT = ("verifyRollbackLater",)
 
 
 # --------------------------------------------------------------------------- pure checks (tested)
@@ -91,6 +95,8 @@ def validate_x4c_ini(ini_text: str) -> None:
             raise ReleaseError(f"[env:{ENV_NAME}] must not set {forbidden} (rebuilds the Arduino core / inherits C3 config)")
     required = {
         "board_build.partitions = partitions_x4c.csv",
+        "pre:scripts/x4c_upload_guard.py",
+        "debug_load_mode = manual",
         "board_build.mcu = esp32s3",
         "board_build.arduino.memory_type = dio_opi",
         "board_build.flash_mode = dio",
@@ -177,6 +183,11 @@ def verify_symbols(nm_output: str) -> None:
     absent = [s for s in REQUIRED_SYMBOLS if s not in names]
     if absent:
         raise ReleaseError(f"Crash-capture hooks missing from the X4C image: {absent}")
+    for symbol in REQUIRED_STRONG_TEXT:
+        kinds = re.findall(rf"^[0-9a-f]+ ([A-Za-z]) {re.escape(symbol)}$", nm_output, re.M)
+        if kinds != ["T"]:
+            raise ReleaseError(f"{symbol} must be exactly one strong text symbol (Arduino's weak default "
+                               f"would confirm OTA images before setup()), got {kinds}")
 
 
 def artifact_basename(version: str, short_sha: str) -> str:
