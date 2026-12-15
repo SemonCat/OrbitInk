@@ -36,8 +36,9 @@
 | USB | 原生 USB Serial/JTAG（`ARDUINO_USB_MODE=1`、CDC on boot）；**不啟用 USB MSC** | |
 
 X4C 使用**第二個釘選子模組** `freeink-sdk-x4c` @
-`5e94fe7480f019c89fbf691aef87523eb1b46704`（即 CrossPoint 2.0.0 使用的 freeink-sdk
-版本），只有 X4C 環境連結它。X3 只連結原本的 `freeink-sdk`。
+`f588436f25c226d4d9e9de53ab042d1871a885ac`（即 CrossPoint 2.1.0 使用的 freeink-sdk
+版本；先前為 2.0.0 的 `5e94fe7`），只有 X4C 環境連結它。板卡腳位、分割表與電量計設定與 `5e94fe7`
+相同；面板 SPI 由 10 MHz 改為 16 MHz（SDK 預設）。X3 只連結原本的 `freeink-sdk`。
 
 ```bash
 git submodule update --init --recursive     # 兩個 SDK 與其內嵌子模組（lucide 圖示）
@@ -133,7 +134,7 @@ python3 scripts/release_x4c_zh_tw.py --pio "$(command -v pio)" --reproduce
 輸出：`dist/x4c/orbitink-x4c-zh-tw-v<版本>-<短 SHA>.tar.gz`（只含 `firmware.bin` 與
 `CHECKSUMS.sha256`）與 `dist/x4c/last-release.json`。腳本會失敗即停（fail closed）地檢查：
 
-1. 工作樹、兩個子模組皆乾淨，`freeink-sdk-x4c` 正是 `5e94fe7`，建置期間 HEAD / 設定不變；
+1. 工作樹、兩個子模組皆乾淨，`freeink-sdk-x4c` 正是 `f588436`，建置期間 HEAD / 設定不變；
 2. 映像的 ESP app descriptor 等於建置起點 HEAD 的 `git describe`（不可為 `-dirty`），
    且映像內**恰好一個** `CrossFade-HEAD:<完整 HEAD>`；
 3. ESP32-S3 chip_id（0x0009）、大小 ≤ 0x640000、恰好一個簽章身分
@@ -245,5 +246,5 @@ GPIO8/9 當前光 PWM 輸出，正好是 X4C 的確認/返回鍵——板卡標�
   `[env:x4c]` 設定、`FirmwareBoardTag` 板卡標記方案、`setup()` 中的面板偵測順序、
   深度睡眠的 GPIO1 保持（#3215）、USB 供電開機不睡眠、X4C 復原鍵改用「下」鍵、
   睡眠前 SD `shutdown()`、USB 鎖定警告內容。
-- Free-Ink/freeink-sdk `5e94fe7`（MIT）：X4C 板卡 profile、面板偵測、驅動程式與文件。
+- Free-Ink/freeink-sdk `f588436`（MIT，CrossPoint 2.1.0 釘選版本）：X4C 板卡 profile、面板偵測、驅動程式（含閱讀頁一次波形文字反鋸齒）與文件。
 - 詳見根目錄 `NOTICE`。

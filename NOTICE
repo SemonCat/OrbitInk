@@ -69,8 +69,10 @@ power-on reset where no power-latch button topology exists (HalGPIO::coldBootImp
 lib/hal/WakeupPolicy.h); the non-strap Down key for the recovery chord on boards
 whose Up key is GPIO0; and the USB-locked device warning text. The X4C board support itself comes
 from the second pinned submodule freeink-sdk-x4c (Free-Ink/freeink-sdk, commit
+f588436f25c226d4d9e9de53ab042d1871a885ac, the gitlink of CrossPoint 2.1.0; earlier builds used
 5e94fe7480f019c89fbf691aef87523eb1b46704), Copyright (c) 2026 FreeInk, licensed under the MIT
-License (see freeink-sdk-x4c/LICENSE and NOTICE). The Xtensa panic backtrace walk in
+License (see freeink-sdk-x4c/LICENSE and NOTICE). Its panel drivers provide the one-pass text
+anti-aliasing waveforms used while a book page is shown (setReaderRefresh). The Xtensa panic backtrace walk in
 lib/hal/HalSystem.cpp follows ESP-IDF components/esp_system/port/arch/xtensa/panic_arch.c
 (Apache-2.0).
 

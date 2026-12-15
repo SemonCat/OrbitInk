@@ -1,7 +1,8 @@
 // Compile-time contract for the Xteink X4 Classic (X4C) target. Built only into
 // [env:x4c_zh_tw_custom] (ORBITINK_TARGET_X4C). If the pinned SDK profile ever drifts from the
 // hardware this port was written for, the build fails here instead of shipping a firmware that
-// drives the wrong pins. Values: freeink-sdk 5e94fe7 docs/xteink-x4c-support.md and the
+// drives the wrong pins. Values: freeink-sdk f588436 (CrossPoint 2.1.0; the pins are unchanged from 5e94fe7)
+// docs/xteink-x4c-support.md and the
 // XTEINK_X4_CLASSIC profile in BoardConfig.h. None of this is a claim of verified hardware
 // behaviour; it pins what the SDK profile says.
 #if defined(ORBITINK_TARGET_X4C) && ORBITINK_TARGET_X4C

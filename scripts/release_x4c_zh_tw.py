@@ -12,7 +12,7 @@ The X3 release (scripts/release_x3_zh_tw.py, its private SDK cache and CI) is no
 env has no custom_sdkconfig, so it builds against the stock prebuilt S3 Arduino libraries directly.
 
 Verification (fails closed):
-  * tree, both submodules and the pinned X4C SDK (5e94fe7) are clean and unchanged during the build;
+  * tree, both submodules and the pinned X4C SDK (f588436) are clean and unchanged during the build;
   * the image's ESP app descriptor equals `git describe` of the build-start HEAD (never -dirty) and
     the image embeds exactly one "CrossFade-HEAD:<full HEAD>" -- the final image names the clean
     commit it was built from;
@@ -52,14 +52,14 @@ from release_x3_zh_tw import (  # noqa: E402  (pure helpers shared with the X3 r
 ENV_NAME = "x4c_zh_tw_custom"
 REPO_ROOT = Path(__file__).resolve().parent.parent
 SDK_PATH = "freeink-sdk-x4c"
-SDK_PIN = "5e94fe7480f019c89fbf691aef87523eb1b46704"  # CrossPoint 2.0.0's freeink-sdk gitlink
+SDK_PIN = "f588436f25c226d4d9e9de53ab042d1871a885ac"  # CrossPoint 2.1.0's freeink-sdk gitlink
 X3_SDK_PATH = "freeink-sdk"
 RELEASE_CAP = 0x640000   # generic partitions.csv slot: the image must fit either layout
 STOCK_SLOT = 0x7E0000    # X4C stock app0/app1 (partitions_x4c.csv)
 ESP32S3_CHIP_ID = 0x0009
 CHANNELS = ("orbitink-x4c", "orbitink-x4c-nightly")
 TARGET = "x4c-zh-TW"
-# X4C stock layout (freeink-sdk 5e94fe7 docs/xteink-x4c-support.md).
+# X4C stock layout (freeink-sdk f588436 docs/xteink-x4c-support.md, unchanged since 5e94fe7).
 STOCK_LAYOUT = [
     ("nvs", "data", "nvs", 0x9000, 0x5000),
     ("otadata", "data", "ota", 0xE000, 0x2000),
