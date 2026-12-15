@@ -521,8 +521,11 @@ TEST_F(StorageRepair, LargeSpineTocResolvesThroughTransientIndexThenFreesIt) {
     ASSERT_TRUE(book.load(true, true));
     ASSERT_EQ(book.getSpineItemsCount(), LARGE_SPINE);
     EXPECT_EQ(tocSpineIndices(book), expectedLargeSpineToc());
-    EXPECT_EQ(trackedArrayAllocs, 1u);          // built once, for the TOC pass
-    EXPECT_TRUE(liveTrackedArrays.empty());     // and released before the book stays open
+    // Two transient 16-byte-per-item arrays match the tracked size: the href index (TOC pass)
+    // and the chunked size-lookup targets of buildBookBin (CrossPoint #3733; one chunk here,
+    // 450 < 1,024). Each is built once and both are released before the book stays open.
+    EXPECT_EQ(trackedArrayAllocs, 2u);
+    EXPECT_TRUE(liveTrackedArrays.empty());
   }
   // Reopen from the cached book.bin: same mapping, no index rebuilt.
   TrackIndexAllocations track(false);
