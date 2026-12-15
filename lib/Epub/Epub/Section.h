@@ -167,13 +167,11 @@ class Section {
   // code point. Text-less pages (image/rule only) report the previous page's offset. Served from
   // the in-progress build when it has reached the page, else from the section file.
   std::optional<uint32_t> getVisibleTextOffsetForPage(uint16_t page) const;
-  // Alias requested by the clips lane (see interfaces.md).
-  std::optional<uint32_t> getPageVisibleOffset(uint16_t page) const { return getVisibleTextOffsetForPage(page); }
   // False for a page whose LUT entry is flagged text-less; nullopt when unknown.
   std::optional<bool> pageHasText(uint16_t page) const;
   // Page showing `offset`: the last page whose start <= offset (the first of equal starts, so a
   // text page wins over the image pages after it). Reads the LUT in fixed 64-entry batches.
   // nullopt when the layout has no visible-offset LUT or the offset lies past the built pages
-  // of an in-progress build (keep building) .
+  // of an in-progress build (keep building).
   std::optional<uint16_t> getPageForVisibleTextOffset(uint32_t offset) const;
 };

@@ -704,8 +704,8 @@ class BoundedXPathParagraphResolver final : public AncestryRecordingScanner {
 };
 
 // CREngine text-node model shared by the two offset resolvers, matching BookOrbit v3.11.0
-// position-converter (chapter-text-index.ts emitRun, xpointer.utils.ts), which KOReader and the
-// clips lane also use. Page caches keep RAW visible offsets; only the XPointer is in engine units:
+// position-converter (chapter-text-index.ts emitRun, xpointer.utils.ts), i.e. KOReader's units.
+// Page caches keep RAW visible offsets; only the XPointer is in engine units:
 //   - a text run is the character data between two boundaries (element edge, comment, PI, CDATA)
 //     directly inside one element;
 //   - text()[k] counts only runs that contain something other than ASCII space/tab/CR/LF;
