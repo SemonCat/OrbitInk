@@ -151,7 +151,8 @@ struct SyncStateNote {
 };
 
 SyncStateNote makeNote(const Epub& epub, const std::string& document, bool hasLocal, int spine, int page, int pages,
-                       uint64_t timestamp, bool legacy, const std::string& xpath) {
+                       uint64_t timestamp, bool legacy, const std::string& xpath,
+                       const ProgressRecord::Owner& recordedOwner) {
   SyncStateNote note;
   note.cachePath = epub.getCachePath();
   note.owner = BookOrbitSyncStateStore::currentOwner();
@@ -163,8 +164,11 @@ SyncStateNote makeNote(const Epub& epub, const std::string& document, bool hasLo
   note.local.page = static_cast<uint16_t>(page);
   note.local.pages = static_cast<uint16_t>(pages);
   note.local.xpath = xpath;
+  note.local.owner = recordedOwner;
   if (note.usable()) {
-    note.foreign = BookOrbitSyncStateStore::claimLocal(note.cachePath, note.owner, note.local) ==
+    // The account recorded with the save decides (A read offline, then switched to B before any
+    // transaction); events from older firmware fall back to the first-transaction claim.
+    note.foreign = BookOrbitSyncStateStore::ownership(note.cachePath, note.owner, note.local) ==
                    BookOrbitSyncState::ClaimDecision::Foreign;
     // Recorded before any network so an offline attempt cannot later show it as merely pending.
     if (note.foreign) note.state(BookOrbitSyncState::State::Conflict, BookOrbitSyncState::Reason::AccountChanged);
@@ -309,8 +313,9 @@ ProgressSyncRetry::Outcome synchronizeProgress(const std::string& epubPath, GfxR
   int pageCount = 0;
   uint64_t localTimestamp = 0;
   bool localLegacy = false;
+  ProgressRecord::Owner localOwner;
   bool hasLocal = EpubReaderUtils::loadProgress(epub->getCachePath(), spineIndex, pageNumber, pageCount, localTimestamp,
-                                                localLegacy);
+                                                localLegacy, localOwner);
   const auto chapterProgress = hasLocal ? ProgressSyncPosition::chapterProgress(
                                              {spineIndex, pageNumber, pageCount}, epub->getSpineItemsCount())
                                        : std::nullopt;
@@ -333,7 +338,8 @@ ProgressSyncRetry::Outcome synchronizeProgress(const std::string& epubPath, GfxR
   using BookOrbitSyncState::Reason;
   using BookOrbitSyncState::State;
   const SyncStateNote note =
-      makeNote(*epub, hash, hasLocal, spineIndex, pageNumber, pageCount, localTimestamp, localLegacy, saved.xpath);
+      makeNote(*epub, hash, hasLocal, spineIndex, pageNumber, pageCount, localTimestamp, localLegacy, saved.xpath,
+               localOwner);
   epub.reset();
   if (renderer) {
     if (auto* fcm = renderer->getFontCacheManager()) fcm->forceReleaseTransientCaches();
@@ -546,8 +552,9 @@ SyncNowResult syncNow(const std::string& epubPath, GfxRenderer& renderer, std::s
   int pageCount = 0;
   uint64_t localTimestamp = 0;
   bool localLegacy = false;
+  ProgressRecord::Owner localOwner;
   bool hasLocal = EpubReaderUtils::loadProgress(epub->getCachePath(), spineIndex, pageNumber, pageCount, localTimestamp,
-                                                localLegacy);
+                                                localLegacy, localOwner);
   const auto chapterProgress = hasLocal ? ProgressSyncPosition::chapterProgress(
                                              {spineIndex, pageNumber, pageCount}, epub->getSpineItemsCount())
                                        : std::nullopt;
@@ -566,7 +573,8 @@ SyncNowResult syncNow(const std::string& epubPath, GfxRenderer& renderer, std::s
   using BookOrbitSyncState::Reason;
   using BookOrbitSyncState::State;
   const SyncStateNote note =
-      makeNote(*epub, hash, hasLocal, spineIndex, pageNumber, pageCount, localTimestamp, localLegacy, saved.xpath);
+      makeNote(*epub, hash, hasLocal, spineIndex, pageNumber, pageCount, localTimestamp, localLegacy, saved.xpath,
+               localOwner);
   epub.reset();
   if (auto* fcm = renderer.getFontCacheManager()) fcm->forceReleaseTransientCaches();
 

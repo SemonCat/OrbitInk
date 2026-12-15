@@ -11,8 +11,10 @@ namespace EpubReaderUtils {
 
 // Persists reader progress for an EPUB to its cache directory. An unchanged old-format record is
 // kept in the 6-byte format so it remains eligible for the first valid server baseline.
+// `owner`: the BookOrbit account the reading event belongs to (ProgressRecord::Owner), stored in
+// the same atomic write. Pass the event's own owner on every re-save of that event.
 inline bool saveProgress(const Epub& epub, int spineIndex, int pageNumber, int pageCount, uint64_t timestamp = 0,
-                         bool preserveLegacy = false) {
+                         bool preserveLegacy = false, const ProgressRecord::Owner& owner = {}) {
   if (spineIndex < 0 || spineIndex > 0xFFFF || pageNumber < 0 || pageNumber > 0xFFFF || pageCount < 0 ||
       pageCount > 0xFFFF) {
     LOG_ERR("ERS", "Progress values out of range: spine=%d page=%d count=%d", spineIndex, pageNumber, pageCount);
@@ -20,7 +22,8 @@ inline bool saveProgress(const Epub& epub, int spineIndex, int pageNumber, int p
   }
   ProgressRecord::Value value{static_cast<uint16_t>(spineIndex), static_cast<uint16_t>(pageNumber),
                               static_cast<uint16_t>(pageCount), timestamp};
-  uint8_t data[ProgressRecord::TIMESTAMPED_SIZE];
+  value.owner = owner;
+  uint8_t data[ProgressRecord::OWNED_SIZE];
   const size_t dataSize = ProgressRecord::encode(value, data, preserveLegacy);
   if (!ProgressFile::writeAtomic(epub.getCachePath(), data, dataSize)) {
     return false;
@@ -34,21 +37,40 @@ inline bool saveProgress(const Epub& epub, int spineIndex, int pageNumber, int p
 // only set when the 6-byte (v2) format is present; callers should treat a
 // pageCount of 0 as "unknown" for older 4-byte saves.
 inline bool loadProgress(const std::string& cachePath, int& spineIndex, int& pageNumber, int& pageCount,
-                         uint64_t& timestamp, bool& legacy) {
+                         uint64_t& timestamp, bool& legacy, ProgressRecord::Owner& owner) {
   HalFile f;
   if (!Storage.openFileForRead("ERS", cachePath + "/progress.bin", f)) {
     return false;
   }
-  uint8_t data[ProgressRecord::TIMESTAMPED_SIZE];
+  uint8_t data[ProgressRecord::OWNED_SIZE];
+  const size_t fileSize = f.size();
   const int dataSize = f.read(data, sizeof(data));
+  if (dataSize < 0) return false;
+  const size_t got = static_cast<size_t>(dataSize);
   ProgressRecord::Value value;
-  if (!ProgressRecord::decode(data, static_cast<size_t>(dataSize), value)) return false;
+  if (got == fileSize) {
+    if (!ProgressRecord::decode(data, got, value)) return false;  // 4/6/14/31-byte records
+  } else if (got >= ProgressRecord::TIMESTAMPED_SIZE && fileSize > ProgressRecord::TIMESTAMPED_SIZE) {
+    // Short read of an owned record, or a longer file than any format: the leading position is
+    // still readable (older firmware reads exactly these 14 bytes), the owner is not.
+    if (!ProgressRecord::decode(data, ProgressRecord::TIMESTAMPED_SIZE, value)) return false;
+    value.owner.damaged = true;
+  } else {
+    return false;
+  }
   spineIndex = value.spineIndex;
   pageNumber = value.pageNumber;
   pageCount = value.pageCount;
   timestamp = value.timestamp;
   legacy = value.legacy;
+  owner = value.owner;
   return true;
+}
+
+inline bool loadProgress(const std::string& cachePath, int& spineIndex, int& pageNumber, int& pageCount,
+                         uint64_t& timestamp, bool& legacy) {
+  ProgressRecord::Owner ignoredOwner;
+  return loadProgress(cachePath, spineIndex, pageNumber, pageCount, timestamp, legacy, ignoredOwner);
 }
 
 inline bool loadProgress(const std::string& cachePath, int& spineIndex, int& pageNumber, int& pageCount,

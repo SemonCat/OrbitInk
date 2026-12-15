@@ -64,9 +64,22 @@ BookOrbitSyncState::ClaimDecision claimLocal(const std::string& cachePath, const
     BookOrbitSyncState::Record next;
     next.owner = owner;
     next.local = BookOrbitSyncState::eventIdentity(local);
-    writeRecord(path, next);  // best effort: an unpersisted claim only weakens a later check
+    // Unrecorded ownership could let a later account upload this event as its own: hold it
+    // until a claim (or a new, owner-recorded reading event) is durable.
+    if (!writeRecord(path, next)) return ClaimDecision::Foreign;
   }
   return decision;
+}
+
+BookOrbitSyncState::ClaimDecision ownership(const std::string& cachePath, const std::string& owner,
+                                            const BookOrbitSyncState::LocalSnapshot& local) {
+  // Damaged/unreadable owner bytes: no account may upload this event (no claim is written either).
+  if (local.has && local.owner.damaged) return BookOrbitSyncState::ClaimDecision::Foreign;
+  if (local.has && BookOrbitSyncState::hasRecordedOwner(local)) {
+    return isHexId(owner, 32) ? BookOrbitSyncState::recordedOwnership(local, owner)
+                              : BookOrbitSyncState::ClaimDecision::Own;
+  }
+  return claimLocal(cachePath, owner, local);
 }
 
 bool load(const std::string& cachePath, const std::string& owner, const std::string& document,
@@ -89,7 +102,7 @@ BookOrbitSyncState::LocalSnapshot readLocal(const std::string& cachePath) {
   int spine = 0, page = 0, pages = 0;
   uint64_t timestamp = 0;
   bool legacy = false;
-  if (!EpubReaderUtils::loadProgress(cachePath, spine, page, pages, timestamp, legacy)) return local;
+  if (!EpubReaderUtils::loadProgress(cachePath, spine, page, pages, timestamp, legacy, local.owner)) return local;
   local.has = true;
   local.timestamp = timestamp;
   local.legacy = legacy;

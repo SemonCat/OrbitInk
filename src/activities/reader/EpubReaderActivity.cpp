@@ -46,6 +46,7 @@
 #include "activities/settings/TextSettingsActivity.h"
 #include "components/UITheme.h"
 #include "fontIds.h"
+#include "util/BookOrbitSyncStateStore.h"
 #include "util/BookmarkUtil.h"
 #include "util/KOReaderAutoSync.h"
 #include "util/ProgressSyncDeferred.h"
@@ -258,7 +259,8 @@ void EpubReaderActivity::onEnter() {
 
   const bool hadSavedProgress = EpubReaderUtils::loadProgress(epub->getCachePath(), currentSpineIndex,
                                                               nextPageNumber, cachedChapterTotalPageCount,
-                                                              progressEventTimestamp, progressIsLegacy);
+                                                              progressEventTimestamp, progressIsLegacy,
+                                        progressEventOwner);
   if (hadSavedProgress) {
     cachedSpineIndex = currentSpineIndex;
     LOG_DBG("ERS", "Loaded cache: %d, %d", currentSpineIndex, nextPageNumber);
@@ -566,7 +568,8 @@ void EpubReaderActivity::loop() {
       const bool applied = ProgressSyncDeferred::applyForBook(epub->getPath(), renderer);
       if ((applied || !ProgressSyncDeferred::pendingForBook(epub->getPath(), pending)) &&
           EpubReaderUtils::loadProgress(epub->getCachePath(), currentSpineIndex, nextPageNumber,
-                                        cachedChapterTotalPageCount, progressEventTimestamp, progressIsLegacy)) {
+                                        cachedChapterTotalPageCount, progressEventTimestamp, progressIsLegacy,
+                                        progressEventOwner)) {
         remotePositionPending = false;
         pageDwell.pageShown(static_cast<uint32_t>(millis()));
         section.reset();
@@ -1864,11 +1867,13 @@ bool EpubReaderActivity::applyDeferredReposition() {
 
 bool EpubReaderActivity::saveProgress(int spineIndex, int currentPage, int pageCount) {
   return EpubReaderUtils::saveProgress(*epub, spineIndex, currentPage, pageCount, progressEventTimestamp,
-                                       progressIsLegacy);
+                                       progressIsLegacy, progressEventOwner);
 }
 
 void EpubReaderActivity::markReadingPositionChanged() {
   progressIsLegacy = false;
+  // Bound now, offline and before any sync gate: the account configured while this was read.
+  progressEventOwner = BookOrbitSyncStateStore::currentEventOwner();
   uint64_t timestamp = 0;
   if (!halClock.getEpochSeconds(timestamp)) timestamp = 0;
   progressEventTimestamp = ReadingPositionPolicy::timestampAfterChange(progressEventTimestamp, timestamp);

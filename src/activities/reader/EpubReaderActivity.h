@@ -1,4 +1,5 @@
 #pragma once
+#include <ProgressRecord.h>
 #include <BookOrbitSessionClock.h>
 #include <BookOrbitStatsQueue.h>
 #include <Epub.h>
@@ -203,6 +204,8 @@ class EpubReaderActivity final : public Activity {
   // time deliberately sets it to unknown (0) rather than making the old position look newest.
   uint64_t progressEventTimestamp = 0;
   bool progressIsLegacy = false;
+  // BookOrbit account the current reading event belongs to; re-saves of the same event keep it.
+  ProgressRecord::Owner progressEventOwner;
   bool readingNavigationPending = false;
 
   void renderContents(std::unique_ptr<Page> page, int orientedMarginTop, int orientedMarginRight,

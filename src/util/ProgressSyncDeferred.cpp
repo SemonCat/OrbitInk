@@ -267,8 +267,12 @@ bool applyForBook(const std::string& path, GfxRenderer& renderer) {
     // preserving the same timestamp prevents a local push/pull oscillation on the next GET.
   }
 
+  // The applied position is the fetching account's record: save it with that account, so it is
+  // never mistaken for another account's reading (BookOrbit only; KOReader records no owner).
+  const ProgressRecord::Owner owner =
+      deferred.provider == 2 ? BookOrbitSyncState::ownerFromHex(deferred.owner) : ProgressRecord::Owner{};
   if (!EpubReaderUtils::saveProgress(*epub, mapped->spineIndex, mapped->pageNumber, mapped->totalPages,
-                                     deferred.timestamp)) {
+                                     deferred.timestamp, /*preserveLegacy=*/false, owner)) {
     LOG_ERR("SyncDef", "Failed to save deferred remote progress");
     return false;
   }

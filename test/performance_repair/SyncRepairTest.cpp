@@ -41,6 +41,7 @@ class SyncRepair : public testing::Test {
     KOReaderDocumentId::reads = 0;
     KOReaderDocumentId::identity = std::string(32, 'a');
     g_testBookOrbitOwner = std::string(32, 'c');  // the configured BookOrbit account
+    EpubReaderUtils::owner = {};
     EpubReaderUtils::haveProgress = false;
     EpubReaderUtils::saveWorks = true;
     EpubReaderUtils::saves = 0;
@@ -657,4 +658,13 @@ TEST(SyncReaderContract, ForeignLocalEventsAreHeldBeforeEveryBookOrbitUpload) {
     EXPECT_NE(body.find("!note.foreign"), std::string::npos) << fn;  // reset-advance push gated too
     EXPECT_NE(body.find("remoteCandidate.owner = note.owner"), std::string::npos) << fn;
   }
+}
+
+TEST_F(SyncRepair, PulledProgressIsSavedAsTheFetchingAccountsEventWithItsOriginTime) {
+  GfxRenderer renderer;
+  const auto candidate = remote(true);  // fetched by the configured account 'c'
+  ASSERT_TRUE(ProgressSyncDeferred::stage(candidate));
+  ASSERT_TRUE(ProgressSyncDeferred::applyForBook("/book.epub", renderer));
+  EXPECT_EQ(EpubReaderUtils::timestamp, candidate.timestamp);  // server origin time, never restamped
+  EXPECT_EQ(BookOrbitSyncState::ownerHexOf(EpubReaderUtils::owner), std::string(32, 'c'));
 }

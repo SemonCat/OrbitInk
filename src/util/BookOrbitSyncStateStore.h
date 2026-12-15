@@ -20,9 +20,17 @@ BookOrbitSyncState::LocalSnapshot readLocal(const std::string& cachePath);
 // Claim the book's current local reading event for `owner` (see BookOrbitSyncState::claimFor).
 // Persisted at <epub cache>/bosync_claim.json; written only when the event changes. Foreign means
 // the event belongs to another account and must not be pushed with this account's credentials.
-// An unreadable claim file counts as absent; an invalid owner never claims (returns Own).
+// An unreadable claim file counts as absent; an invalid owner never claims (returns Own); a claim
+// that cannot be written returns Foreign (conservative: no upload of unattributed events).
 BookOrbitSyncState::ClaimDecision claimLocal(const std::string& cachePath, const std::string& owner,
                                              const BookOrbitSyncState::LocalSnapshot& local);
+// Owner of the local event: the account recorded with it in progress.bin when there is one
+// (no SD write), otherwise claimLocal(). A claim that cannot be persisted returns Foreign.
+BookOrbitSyncState::ClaimDecision ownership(const std::string& cachePath, const std::string& owner,
+                                            const BookOrbitSyncState::LocalSnapshot& local);
+// Account to record with a genuine reading event saved now (firmware only): the configured
+// account's fingerprint, or "no account" when none is configured.
+ProgressRecord::Owner currentEventOwner();
 // State to display for this book now.
 BookOrbitSyncState::State current(const std::string& cachePath, const std::string& document);
 }  // namespace BookOrbitSyncStateStore

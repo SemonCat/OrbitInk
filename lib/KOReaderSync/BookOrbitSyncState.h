@@ -3,6 +3,8 @@
 #include <cstdint>
 #include <string>
 
+#include "ProgressRecord.h"
+
 // Per-book, per-account BookOrbit progress sync state shown on the manual sync screen:
 //   Local    - progress exists only on this device (never synced for this account)
 //   Pending  - a local change, offline retry, or a newer remote awaiting layout is outstanding
@@ -34,7 +36,43 @@ struct LocalSnapshot {
   uint16_t page = 0;
   uint16_t pages = 0;
   std::string xpath;
+  // Account recorded with the event in progress.bin (ProgressRecord::Owner); not part of the
+  // event identity, and never serialized into sync state records.
+  ProgressRecord::Owner owner;
 };
+
+// Lower-case hex of a recorded owner; empty for "unknown" and for "no account configured".
+inline std::string ownerHexOf(const ProgressRecord::Owner& owner) {
+  if (!owner.known || owner.none()) return {};
+  static constexpr char kHex[] = "0123456789abcdef";
+  std::string hex;
+  hex.reserve(ProgressRecord::OWNER_BYTES * 2);
+  for (const uint8_t b : owner.bytes) {
+    hex.push_back(kHex[b >> 4]);
+    hex.push_back(kHex[b & 0x0F]);
+  }
+  return hex;
+}
+
+inline ProgressRecord::Owner ownerFromHex(const std::string& hex) {
+  ProgressRecord::Owner owner;
+  owner.known = true;  // an empty/invalid id records "no account" rather than "unknown"
+  if (hex.size() != ProgressRecord::OWNER_BYTES * 2) return owner;
+  const auto nibble = [](char c) -> int {
+    if (c >= '0' && c <= '9') return c - '0';
+    if (c >= 'a' && c <= 'f') return c - 'a' + 10;
+    return -1;
+  };
+  ProgressRecord::Owner parsed;
+  parsed.known = true;
+  for (size_t i = 0; i < ProgressRecord::OWNER_BYTES; ++i) {
+    const int hi = nibble(hex[2 * i]);
+    const int lo = nibble(hex[2 * i + 1]);
+    if (hi < 0 || lo < 0) return owner;
+    parsed.bytes[i] = static_cast<uint8_t>((hi << 4) | lo);
+  }
+  return parsed;
+}
 
 struct Record {
   std::string owner;     // BookOrbitOwnerId hex of the account this record belongs to
@@ -132,7 +170,15 @@ enum class ClaimDecision : uint8_t { Take, Own, Foreign };
 inline LocalSnapshot eventIdentity(const LocalSnapshot& local) {
   LocalSnapshot id = local;
   id.xpath.clear();  // the anchor is derived and may be recomputed; the event is time + page
+  id.owner = {};
   return id;
+}
+
+// An event saved by this firmware records its account in progress.bin: that decides directly.
+// Events without one (saved by older firmware, or with no account configured) need the claim.
+inline bool hasRecordedOwner(const LocalSnapshot& local) { return !ownerHexOf(local.owner).empty(); }
+inline ClaimDecision recordedOwnership(const LocalSnapshot& local, const std::string& owner) {
+  return ownerHexOf(local.owner) == owner ? ClaimDecision::Own : ClaimDecision::Foreign;
 }
 
 inline ClaimDecision claimFor(const Record* claim, const std::string& owner, const LocalSnapshot& local) {
