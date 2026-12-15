@@ -263,6 +263,7 @@ void EpubReaderActivity::onEnter() {
                                                               nextPageNumber, cachedChapterTotalPageCount,
                                                               progressEventTimestamp, progressIsLegacy,
                                         progressEventOwner);
+  positionEstablished = hadSavedProgress;
   if (hadSavedProgress) {
     cachedSpineIndex = currentSpineIndex;
     LOG_DBG("ERS", "Loaded cache: %d, %d", currentSpineIndex, nextPageNumber);
@@ -276,7 +277,9 @@ void EpubReaderActivity::onEnter() {
       LOG_DBG("ERS", "Opened for first time, navigating to text reference at index %d", textSpineIndex);
     }
   }
-  if (!hadSavedProgress) readingNavigationPending = true;
+  // No saved position: the page picked here is NOT a navigation. Nothing is stamped or saved until
+  // the user navigates (ReadingPositionPolicy), so a skipped, failed or offline open sync never
+  // turns "opened, no page turned" into a newer local event over another device's progress.
   if (const auto target = ProgressSyncDeferred::readerSpine(epub)) {
     currentSpineIndex = *target;
     nextPageNumber = 0;
@@ -575,6 +578,7 @@ void EpubReaderActivity::loop() {
           EpubReaderUtils::loadProgress(epub->getCachePath(), currentSpineIndex, nextPageNumber,
                                         cachedChapterTotalPageCount, progressEventTimestamp, progressIsLegacy,
                                         progressEventOwner)) {
+        positionEstablished = true;
         remotePositionPending = false;
         pageDwell.pageShown(static_cast<uint32_t>(millis()));
         section.reset();
@@ -1798,12 +1802,18 @@ void EpubReaderActivity::render(RenderLock&& lock) {
     lastObservedPageCount = estimatedPageCount;
     // Footnote navigation is not real reading progress -- see flushPendingProgress()'s
     // footnote-exit handling, which persists the pre-footnote origin instead.
-    if (ReadingPositionPolicy::shouldStamp(logicalPositionChanged, readingNavigationPending, footnoteDepth != 0)) {
+    if (ReadingPositionPolicy::shouldStamp(logicalPositionChanged, readingNavigationPending, footnoteDepth != 0,
+                                           positionEstablished)) {
       markReadingPositionChanged();
     }
     if (footnoteDepth == 0) {
       progressDebounce.notePositionChanged(millis());
     }
+  } else if (!positionEstablished &&
+             ReadingPositionPolicy::shouldStamp(false, readingNavigationPending, footnoteDepth != 0, false)) {
+    // First position of this book chosen on the page already shown ("go to start"): an event.
+    markReadingPositionChanged();
+    progressDebounce.notePositionChanged(millis());
   }
   if (footnoteDepth == 0) readingNavigationPending = false;
   if (footnoteDepth == 0 && progressDebounce.isFlushDue(millis())) {
@@ -1871,11 +1881,14 @@ bool EpubReaderActivity::applyDeferredReposition() {
 }
 
 bool EpubReaderActivity::saveProgress(int spineIndex, int currentPage, int pageCount) {
+  // No position yet (first open, nothing navigated): nothing to keep, and nothing is lost.
+  if (!ReadingPositionPolicy::mayPersist(positionEstablished)) return true;
   return EpubReaderUtils::saveProgress(*epub, spineIndex, currentPage, pageCount, progressEventTimestamp,
                                        progressIsLegacy, progressEventOwner);
 }
 
 void EpubReaderActivity::markReadingPositionChanged() {
+  positionEstablished = true;  // a deliberate navigation chose this position
   progressIsLegacy = false;
   // Bound now, offline and before any sync gate: the account configured while this was read.
   progressEventOwner = BookOrbitSyncStateStore::currentEventOwner();

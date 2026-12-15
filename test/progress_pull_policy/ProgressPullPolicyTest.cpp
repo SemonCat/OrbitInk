@@ -210,6 +210,22 @@ TEST(ReadingPositionPolicyTest, OnlyActualReaderNavigationMintsAnEvent) {
       << "forward/backward page turns and confirmed percent/chapter/bookmark seeks are events";
 }
 
+// Stock 3.11 S2 (fresh device B opens A's book with no page turn): the first render of a book with
+// no saved position is not a navigation, mints no event and is not persisted; a deliberate
+// navigation is, even onto the page already shown ("go to start" on a first open).
+TEST(ReadingPositionPolicyTest, AFirstOpenWithoutNavigationIsNeitherStampedNorPersisted) {
+  using ReadingPositionPolicy::mayPersist;
+  using ReadingPositionPolicy::shouldStamp;
+  EXPECT_FALSE(shouldStamp(/*changed=*/true, /*navigation=*/false, /*footnote=*/false, /*established=*/false))
+      << "the reader picking page 0 / the text reference by itself";
+  EXPECT_FALSE(mayPersist(/*established=*/false)) << "no progress.bin on exit, sleep, reflow or cache clear";
+  EXPECT_TRUE(shouldStamp(true, true, false, false)) << "a page turn on the first open";
+  EXPECT_TRUE(shouldStamp(false, true, false, false)) << "explicit go-to-start onto the page shown";
+  EXPECT_FALSE(shouldStamp(false, true, true, false)) << "footnotes are never reading events";
+  EXPECT_FALSE(shouldStamp(false, true, false, true)) << "with a position, a no-op seek stays a no-op";
+  EXPECT_TRUE(mayPersist(true));
+}
+
 TEST(ReadingPositionPolicyTest, EqualSecondIsValidButBackwardOrInvalidClockBecomesUnknown) {
   EXPECT_EQ(ReadingPositionPolicy::timestampAfterChange(T1, T2), T2);
   EXPECT_EQ(ReadingPositionPolicy::timestampAfterChange(T1, T1), T1);

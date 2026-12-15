@@ -137,6 +137,11 @@ class ActivityManager {
   // path is bidirectional.
   // skipInitialRender: X3 Quick Resume only -- see EpubReaderActivity::onEnter(). Passed through
   // to EpubReaderActivity; ignored for TXT/XTC/BMP.
+  // The open sync (deferred apply + BookOrbitAutoSync::syncOnOpen, all battery/Wi-Fi/BLE guards
+  // inside) runs before the pending reader enters. For a reader+sync silent restart that RETURNED
+  // instead of rebooting (the simulator; on a device ESP.restart() never returns and boot runs the
+  // same open sync): exactly the sync the reboot would have run, once.
+  void syncBeforeEnteringReader(const std::string& path);
   void goToReader(std::string path, bool allowFastInitialRefresh = false, bool checkRemoteProgress = false,
                   bool skipInitialRender = false);
   void goToSleep(const SleepScreenPolicy& policy);

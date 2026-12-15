@@ -207,6 +207,9 @@ class EpubReaderActivity final : public Activity {
   // BookOrbit account the current reading event belongs to; re-saves of the same event keep it.
   ProgressRecord::Owner progressEventOwner;
   bool readingNavigationPending = false;
+  // This book has a position on this device: loaded from progress.bin, applied from a remote, or
+  // set by a deliberate navigation this session (ReadingPositionPolicy::mayPersist).
+  bool positionEstablished = false;
 
   void renderContents(std::unique_ptr<Page> page, int orientedMarginTop, int orientedMarginRight,
                       int orientedMarginBottom, int orientedMarginLeft, const RenderLock& lock);

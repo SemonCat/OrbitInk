@@ -997,3 +997,35 @@ TEST(SyncRepairSource, LibraryReplacementGuardsCountTheResetMarkerAndTheStagedRe
     EXPECT_GT(probes, 0u) << caller;
   }
 }
+
+// Stock 3.11 S2: the reader never sets a navigation for a book without saved progress, every
+// reader save goes through the persist gate, and a returning reader+sync restart (simulator) runs
+// the boot's open sync before the reader enters -- only when no reboot happened.
+TEST(SyncRepairSource, FirstOpenIsNotAnEventAndTheReturningRestartRunsTheOpenSync) {
+  const auto read = [](const char* path) {
+    std::ifstream file(std::string(REPO_ROOT) + path);
+    std::stringstream buffer;
+    buffer << file.rdbuf();
+    return buffer.str();
+  };
+  const std::string reader = read("/src/activities/reader/EpubReaderActivity.cpp");
+  EXPECT_EQ(reader.find("if (!hadSavedProgress) readingNavigationPending = true;"), std::string::npos);
+  const size_t save = reader.find("bool EpubReaderActivity::saveProgress(int spineIndex, int currentPage, int pageCount) {");
+  ASSERT_NE(save, std::string::npos);
+  const std::string body = reader.substr(save, reader.find("\n}\n", save) - save);
+  EXPECT_LT(body.find("mayPersist(positionEstablished)"), body.find("EpubReaderUtils::saveProgress("));
+  size_t writers = 0;
+  for (size_t at = reader.find("EpubReaderUtils::saveProgress("); at != std::string::npos;
+       at = reader.find("EpubReaderUtils::saveProgress(", at + 1)) {
+    ++writers;
+  }
+  EXPECT_EQ(writers, 1u) << "a second direct progress.bin writer in the reader would bypass the gate";
+  const std::string main = read("/src/main.cpp");
+  const size_t restart = main.find("void silentRestartToReaderWithSync() {");
+  ASSERT_NE(restart, std::string::npos);
+  const std::string fn = main.substr(restart, main.find("\n}\n", restart) - restart);
+  EXPECT_LT(fn.find("silentRestartTo(SILENT_REBOOT_TARGET_READER_OPEN_SYNC"), fn.find("syncBeforeEnteringReader"));
+  EXPECT_NE(fn.find("if (!deepSleepInProgress)"), std::string::npos);
+  const std::string am = read("/src/activities/ActivityManager.cpp");
+  EXPECT_LT(am.find("if (!pendingReaderSyncPath.empty()) {"), am.find("currentActivity->onEnter();\n\n      // onEnter may request"));
+}

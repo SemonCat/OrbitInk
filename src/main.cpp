@@ -212,7 +212,18 @@ static void silentRestartTo(const uint32_t target, const char* label) {
   ESP.restart();
 }
 
-void silentRestartToReaderWithSync() { silentRestartTo(SILENT_REBOOT_TARGET_READER_OPEN_SYNC, "reader+sync"); }
+void silentRestartToReaderWithSync() {
+  silentRestartTo(SILENT_REBOOT_TARGET_READER_OPEN_SYNC, "reader+sync");
+  // Reached only when no reboot happened: a deep sleep is in progress (sleep wins, nothing to do)
+  // or ESP.restart() returned (the host simulator). The boot path would have opened the reader
+  // with the open sync (setup(): goToReader(..., checkRemoteProgress=true)); run that same sync
+  // before the already-queued reader enters, so the simulator matches the device. A device that
+  // reboots never gets here, so it never syncs twice.
+  if (!deepSleepInProgress) {
+    silentRebootMagic = 0;  // no boot consumed it
+    activityManager.syncBeforeEnteringReader(APP_STATE.openEpubPath);
+  }
+}
 void silentRestartToHomeLibrary() { silentRestartTo(SILENT_REBOOT_TARGET_HOME_LIBRARY, "home-library"); }
 
 void waitForPowerRelease() {

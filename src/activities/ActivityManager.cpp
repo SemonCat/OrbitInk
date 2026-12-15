@@ -302,6 +302,11 @@ void ActivityManager::goToReader(std::string path, const bool allowFastInitialRe
                                                    skipInitialRender && !appliedDeferred));
 }
 
+void ActivityManager::syncBeforeEnteringReader(const std::string& path) {
+  if (path.empty() || !pendingActivity || !pendingActivity->isReaderActivity()) return;
+  pendingReaderSyncPath = path;  // consumed in loop() after the old activity's onExit()
+}
+
 void ActivityManager::goToSleep(const SleepScreenPolicy& policy) {
   replaceActivity(std::make_unique<SleepActivity>(renderer, mappedInput, policy));
   loop();  // Important: sleep screen must be rendered immediately, the caller will go to sleep right after this returns
