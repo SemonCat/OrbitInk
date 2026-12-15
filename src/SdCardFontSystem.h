@@ -51,8 +51,20 @@ class SdCardFontSystem {
   void refreshIfDirty() {
     if (registryDirty_.exchange(false, std::memory_order_acquire)) {
       registry_.discover();
+      ++discoveries_;
     }
   }
+
+  // ---- UI font (CrossPoint 2.1 Display -> UI font; policy in util/UiFontPolicy.h) ----------------
+  // Applies `familyName` ("" = default) as the UI font now, then tops up any UI role still without
+  // a CJK font with the embedded font. True when the request is served; false leaves the default
+  // UI fonts in place (the caller restores the previous choice and says so). Caller holds the
+  // RenderLock when a render task exists. Does not change or save SETTINGS.
+  bool applyUiFont(GfxRenderer& renderer, const char* familyName);
+  // Name of the family rendering the UI font right now; "" = default.
+  const char* activeUiFontName() const { return activeUiFontName_; }
+  // Listed in the UI-font picker (every UI size as .cpfont/embedded, or a vector file on X4C).
+  static bool offersUiFont(const SdCardFontFamilyInfo& family);
 
  private:
   // Load the active SD family at the built-in UI point sizes and register each
@@ -62,6 +74,21 @@ class SdCardFontSystem {
   // loaded are reused).
   void setupUiFallbacks(GfxRenderer& renderer);
   void ensureLoadedImpl(GfxRenderer& renderer);
+  // UI font: SETTINGS.uiFontFamilyName applied after every reader-font change (begin/ensureLoaded).
+  bool applyUiFontImpl(GfxRenderer& renderer, const char* familyName);
+  bool loadUiFamily(const SdCardFontFamilyInfo& family, GfxRenderer& renderer);
+  void unloadUiFont(GfxRenderer& renderer);
+  void mapUiFont(GfxRenderer& renderer) const;
+  // A separate family loaded for the UI roles only; never the reader family (same ids would collide).
+  SdCardFontManager uiManager_;
+  bool uiOwnsFallbacks_ = false;
+  bool uiWantsOwn_ = false;  // set by noteUiFontIntent() for the reader load that follows it
+  void noteUiFontIntent();
+  std::string uiFamily_;
+  uint32_t uiDiscovery_ = 0;
+  int uiRoleIds_[3] = {};
+  char activeUiFontName_[32] = "";
+  uint32_t discoveries_ = 0;  // registry_.discover() count, so a rescanned card reloads the UI font
   // manager_.loadFamily(), plus, in embedded-font images only: a legacy zh-TW family whose file at
   // this size does not load (corrupt, truncated) is read through the embedded family at the same
   // size. Nothing on the card is changed and the setting keeps its name, so the files win again as
@@ -89,6 +116,10 @@ class SdCardFontSystem {
   // UI-size TTF faces for a vector-only family (sharing vectorSource_), with their renderer ids.
   std::vector<std::unique_ptr<TtfEpdFont>> vectorUiFonts_;
   std::vector<int> vectorUiIds_;
+  // UI font from a vector-only family: its own source and faces, apart from the reader's.
+  std::unique_ptr<VectorFontSource> uiVectorSource_;
+  std::vector<std::unique_ptr<TtfEpdFont>> uiVectorFaces_;
+  std::vector<int> uiVectorIds_;
 #endif
 
   SdCardFontRegistry registry_;

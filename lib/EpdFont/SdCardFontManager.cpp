@@ -185,6 +185,38 @@ void SdCardFontManager::unloadAll(GfxRenderer& renderer) {
   loadedPointSize_ = 0;
 }
 
+void SdCardFontManager::unloadOwn(GfxRenderer& renderer) {
+  for (auto& lf : loaded_) {
+    renderer.removeFont(lf.fontId);  // its font-map entry and its SD-font registration only
+    destroy(lf);
+  }
+  loaded_.clear();
+  loadedFamilyName_.clear();
+  loadedPointSize_ = 0;
+}
+
+void SdCardFontManager::unloadExtras(GfxRenderer& renderer) {
+  if (loaded_.size() <= 1) return;
+  for (size_t i = 1; i < loaded_.size(); ++i) {
+    renderer.removeFont(loaded_[i].fontId);
+    destroy(loaded_[i]);
+  }
+  loaded_.resize(1);
+}
+
+void SdCardFontManager::reregister(GfxRenderer& renderer) const {
+  for (const auto& lf : loaded_) {
+    if (lf.font != nullptr) renderer.registerSdCardFont(lf.fontId, lf.font);
+  }
+}
+
+std::vector<int> SdCardFontManager::fontIds() const {
+  std::vector<int> ids;
+  ids.reserve(loaded_.size());
+  for (const auto& lf : loaded_) ids.push_back(lf.fontId);
+  return ids;
+}
+
 int SdCardFontManager::getFontId(const std::string& familyName) const {
   if (familyName != loadedFamilyName_ || loaded_.empty()) return 0;
   return loaded_.front().fontId;

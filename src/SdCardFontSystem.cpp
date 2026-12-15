@@ -1,5 +1,6 @@
 #include "SdCardFontSystem.h"
 
+#include <Arduino.h>
 #include <EmbeddedEpdFont.h>
 #include <EmbeddedFontAsset.h>
 #include <GfxRenderer.h>
@@ -14,6 +15,7 @@
 #include "ReaderFontSizes.h"
 #include "components/UITheme.h"
 #include "fontIds.h"
+#include "util/UiFontPolicy.h"
 
 #if CROSSPOINT_VECTOR_FONTS
 #include <TtfEpdFont.h>
@@ -148,6 +150,8 @@ static_assert(sizeof(CustomZhTwProfile::EMBEDDED_FONT_FAMILY) == sizeof(embedded
 
 void SdCardFontSystem::begin(GfxRenderer& renderer) {
   registry_.discover();
+  ++discoveries_;
+  noteUiFontIntent();
 
   // Register this system as the SD font ID resolver in settings.
   // Uses a static trampoline since CrossPointSettings stores a plain function pointer.
@@ -342,13 +346,26 @@ void SdCardFontSystem::begin(GfxRenderer& renderer) {
   }
 #endif
 
+  // The saved UI font, after the reader font it may share (an absent or failing one leaves the
+  // default UI fonts; the name is kept for when the card has it again).
+  applyUiFontImpl(renderer, SETTINGS.uiFontFamilyName);
   ensureEmbeddedUiFallbacks(renderer);
   LOG_DBG("SDFS", "SD font system ready (%d families discovered)", registry_.getFamilyCount());
 }
 
 void SdCardFontSystem::ensureLoaded(GfxRenderer& renderer) {
+  noteUiFontIntent();
   ensureLoadedImpl(renderer);
+  // A reader change unloads with SdCardFontManager::unloadAll(), which clears the fallback map and
+  // every SD-font registration: the UI font is re-registered and re-mapped (or reloaded) here.
+  applyUiFontImpl(renderer, SETTINGS.uiFontFamilyName);
   ensureEmbeddedUiFallbacks(renderer);
+}
+
+bool SdCardFontSystem::applyUiFont(GfxRenderer& renderer, const char* familyName) {
+  const bool served = applyUiFontImpl(renderer, familyName != nullptr ? familyName : "");
+  ensureEmbeddedUiFallbacks(renderer);
+  return served;
 }
 
 void SdCardFontSystem::ensureLoadedImpl(GfxRenderer& renderer) {
@@ -360,6 +377,7 @@ void SdCardFontSystem::ensureLoadedImpl(GfxRenderer& renderer) {
   if (registryWasDirty) {
     LOG_DBG("SDFS", "Registry dirty — re-discovering fonts");
     registry_.discover();
+    ++discoveries_;
   }
 
   const char* wantedFamily = SETTINGS.sdFontFamilyName;
@@ -502,6 +520,9 @@ bool SdCardFontSystem::loadReaderFamily(const SdCardFontFamilyInfo& family, GfxR
 }
 
 void SdCardFontSystem::setupUiFallbacks(GfxRenderer& renderer) {
+  // A separately chosen UI font owns (or is about to own) the UI roles: the reader family's UI
+  // sizes would be dead RAM -- on the X3 a third resident 14pt interval table.
+  if (uiOwnsFallbacks_ || uiWantsOwn_) return;
   const std::string& loadedName = manager_.currentFamilyName();
   if (loadedName.empty()) return;  // no SD family loaded — nothing to fall back to
 
@@ -595,6 +616,7 @@ bool SdCardFontSystem::loadVectorFamily(const SdCardFontFamilyInfo& family, GfxR
 }
 
 void SdCardFontSystem::setupVectorUiFallbacks(const SdCardFontFamilyInfo& family, GfxRenderer& renderer) {
+  if (uiOwnsFallbacks_ || uiWantsOwn_) return;  // see setupUiFallbacks()
   const auto it = renderer.getFontMap().find(vectorFontId_);
   if (it == renderer.getFontMap().end()) return;
   static constexpr uint32_t kCjkProbes[] = {0x4E00, 0x3042, 0x30A2, 0xAC00};
@@ -692,4 +714,182 @@ void SdCardFontSystem::ensureEmbeddedUiFallbacks(GfxRenderer& renderer) {
     for (const auto& ui : kUiFontSizes) used = used || renderer.fallbackFontFor(ui.fontId) == embeddedUiIds_[i];
     if (!used) embeddedUi_[i]->releaseCache();
   }
+}
+
+// ---- UI font (CrossPoint 2.1.0 "UI font", adapted; see util/UiFontPolicy.h) ----------------------
+
+namespace {
+// One representative codepoint per CJK script, as setupUiFallbacks() probes: the renderer redirects
+// only CJK strings to a UI fallback (GfxRenderer::resolveTextFontId), so a family without any of
+// these could never show.
+constexpr uint32_t kUiFontProbes[] = {0x4E00, 0x3042, 0x30A2, 0xAC00};
+}  // namespace
+
+bool SdCardFontSystem::offersUiFont(const SdCardFontFamilyInfo& family) {
+  ui_font::FamilyFacts facts;
+  facts.hasEveryUiSize = true;
+  for (const auto& ui : kUiFontSizes) facts.hasEveryUiSize = facts.hasEveryUiSize && family.findFile(ui.pointSize);
+  facts.hasVector = family.hasVector();
+  return ui_font::offered(facts, CROSSPOINT_VECTOR_FONTS != 0);
+}
+
+void SdCardFontSystem::mapUiFont(GfxRenderer& renderer) const {
+  uiManager_.reregister(renderer);
+  for (size_t i = 0; i < std::size(kUiFontSizes); ++i) {
+    if (uiRoleIds_[i] != 0) renderer.setFallbackFont(kUiFontSizes[i].fontId, uiRoleIds_[i]);
+  }
+}
+
+void SdCardFontSystem::unloadUiFont(GfxRenderer& renderer) {
+  for (size_t i = 0; i < std::size(kUiFontSizes); ++i) {
+    // Only mappings that point at our fonts; 0 reads as "no fallback" (GfxRenderer::fallbackFontFor),
+    // so ensureEmbeddedUiFallbacks() fills the role again.
+    if (uiRoleIds_[i] != 0 && renderer.fallbackFontFor(kUiFontSizes[i].fontId) == uiRoleIds_[i]) {
+      renderer.setFallbackFont(kUiFontSizes[i].fontId, 0);
+    }
+    uiRoleIds_[i] = 0;
+  }
+  uiManager_.unloadOwn(renderer);
+#if CROSSPOINT_VECTOR_FONTS
+  for (const int id : uiVectorIds_) renderer.removeFont(id);
+  uiVectorIds_.clear();
+  uiVectorFaces_.clear();
+  uiVectorSource_.reset();  // after the faces that read it
+#endif
+  uiOwnsFallbacks_ = false;
+  uiFamily_.clear();
+}
+
+bool SdCardFontSystem::loadUiFamily(const SdCardFontFamilyInfo& family, GfxRenderer& renderer) {
+  bool needsCpfont = false;
+  for (const auto& ui : kUiFontSizes) needsCpfont = needsCpfont || family.findFile(ui.pointSize) != nullptr;
+  // X3 has no PSRAM: a .cpfont UI font only starts with a contiguous block to spare.
+  if (needsCpfont && !ui_font::roomToLoad(ESP.getMaxAllocHeap())) {
+    LOG_ERR("SDFS", "UI font %s: largest free block %u too small", family.name.c_str(),
+            static_cast<unsigned>(ESP.getMaxAllocHeap()));
+    return false;
+  }
+  for (size_t i = 0; i < std::size(kUiFontSizes); ++i) {
+    const auto& ui = kUiFontSizes[i];
+    int id = 0;
+    if (family.findFile(ui.pointSize)) {
+      // Additive, UI-sized glyph cache; sizes shared by several roles load once.
+      id = uiManager_.loadFamilyExtraSize(family, renderer, ui.pointSize);
+    }
+#if CROSSPOINT_VECTOR_FONTS
+    if (id == 0 && family.hasVector() && vector_fonts::vectorFontsUsable()) {
+      const int wanted = computeVectorFontId(family.name, ui.pointSize, 'I');
+      for (const int existing : uiVectorIds_) {
+        if (existing == wanted) id = existing;
+      }
+      if (id == 0) {
+        if (!uiVectorSource_) {
+          auto source = std::unique_ptr<VectorFontSource>(new (std::nothrow) VectorFontSource());
+          if (source && source->open(family.vectorPath)) uiVectorSource_ = std::move(source);
+        }
+        auto face = std::unique_ptr<TtfEpdFont>(new (std::nothrow) TtfEpdFont());
+        if (uiVectorSource_ && face) {
+          face->setStreamSource(&VectorFontSource::read, uiVectorSource_.get(), uiVectorSource_->size());
+          if (face->load(ui.pointSize, VECTOR_UI_CACHE_BYTES, VECTOR_UI_MAX_GLYPHS) &&
+              renderer.getFontMap().count(wanted) == 0) {
+            renderer.insertFont(wanted, face->family());
+            uiVectorIds_.push_back(wanted);
+            uiVectorFaces_.push_back(std::move(face));
+            id = wanted;
+          }
+        }
+      }
+    }
+#endif
+    if (id == 0) {
+      LOG_ERR("SDFS", "UI font %s has no loadable %upt face", family.name.c_str(), ui.pointSize);
+      return false;
+    }
+    uiRoleIds_[i] = id;
+  }
+  // A family without CJK glyphs could never render a UI string here (see kUiFontProbes).
+  const auto it = renderer.getFontMap().find(uiRoleIds_[0]);
+  bool hasCjk = false;
+  if (it != renderer.getFontMap().end()) {
+    for (const uint32_t cp : kUiFontProbes) hasCjk = hasCjk || it->second.hasCodepoint(cp);
+  }
+  if (!hasCjk) {
+    LOG_ERR("SDFS", "UI font %s has no CJK glyphs; not used", family.name.c_str());
+    return false;
+  }
+  if (needsCpfont && !ui_font::roomAfterLoad(ESP.getFreeHeap())) {
+    LOG_ERR("SDFS", "UI font %s leaves only %u B free; not used", family.name.c_str(),
+            static_cast<unsigned>(ESP.getFreeHeap()));
+    return false;
+  }
+  return true;
+}
+
+void SdCardFontSystem::noteUiFontIntent() {
+  // Before the reader font loads: a saved UI family other than the reader family takes the UI
+  // roles, so the reader path need not load its own UI sizes first (applyUiFontImpl clears this).
+  const char* want = SETTINGS.uiFontFamilyName;
+  const auto* family = want[0] != '\0' ? registry_.findFamily(want) : nullptr;
+  uiWantsOwn_ = family != nullptr && offersUiFont(*family) && family->name != SETTINGS.sdFontFamilyName;
+}
+
+bool SdCardFontSystem::applyUiFontImpl(GfxRenderer& renderer, const char* want) {
+  using ui_font::Source;
+  uiWantsOwn_ = false;  // decided below; the fallback path may load the reader's UI sizes again
+  const SdCardFontFamilyInfo* family = want[0] != '\0' ? registry_.findFamily(want) : nullptr;
+  bool isReader = family != nullptr && manager_.currentFamilyName() == family->name;
+#if CROSSPOINT_VECTOR_FONTS
+  isReader = isReader || (family != nullptr && vectorFont_ && vectorFamily_ == family->name);
+#endif
+  const Source source = ui_font::sourceFor(want[0] != '\0', family != nullptr,
+                                           family != nullptr && offersUiFont(*family), isReader);
+
+  // Already loaded and the card was not rescanned since: put registrations and mappings back.
+  if (source == Source::OwnFonts && uiOwnsFallbacks_ && uiFamily_ == family->name && uiDiscovery_ == discoveries_) {
+    mapUiFont(renderer);
+    snprintf(activeUiFontName_, sizeof(activeUiFontName_), "%s", want);
+    return true;
+  }
+
+  // Anything else starts from no UI font of our own (and frees its RAM before loading another).
+  unloadUiFont(renderer);
+  activeUiFontName_[0] = '\0';
+  if (source == Source::OwnFonts) {
+    // The reader family's additive UI sizes are not needed while another family serves the UI.
+    for (const auto& ui : kUiFontSizes) {
+      if (renderer.fallbackFontFor(ui.fontId) != 0) renderer.setFallbackFont(ui.fontId, 0);
+    }
+    manager_.unloadExtras(renderer);
+    if (loadUiFamily(*family, renderer)) {
+      uiOwnsFallbacks_ = true;
+      uiFamily_ = family->name;
+      uiDiscovery_ = discoveries_;
+      mapUiFont(renderer);
+      snprintf(activeUiFontName_, sizeof(activeUiFontName_), "%s", want);
+      LOG_INF("SDFS", "UI font: %s", want);
+      return true;
+    }
+    unloadUiFont(renderer);
+    LOG_ERR("SDFS", "UI font %s could not be loaded; using the default UI fonts", want);
+  } else if (source == Source::Unavailable) {
+    LOG_ERR("SDFS", "UI font %s is not on the card or not usable; using the default UI fonts", want);
+  }
+
+  // Default fonts: the reader family's UI sizes where it covers CJK (the embedded font tops up).
+  setupUiFallbacks(renderer);
+#if CROSSPOINT_VECTOR_FONTS
+  if (vectorFont_) {
+    if (const auto* readerFamily = registry_.findFamily(vectorFamily_)) setupVectorUiFallbacks(*readerFamily, renderer);
+  }
+#endif
+  if (source == Source::ReaderFonts) {
+    // Served only if the reader family really renders a UI role now.
+    const int id = renderer.fallbackFontFor(kUiFontSizes[0].fontId);
+    if (id != 0 && renderer.getFontMap().count(id) != 0) {
+      snprintf(activeUiFontName_, sizeof(activeUiFontName_), "%s", want);
+      return true;
+    }
+    return false;
+  }
+  return source == Source::Default;
 }

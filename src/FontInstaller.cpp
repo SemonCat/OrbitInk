@@ -144,6 +144,12 @@ FontInstaller::Error FontInstaller::deleteFamily(const char* familyName) {
     SETTINGS.clearSdFontFamily();
     LOG_DBG("FONT", "Cleared active SD font (deleted family: %s)", familyName);
   }
+  // A deleted UI font goes back to the default UI font (SdCardFontSystem::syncUiFont applies it).
+  if (strcmp(SETTINGS.uiFontFamilyName, familyName) == 0) {
+    SETTINGS.uiFontFamilyName[0] = '\0';
+    SETTINGS.saveToFile();
+    LOG_DBG("FONT", "Cleared the UI font (deleted family: %s)", familyName);
+  }
 
   return Error::OK;
 }
