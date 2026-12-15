@@ -182,6 +182,24 @@ bool applyForBookImpl(const std::string& path, GfxRenderer& renderer);
 
 ApplyResult lastApplyResult() { return lastApply; }
 
+BookOrbitSyncStateStore::RestoreResult restoreHeldForCurrentAccount(const std::string& cachePath,
+                                                                    const std::string& document) {
+  const std::string owner = BookOrbitSyncStateStore::currentOwner();
+  if (owner.empty()) return BookOrbitSyncStateStore::RestoreResult::None;
+  const auto result =
+      BookOrbitSyncStateStore::restoreHeld(cachePath, owner, document, BookOrbitSyncStateStore::readLocal(cachePath));
+  if (result == BookOrbitSyncStateStore::RestoreResult::Restored) {
+    LOG_INF("SyncDef", "Restored this account's reading event held while another account was configured");
+    // Same as an applied pull: the remembered sleep frame and quick resume show the old page.
+    if (APP_STATE.quickResumeSkipRenderEligible) {
+      APP_STATE.quickResumeSkipRenderEligible = false;
+      APP_STATE.saveToFile();
+    }
+    Storage.remove(SLEEP_FRAME_FILE);
+  }
+  return result;
+}
+
 bool applyForBook(const std::string& path, GfxRenderer& renderer) {
   lastApply = ApplyResult::NotApplied;
   const bool applied = applyForBookImpl(path, renderer);
@@ -226,8 +244,10 @@ bool applyForBookImpl(const std::string& path, GfxRenderer& renderer) {
   int localPages = 0;
   uint64_t localTimestamp = 0;
   bool localLegacy = false;
+  ProgressRecord::Owner localOwner;
   bool hasLocal = EpubReaderUtils::loadProgress(epub->getCachePath(), localSpine, localPage, localPages,
-                                                localTimestamp, localLegacy);
+                                                localTimestamp, localLegacy, localOwner);
+  const bool hadLocalRecord = hasLocal;
   hasLocal = hasLocal && localSpine >= 0 && localSpine < epub->getSpineItemsCount() && localPage >= 0 &&
              ((localPages > 0 && localPage < localPages) || (localPages == 0 && localPage == 0));
   if (hasLocal && localTimestamp == 0 && !localLegacy) {
@@ -301,6 +321,25 @@ bool applyForBookImpl(const std::string& path, GfxRenderer& renderer) {
     }
     // Seconds-granularity tie: the fetched server position is canonical. Applying it once and
     // preserving the same timestamp prevents a local push/pull oscillation on the next GET.
+  }
+
+  // Another account's reading event is about to be replaced (B's pull or web reset over A's
+  // offline reading, on any trigger: reader, open/close/sleep, headless handoff, manual sync).
+  // Hold it in A's private partition first; when that cannot be made durable, keep both the
+  // event and the handoff rather than lose A's reading (review 810e8e7 #5).
+  if (hadLocalRecord) {
+    BookOrbitSyncState::LocalSnapshot replaced;
+    replaced.has = true;
+    replaced.timestamp = localTimestamp;
+    replaced.legacy = localLegacy;
+    replaced.spine = static_cast<uint16_t>(localSpine);
+    replaced.page = static_cast<uint16_t>(localPage);
+    replaced.pages = static_cast<uint16_t>(localPages);
+    replaced.owner = localOwner;
+    if (!BookOrbitSyncStateStore::holdBeforeReplace(epub->getCachePath(), deferred.document, replaced,
+                                                    deferred.owner)) {
+      return false;
+    }
   }
 
   // The applied position is the fetching account's record: save it with that account, so it is

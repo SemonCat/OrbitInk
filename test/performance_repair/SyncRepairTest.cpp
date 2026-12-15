@@ -493,6 +493,73 @@ TEST_F(SyncRepair, AWebResetAtTheSameAnchorIsStillStagedAndMarked) {
   EXPECT_EQ(APP_STATE.bookOrbitResetOwner, reset.owner);
 }
 
+// Review 810e8e7 #5 through the real handoff (the one path every pull and web reset takes:
+// reader, open/close/sleep, headless timer handoff, manual sync). Account B ('c', configured)
+// applies its newer remote over account A's ('b') unsynced offline event.
+namespace {
+const std::string kAccountA(32, 'b');
+const std::string kHeldA = "/cache/bosync_held_" + std::string(32, 'b') + "_" + std::string(32, 'a') + ".json";
+void localEventOfA(uint64_t ts) {
+  EpubReaderUtils::haveProgress = true;
+  EpubReaderUtils::spine = 0;
+  EpubReaderUtils::page = 0;
+  EpubReaderUtils::pages = 0;
+  EpubReaderUtils::timestamp = ts;
+  EpubReaderUtils::owner = BookOrbitSyncState::ownerFromHex(kAccountA);
+}
+}  // namespace
+
+TEST_F(SyncRepair, AnotherAccountsPullHoldsTheReplacedEventAndFailsClosed) {
+  GfxRenderer renderer;
+  const auto candidate = remote(true);
+  localEventOfA(candidate.timestamp - 600);
+  ASSERT_TRUE(ProgressSyncDeferred::stage(candidate));
+
+  HalStorage::failWriteOpen(kHeldA + ".tmp");
+  EXPECT_FALSE(ProgressSyncDeferred::applyForBook("/book.epub", renderer));
+  EXPECT_EQ(EpubReaderUtils::saves, 0);                    // A's event stays
+  EXPECT_TRUE(APP_STATE.deferredProgress.valid());          // and so does B's handoff
+  HalStorage::allowWriteOpen(kHeldA + ".tmp");
+
+  EXPECT_TRUE(ProgressSyncDeferred::applyForBook("/book.epub", renderer));
+  EXPECT_EQ(BookOrbitSyncState::ownerHexOf(EpubReaderUtils::owner), candidate.owner);
+  BookOrbitSyncState::LocalSnapshot held;
+  ASSERT_TRUE(BookOrbitSyncStateStore::loadHeld("/cache", kAccountA, candidate.document, held));
+  EXPECT_EQ(held.timestamp, candidate.timestamp - 600);
+  EXPECT_EQ(held.spine, 0);
+
+  // B (configured) never restores it; A, configured again, does before its sync decides.
+  EXPECT_EQ(ProgressSyncDeferred::restoreHeldForCurrentAccount("/cache", candidate.document),
+            BookOrbitSyncStateStore::RestoreResult::None);
+  EXPECT_EQ(EpubReaderUtils::spine, 1);
+  g_testBookOrbitOwner = kAccountA;
+  APP_STATE.quickResumeSkipRenderEligible = true;
+  EXPECT_EQ(ProgressSyncDeferred::restoreHeldForCurrentAccount("/cache", candidate.document),
+            BookOrbitSyncStateStore::RestoreResult::Restored);
+  EXPECT_EQ(EpubReaderUtils::spine, 0);
+  EXPECT_EQ(EpubReaderUtils::timestamp, candidate.timestamp - 600);  // never restamped
+  EXPECT_EQ(BookOrbitSyncState::ownerHexOf(EpubReaderUtils::owner), kAccountA);
+  EXPECT_FALSE(APP_STATE.quickResumeSkipRenderEligible);
+  ASSERT_TRUE(BookOrbitSyncStateStore::loadHeld("/cache", candidate.owner, candidate.document, held));
+  EXPECT_EQ(held.spine, 1);  // B's applied position is now held for B
+}
+
+TEST_F(SyncRepair, AWebResetOfAnotherAccountAlsoHoldsTheReplacedEvent) {
+  GfxRenderer renderer;
+  auto reset = remote(true);
+  reset.xpath = "/body/DocFragment[1]/body";
+  reset.percentage = 0.0f;
+  reset.bookOrbitReset = true;
+  localEventOfA(reset.timestamp - 60);
+  EpubReaderUtils::spine = 1;
+  ASSERT_TRUE(ProgressSyncDeferred::stage(reset));
+  EXPECT_TRUE(ProgressSyncDeferred::applyForBook("/book.epub", renderer));
+  EXPECT_EQ(EpubReaderUtils::spine, 0);
+  BookOrbitSyncState::LocalSnapshot held;
+  ASSERT_TRUE(BookOrbitSyncStateStore::loadHeld("/cache", kAccountA, reset.document, held));
+  EXPECT_EQ(held.spine, 1);
+}
+
 TEST_F(SyncRepair, StaleV34AndBothLanesV35SectionsAreNeverReadForAnchors) {
   // v36 combines the reader lane's v35 (indent byte in the header) and the sync lane's v35
   // (visible-text LUT). Neither 35 nor 34, final or partial sentinel (0xFE - (v - 28)), may be
@@ -879,4 +946,25 @@ TEST(SyncRepairSource, PageTurnsDoNotReadTheVisibleOffsetLut) {
   EXPECT_EQ(body.find("visibleTextEntryForPage"), std::string::npos);
   EXPECT_EQ(body.find("openFileForRead"), std::string::npos);
   EXPECT_NE(body.find("return loadPageAt(page);"), std::string::npos);
+}
+
+// Review 810e8e7 #5: both BookOrbit sync entries (automatic and manual) put this account's held
+// event back before reading the local side, and before any WiFi or network session exists.
+TEST(SyncRepairSource, BothSyncEntriesRestoreHeldEventsBeforeTheLocalReadAndNetwork) {
+  std::ifstream file(std::string(REPO_ROOT) + "/src/util/BookOrbitAutoSync.cpp");
+  std::stringstream buffer;
+  buffer << file.rdbuf();
+  const std::string src = buffer.str();
+  size_t from = 0;
+  for (const char* entry : {"synchronizeProgress(", "SyncNowResult syncNow("}) {
+    const size_t start = src.find(entry, from);
+    ASSERT_NE(start, std::string::npos) << entry;
+    const size_t restore = src.find("restoreHeldForCurrentAccount(epub->getCachePath(), hash)", start);
+    const size_t load = src.find("EpubReaderUtils::loadProgress(epub->getCachePath()", start);
+    const size_t wifi = src.find("connectToSavedWifi()", start);
+    ASSERT_NE(restore, std::string::npos) << entry;
+    EXPECT_LT(restore, load) << entry;
+    EXPECT_LT(restore, wifi) << entry;
+    from = load + 1;
+  }
 }

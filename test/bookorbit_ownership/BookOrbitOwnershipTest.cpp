@@ -174,3 +174,120 @@ TEST_F(Ownership, LegacyFourSixAndFourteenByteRecordsStayReadableAndUnattributed
   HalStorage::registerTestFile(kCache + "/progress.bin", std::vector<uint8_t>(9, 0));
   EXPECT_FALSE(BookOrbitSyncStateStore::readLocal(kCache).has);
 }
+
+// Review 810e8e7 #5: B's pull (or web reset) over A's unsynced offline event, and A-B-A recovery,
+// through the real progress.bin and store. `pullAs` is what ProgressSyncDeferred::applyForBook does
+// before it saves: hold the replaced event for its own account, then save the pulled position.
+namespace {
+const std::string kDoc(32, 'd');
+const std::string kC(32, 'e');
+std::string heldPath(const std::string& owner) { return kCache + "/bosync_held_" + owner + "_" + kDoc + ".json"; }
+}  // namespace
+
+class HeldEvents : public Ownership {
+ protected:
+  bool pullAs(const std::string& owner, int page, uint64_t ts) {
+    g_owner = owner;
+    if (!BookOrbitSyncStateStore::holdBeforeReplace(kCache, kDoc, BookOrbitSyncStateStore::readLocal(kCache), owner)) {
+      return false;
+    }
+    return EpubReaderUtils::saveProgress(book, 1, page, 9, ts, false, BookOrbitSyncState::ownerFromHex(owner));
+  }
+  BookOrbitSyncStateStore::RestoreResult syncStartAs(const std::string& owner) {
+    g_owner = owner;
+    return BookOrbitSyncStateStore::restoreHeld(kCache, owner, kDoc, BookOrbitSyncStateStore::readLocal(kCache));
+  }
+};
+
+TEST_F(HeldEvents, APullOfAnotherAccountHoldsTheOfflineEventAndARecoversItAfterABA) {
+  using R = BookOrbitSyncStateStore::RestoreResult;
+  readAs(kA, 3, 1800000000);                  // A reads offline, never synced
+  ASSERT_TRUE(pullAs(kB, 7, 1800000500));     // switched to B: B's newer position applied
+  auto local = BookOrbitSyncStateStore::readLocal(kCache);
+  EXPECT_EQ(local.page, 7);
+  EXPECT_EQ(BookOrbitSyncState::ownerHexOf(local.owner), kB);
+  ASSERT_TRUE(HalStorage::hasTestFile(heldPath(kA)));
+
+  // Private to A: B and a third account C never see, restore or decide on it.
+  BookOrbitSyncState::LocalSnapshot seen;
+  EXPECT_FALSE(BookOrbitSyncStateStore::loadHeld(kCache, kB, kDoc, seen));
+  EXPECT_EQ(syncStartAs(kB), R::None);
+  EXPECT_EQ(syncStartAs(kC), R::None);
+  EXPECT_EQ(BookOrbitSyncStateStore::readLocal(kCache).page, 7);
+
+  // Back to A: A's event returns with its own time and owner, and B's is held for B.
+  EXPECT_EQ(syncStartAs(kA), R::Restored);
+  local = BookOrbitSyncStateStore::readLocal(kCache);
+  EXPECT_EQ(local.page, 3);
+  EXPECT_EQ(local.timestamp, 1800000000u);
+  EXPECT_EQ(BookOrbitSyncState::ownerHexOf(local.owner), kA);
+  EXPECT_EQ(syncAs(kA), ClaimDecision::Own);  // so A's sync may push it
+  ASSERT_TRUE(BookOrbitSyncStateStore::loadHeld(kCache, kB, kDoc, seen));
+  EXPECT_EQ(seen.page, 7);
+  EXPECT_EQ(seen.timestamp, 1800000500u);
+
+  // A's next sync sees its own event: the held copy is superseded and goes.
+  EXPECT_EQ(syncStartAs(kA), R::None);
+  EXPECT_FALSE(HalStorage::hasTestFile(heldPath(kA)));
+  // And B, configured again, gets its own event back.
+  EXPECT_EQ(syncStartAs(kB), R::Restored);
+  EXPECT_EQ(BookOrbitSyncStateStore::readLocal(kCache).page, 7);
+}
+
+TEST_F(HeldEvents, AnUnheldEventIsNeverReplacedAndARestoreFailureChangesNothing) {
+  readAs(kA, 3, 1800000000);
+  HalStorage::failWriteOpen(heldPath(kA) + ".tmp");
+  EXPECT_FALSE(pullAs(kB, 7, 1800000500));  // hold failed: B's position is not applied
+  auto local = BookOrbitSyncStateStore::readLocal(kCache);
+  EXPECT_EQ(local.page, 3);
+  EXPECT_EQ(BookOrbitSyncState::ownerHexOf(local.owner), kA);
+  HalStorage::allowWriteOpen(heldPath(kA) + ".tmp");
+  ASSERT_TRUE(pullAs(kB, 7, 1800000500));
+
+  // Restoring A would replace B's event: when B's cannot be held, nothing moves.
+  HalStorage::failWriteOpen(heldPath(kB) + ".tmp");
+  EXPECT_EQ(syncStartAs(kA), BookOrbitSyncStateStore::RestoreResult::Failed);
+  EXPECT_EQ(BookOrbitSyncStateStore::readLocal(kCache).page, 7);
+  HalStorage::allowWriteOpen(heldPath(kB) + ".tmp");
+  // progress.bin write failure: nothing restored either.
+  HalStorage::failWriteOpen(kCache + "/progress.bin.tmp");
+  EXPECT_EQ(syncStartAs(kA), BookOrbitSyncStateStore::RestoreResult::Failed);
+  EXPECT_EQ(BookOrbitSyncStateStore::readLocal(kCache).page, 7);
+}
+
+TEST_F(HeldEvents, OwnUnattributedAndClaimedEventsAreHeldOnlyForTheirAccount) {
+  // Same account's own event: an ordinary pull, nothing held.
+  readAs(kA, 3, 1800000000);
+  ASSERT_TRUE(pullAs(kA, 5, 1800000100));
+  EXPECT_FALSE(HalStorage::hasTestFile(heldPath(kA)));
+
+  // Older firmware event, never claimed: no account to hold it for.
+  HalStorage::resetTestFiles();
+  ProgressRecord::Value v{1, 4, 9, 1800000000};
+  uint8_t data[ProgressRecord::TIMESTAMPED_SIZE];
+  ProgressRecord::encode(v, data);
+  HalStorage::registerTestFile(kCache + "/progress.bin", {data, data + sizeof(data)});
+  ASSERT_TRUE(pullAs(kB, 7, 1800000500));
+  EXPECT_FALSE(HalStorage::hasTestFile(heldPath(kA)));
+
+  // The same unattributed event claimed by A's first transaction is A's: held for A.
+  HalStorage::resetTestFiles();
+  HalStorage::registerTestFile(kCache + "/progress.bin", {data, data + sizeof(data)});
+  EXPECT_EQ(syncAs(kA), ClaimDecision::Take);
+  ASSERT_TRUE(pullAs(kB, 7, 1800000500));
+  BookOrbitSyncState::LocalSnapshot held;
+  ASSERT_TRUE(BookOrbitSyncStateStore::loadHeld(kCache, kA, kDoc, held));
+  EXPECT_EQ(held.page, 4);
+}
+
+TEST_F(HeldEvents, ANewerHeldEventOfThatAccountIsKept) {
+  readAs(kA, 6, 1800000900);
+  ASSERT_TRUE(pullAs(kB, 7, 1800001000));
+  // An older A event appears (e.g. restored backup) and B's pull replaces it again.
+  readAs(kA, 2, 1800000100);
+  ASSERT_TRUE(pullAs(kB, 7, 1800001000));
+  BookOrbitSyncState::LocalSnapshot held;
+  ASSERT_TRUE(BookOrbitSyncStateStore::loadHeld(kCache, kA, kDoc, held));
+  EXPECT_EQ(held.page, 6);
+  EXPECT_EQ(held.timestamp, 1800000900u);
+}

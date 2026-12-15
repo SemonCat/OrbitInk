@@ -37,6 +37,30 @@ ProgressRecord::Owner currentEventOwner();
 bool recordEquivalent(const std::string& cachePath, const std::string& owner, const std::string& document,
                       const BookOrbitSyncState::LocalSnapshot& local, const std::string& remoteXpath,
                       uint64_t remoteTimestamp);
+// --- Another account's local event replaced by a pull or reset (review 810e8e7 #5) --------------
+// Account A read offline, then account B's newer position (or web reset) is applied: A's unsynced
+// event would be overwritten. It is first held in A's own private file,
+// <epub cache>/bosync_held_<A>_<document>.json, and put back when A is configured again
+// (restoreHeld). Nothing of it is shown to, decided on, or uploaded by any other account.
+//
+// Owner hex of the local event: the account recorded with it, else the account whose claim
+// names this event; empty when unknown (older firmware, never claimed), no account, or damaged.
+std::string eventOwner(const std::string& cachePath, const BookOrbitSyncState::LocalSnapshot& local);
+// Before `replacingOwner`'s position replaces `local`: hold `local` for its own account when that
+// is another known account. True when nothing needs holding or the hold is durable; false means
+// the caller must not replace progress.bin. A newer held event of that account is kept.
+bool holdBeforeReplace(const std::string& cachePath, const std::string& document,
+                       const BookOrbitSyncState::LocalSnapshot& local, const std::string& replacingOwner);
+bool loadHeld(const std::string& cachePath, const std::string& owner, const std::string& document,
+              BookOrbitSyncState::LocalSnapshot& out);
+// Put `owner`'s held event back into progress.bin when the current local event is absent or
+// recorded for another account (which is held for that account first). The restored event keeps
+// its own time and owner; it is then synced normally (pushed when the remote is older, replaced by
+// a newer remote). The held copy is removed once this account's own event, as new or newer, is
+// seen in progress.bin. Failed: progress.bin is unchanged.
+enum class RestoreResult : uint8_t { None, Restored, Failed };
+RestoreResult restoreHeld(const std::string& cachePath, const std::string& owner, const std::string& document,
+                          const BookOrbitSyncState::LocalSnapshot& current);
 // State to display for this book now.
 BookOrbitSyncState::State current(const std::string& cachePath, const std::string& document);
 }  // namespace BookOrbitSyncStateStore

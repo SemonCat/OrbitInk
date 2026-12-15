@@ -13,8 +13,8 @@ namespace EpubReaderUtils {
 // kept in the 6-byte format so it remains eligible for the first valid server baseline.
 // `owner`: the BookOrbit account the reading event belongs to (ProgressRecord::Owner), stored in
 // the same atomic write. Pass the event's own owner on every re-save of that event.
-inline bool saveProgress(const Epub& epub, int spineIndex, int pageNumber, int pageCount, uint64_t timestamp = 0,
-                         bool preserveLegacy = false, const ProgressRecord::Owner& owner = {}) {
+inline bool saveProgressAt(const std::string& cachePath, int spineIndex, int pageNumber, int pageCount,
+                           uint64_t timestamp = 0, bool preserveLegacy = false, const ProgressRecord::Owner& owner = {}) {
   if (spineIndex < 0 || spineIndex > 0xFFFF || pageNumber < 0 || pageNumber > 0xFFFF || pageCount < 0 ||
       pageCount > 0xFFFF) {
     LOG_ERR("ERS", "Progress values out of range: spine=%d page=%d count=%d", spineIndex, pageNumber, pageCount);
@@ -25,11 +25,16 @@ inline bool saveProgress(const Epub& epub, int spineIndex, int pageNumber, int p
   value.owner = owner;
   uint8_t data[ProgressRecord::OWNED_SIZE];
   const size_t dataSize = ProgressRecord::encode(value, data, preserveLegacy);
-  if (!ProgressFile::writeAtomic(epub.getCachePath(), data, dataSize)) {
+  if (!ProgressFile::writeAtomic(cachePath, data, dataSize)) {
     return false;
   }
   LOG_DBG("ERS", "Progress saved: spine=%d page=%d", spineIndex, pageNumber);
   return true;
+}
+
+inline bool saveProgress(const Epub& epub, int spineIndex, int pageNumber, int pageCount, uint64_t timestamp = 0,
+                         bool preserveLegacy = false, const ProgressRecord::Owner& owner = {}) {
+  return saveProgressAt(epub.getCachePath(), spineIndex, pageNumber, pageCount, timestamp, preserveLegacy, owner);
 }
 
 // Reads back progress.bin written by saveProgress(). Returns false if no progress

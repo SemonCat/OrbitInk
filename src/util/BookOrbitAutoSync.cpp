@@ -345,6 +345,9 @@ ProgressSyncRetry::Outcome synchronizeProgress(const std::string& epubPath, GfxR
   int pageCount = 0;
   uint64_t localTimestamp = 0;
   bool localLegacy = false;
+  // This account's own event that another account's pull replaced comes back before deciding
+  // (review 810e8e7 #5); a failure leaves progress.bin as it was and the sync goes on with it.
+  ProgressSyncDeferred::restoreHeldForCurrentAccount(epub->getCachePath(), hash);
   ProgressRecord::Owner localOwner;
   bool hasLocal = EpubReaderUtils::loadProgress(epub->getCachePath(), spineIndex, pageNumber, pageCount, localTimestamp,
                                                 localLegacy, localOwner);
@@ -584,6 +587,9 @@ SyncNowResult syncNow(const std::string& epubPath, GfxRenderer& renderer, std::s
   int pageCount = 0;
   uint64_t localTimestamp = 0;
   bool localLegacy = false;
+  // This account's own event that another account's pull replaced comes back before deciding
+  // (review 810e8e7 #5); a failure leaves progress.bin as it was and the sync goes on with it.
+  ProgressSyncDeferred::restoreHeldForCurrentAccount(epub->getCachePath(), hash);
   ProgressRecord::Owner localOwner;
   bool hasLocal = EpubReaderUtils::loadProgress(epub->getCachePath(), spineIndex, pageNumber, pageCount, localTimestamp,
                                                 localLegacy, localOwner);

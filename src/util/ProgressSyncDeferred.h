@@ -4,6 +4,7 @@
 #include <memory>
 #include <optional>
 
+#include "BookOrbitSyncStateStore.h"
 #include "DeferredProgress.h"
 
 class GfxRenderer;
@@ -33,5 +34,11 @@ bool applyForBook(const std::string& path, GfxRenderer& renderer);
 // manual sync that is a success, not a load failure.
 enum class ApplyResult : uint8_t { NotApplied, Applied, SamePosition };
 ApplyResult lastApplyResult();
+
+// Put back the configured account's own reading event that another account's pull or reset
+// replaced (BookOrbitSyncStateStore::restoreHeld), before that account's sync decides. Run by every
+// BookOrbit sync entry while the Epub cache is available and no network session exists.
+BookOrbitSyncStateStore::RestoreResult restoreHeldForCurrentAccount(const std::string& cachePath,
+                                                                    const std::string& document);
 
 }  // namespace ProgressSyncDeferred

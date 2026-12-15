@@ -14,10 +14,14 @@ inline bool loadProgress(const std::string& c, int& s, int& p, int& n, uint64_t&
   ProgressRecord::Owner ignored;
   return loadProgress(c, s, p, n, t, l, ignored);
 }
-inline bool saveProgress(Epub&, int s, int p, int n, uint64_t t, bool = false, const ProgressRecord::Owner& o = {}) {
+inline bool saveProgressAt(const std::string&, int s, int p, int n, uint64_t t, bool = false,
+                           const ProgressRecord::Owner& o = {}) {
   ++saves;
   if (!saveWorks) return false;
   spine = s; page = p; pages = n; timestamp = t; owner = o; haveProgress = true;
   return true;
+}
+inline bool saveProgress(Epub& e, int s, int p, int n, uint64_t t, bool l = false, const ProgressRecord::Owner& o = {}) {
+  return saveProgressAt(e.getCachePath(), s, p, n, t, l, o);
 }
 }

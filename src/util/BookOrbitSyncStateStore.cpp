@@ -25,6 +25,11 @@ std::string pathFor(const std::string& cachePath, const std::string& owner, cons
   if (cachePath.empty() || !isHexId(owner, 32) || !isHexId(document, 32)) return {};
   return cachePath + "/bosync_" + owner + "_" + document + ".json";
 }
+
+std::string heldPathFor(const std::string& cachePath, const std::string& owner, const std::string& document) {
+  if (cachePath.empty() || !isHexId(owner, 32) || !isHexId(document, 32)) return {};
+  return cachePath + "/bosync_held_" + owner + "_" + document + ".json";
+}
 }  // namespace
 
 namespace {
@@ -118,6 +123,87 @@ bool recordEquivalent(const std::string& cachePath, const std::string& owner, co
     return true;  // already recorded: no SD write
   }
   return writeRecord(path, record);
+}
+
+std::string eventOwner(const std::string& cachePath, const BookOrbitSyncState::LocalSnapshot& local) {
+  if (!local.has || local.owner.damaged) return {};
+  if (BookOrbitSyncState::hasRecordedOwner(local)) return BookOrbitSyncState::ownerHexOf(local.owner);
+  if (local.owner.known) return {};  // recorded as "no account configured"
+  BookOrbitSyncState::Record claim;
+  if (cachePath.empty() || !readRecord(cachePath + "/bosync_claim.json", claim) || !isHexId(claim.owner, 32) ||
+      !BookOrbitSyncState::sameLocal(claim.local, BookOrbitSyncState::eventIdentity(local))) {
+    return {};
+  }
+  return claim.owner;
+}
+
+bool loadHeld(const std::string& cachePath, const std::string& owner, const std::string& document,
+              BookOrbitSyncState::LocalSnapshot& out) {
+  BookOrbitSyncState::Record record;
+  if (!readRecord(heldPathFor(cachePath, owner, document), record) || record.owner != owner ||
+      record.document != document || !record.local.has) {
+    return false;
+  }
+  out = record.local;
+  out.owner = BookOrbitSyncState::ownerFromHex(owner);
+  return true;
+}
+
+bool holdBeforeReplace(const std::string& cachePath, const std::string& document,
+                       const BookOrbitSyncState::LocalSnapshot& local, const std::string& replacingOwner) {
+  const std::string owner = eventOwner(cachePath, local);
+  if (owner.empty() || owner == replacingOwner) return true;  // nothing of another account to lose
+  const std::string path = heldPathFor(cachePath, owner, document);
+  if (path.empty()) return false;
+  BookOrbitSyncState::LocalSnapshot existing;
+  if (loadHeld(cachePath, owner, document, existing)) {
+    if (BookOrbitSyncState::sameLocal(BookOrbitSyncState::eventIdentity(existing),
+                                      BookOrbitSyncState::eventIdentity(local)) ||
+        existing.timestamp > local.timestamp) {
+      return true;  // already held, or a newer event of that account is
+    }
+  }
+  BookOrbitSyncState::Record record;
+  record.owner = owner;
+  record.document = document;
+  record.state = BookOrbitSyncState::State::Pending;
+  record.reason = BookOrbitSyncState::Reason::AccountChanged;
+  record.local = local;
+  record.local.owner = {};
+  if (!writeRecord(path, record)) {
+    LOG_ERR("BOState", "Could not hold another account's reading event; not replacing it");
+    return false;
+  }
+  return true;
+}
+
+RestoreResult restoreHeld(const std::string& cachePath, const std::string& owner, const std::string& document,
+                          const BookOrbitSyncState::LocalSnapshot& current) {
+  BookOrbitSyncState::LocalSnapshot held;
+  if (!isHexId(owner, 32) || !loadHeld(cachePath, owner, document, held)) return RestoreResult::None;
+  const std::string path = heldPathFor(cachePath, owner, document);
+  if (current.has) {
+    const std::string currentOwner = eventOwner(cachePath, current);
+    if (currentOwner == owner) {
+      // This account's own event is back in progress.bin. Once it is the held one or newer, the
+      // held copy is superseded and goes; an older own event leaves it for a later restore.
+      if (current.timestamp >= held.timestamp) Storage.remove(path.c_str());
+      return RestoreResult::None;
+    }
+    // Only over another known account's event: an unattributed event stays (the first account
+    // transaction claims it).
+    if (currentOwner.empty()) return RestoreResult::None;
+    if (!holdBeforeReplace(cachePath, document, current, owner)) return RestoreResult::Failed;
+  }
+  if (!EpubReaderUtils::saveProgressAt(cachePath, held.spine, held.page, held.pages, held.timestamp, held.legacy,
+                                       held.owner)) {
+    LOG_ERR("BOState", "Could not restore this account's held reading event");
+    return RestoreResult::Failed;
+  }
+  // The held copy stays until this account's sync sees the event (or a newer own one) in
+  // progress.bin: an open reader that re-saves the other account's event before then cannot lose
+  // this one.
+  return RestoreResult::Restored;
 }
 
 BookOrbitSyncState::LocalSnapshot readLocal(const std::string& cachePath) {
