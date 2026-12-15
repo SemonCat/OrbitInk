@@ -340,6 +340,30 @@ TEST(ProgressSyncRetry, DeferredRemoteRoundTripsAcrossOpenBookChangesAndRejectsC
   EXPECT_FALSE(app.deferredProgress.valid());
 }
 
+TEST(ProgressSyncRetry, DeferredBookOrbitOwnerRoundTripsAndLegacyLoadsUnowned) {
+  auto& app = APP_STATE;
+  DeferredProgress staged;
+  staged.provider = static_cast<uint8_t>(Provider::BookOrbit);
+  staged.path = "/book.epub";
+  staged.document = "0123456789abcdef0123456789abcdef";
+  staged.xpath = "/body/DocFragment[2]/body/p[3]/text()[1].4";
+  staged.percentage = 0.5f;
+  staged.timestamp = 1800000003ULL;
+  staged.owner = std::string(32, 'a');
+  ASSERT_TRUE(staged.valid());
+  app.deferredProgress = staged;
+  JsonDocument persisted;
+  app.toJson(persisted);
+  app.deferredProgress.clear();
+  ASSERT_TRUE(app.fromJson(persisted.as<JsonVariantConst>()));
+  EXPECT_EQ(app.deferredProgress.owner, std::string(32, 'a'));
+  persisted.remove("deferredProgressOwner");  // what 5c88962 wrote
+  ASSERT_TRUE(app.fromJson(persisted.as<JsonVariantConst>()));
+  EXPECT_TRUE(app.deferredProgress.valid());
+  EXPECT_TRUE(app.deferredProgress.owner.empty());
+  app.deferredProgress.clear();
+}
+
 TEST(ProgressSyncRetry, DeferredPlainBookOrbitAndLegacyEmptyStateRoundTripSafely) {
   auto& app = APP_STATE;
   JsonDocument legacy;

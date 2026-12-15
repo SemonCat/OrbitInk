@@ -22,6 +22,8 @@
 #include "ProgressSyncPosition.h"
 #include "BookOrbitSyncStateStore.h"
 
+extern std::string g_testBookOrbitOwner;
+
 namespace {
 class SyncRepair : public testing::Test {
  protected:
@@ -38,6 +40,7 @@ class SyncRepair : public testing::Test {
     LowBatteryGuardStub::pollRequests = 0;
     KOReaderDocumentId::reads = 0;
     KOReaderDocumentId::identity = std::string(32, 'a');
+    g_testBookOrbitOwner = std::string(32, 'c');  // the configured BookOrbit account
     EpubReaderUtils::haveProgress = false;
     EpubReaderUtils::saveWorks = true;
     EpubReaderUtils::saves = 0;
@@ -52,6 +55,7 @@ class SyncRepair : public testing::Test {
     progress.xpath = start ? "/body/DocFragment[2]/body" : "/body/DocFragment[2]/body/p[2]/text().1";
     progress.percentage = 0.7f;
     progress.timestamp = 1800000000;
+    progress.owner = std::string(32, 'c');  // staged under the configured account
     return progress;
   }
   // v35 layout: paragraph LUT, li LUT, then the visible-text LUT (page starts 0 and 3 = "two").
@@ -493,8 +497,6 @@ TEST(SyncReaderContract, PendingAnchorUsesBudgetedBuildAndSuppressesPlaceholderS
 }
 }  // namespace
 
-extern std::string g_testBookOrbitOwner;
-
 TEST_F(SyncRepair, AccountChangeDiscardsAnotherAccountsHandoffAndKeepsProgress) {
   g_testBookOrbitOwner = std::string(32, 'a');
   auto candidate = remote();
@@ -506,19 +508,41 @@ TEST_F(SyncRepair, AccountChangeDiscardsAnotherAccountsHandoffAndKeepsProgress) 
   EXPECT_FALSE(ProgressSyncDeferred::pendingForBook("/book.epub", out));
   GfxRenderer renderer;
   EXPECT_FALSE(ProgressSyncDeferred::applyForBook("/book.epub", renderer));
+  EXPECT_FALSE(ProgressSyncDeferred::readerSpine(std::make_shared<Epub>("/book.epub", "/cache")).has_value());
   EXPECT_EQ(EpubReaderUtils::saves, 0);
-  EXPECT_FALSE(APP_STATE.deferredProgress.valid());  // discarded, never applied
+  ASSERT_TRUE(APP_STATE.deferredProgress.valid());  // kept for A, never applied under B
+  EXPECT_EQ(APP_STATE.deferredProgress.owner, std::string(32, 'a'));
+  g_testBookOrbitOwner = std::string(32, 'a');  // back to A: A's handoff is A's again
+  EXPECT_TRUE(ProgressSyncDeferred::pendingForBook("/book.epub", out));
+  g_testBookOrbitOwner = std::string(32, 'b');
   // The new account's own (even older) candidate is not blocked by the old one.
-  ASSERT_TRUE(ProgressSyncDeferred::stage(candidate));
   auto mine = remote();
   mine.owner = g_testBookOrbitOwner;
   mine.timestamp = candidate.timestamp - 100;
   ASSERT_TRUE(ProgressSyncDeferred::stage(mine));
   EXPECT_EQ(APP_STATE.deferredProgress.owner, g_testBookOrbitOwner);
-  // Handoffs staged by older firmware carry no owner and keep working.
-  APP_STATE.deferredProgress.owner.clear();
+}
+
+TEST_F(SyncRepair, UnattributedLegacyHandoffIsKeptButNeverAppliedToAnyAccount) {
+  auto legacy = remote();
+  legacy.owner.clear();  // staged by 5c88962, before handoffs carried an account
+  APP_STATE.deferredProgress = legacy;
+  DeferredProgress out;
+  EXPECT_FALSE(ProgressSyncDeferred::pendingForBook("/book.epub", out));
+  EXPECT_FALSE(ProgressSyncDeferred::readerSpine(std::make_shared<Epub>("/book.epub", "/cache")).has_value());
+  GfxRenderer renderer;
+  EXPECT_FALSE(ProgressSyncDeferred::applyForBook("/book.epub", renderer));
+  EXPECT_EQ(EpubReaderUtils::saves, 0);
+  EXPECT_TRUE(APP_STATE.deferredProgress.valid());  // preserved, not discarded
+  // The current account's fresh GET re-stages its own remote, even with an older timestamp.
+  auto fresh = remote();
+  fresh.timestamp = legacy.timestamp - 60;
+  ASSERT_TRUE(ProgressSyncDeferred::stage(fresh));
+  EXPECT_EQ(APP_STATE.deferredProgress.owner, fresh.owner);
   EXPECT_TRUE(ProgressSyncDeferred::pendingForBook("/book.epub", out));
+  // No account configured: even an owned entry stays unapplied.
   g_testBookOrbitOwner.clear();
+  EXPECT_FALSE(ProgressSyncDeferred::pendingForBook("/book.epub", out));
 }
 
 namespace {
