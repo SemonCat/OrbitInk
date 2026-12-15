@@ -15,6 +15,7 @@
 #include "CrossPointState.h"
 #include "Epub.h"
 #include "ProgressMapper.h"
+#include "BookOrbitSyncStateStore.h"
 #include "ProgressSyncNetwork.h"
 #include "activities/reader/EpubReaderUtils.h"
 #include "components/UITheme.h"
@@ -85,6 +86,11 @@ bool persistClear(bool disableQuickResume = false, const DeferredProgress* appli
   return false;
 }
 
+// A handoff staged under another BookOrbit account must never move this account's progress.
+bool ownerMatches(const DeferredProgress& deferred) {
+  return deferred.provider != 2 || deferred.owner.empty() || deferred.owner == BookOrbitSyncStateStore::currentOwner();
+}
+
 std::string expectedDocument(const DeferredProgress& deferred) {
   if (deferred.provider == 2) return ProgressSyncNetwork::binaryDocument(deferred.path);
   return {};
@@ -101,6 +107,8 @@ bool stage(const DeferredProgress& candidate) {
   // A retired provider's clock must not outrank the current BookOrbit account.
   // This replacement is persisted and rolled back with the rest of the handoff below.
   if (candidate.provider == 2 && APP_STATE.deferredProgress.provider == 1) APP_STATE.deferredProgress.clear();
+  // Likewise another account's handoff never outranks (or covers) the current account's.
+  if (APP_STATE.deferredProgress.owner != candidate.owner) APP_STATE.deferredProgress.clear();
   if (!APP_STATE.deferredProgress.consider(candidate)) {
     return APP_STATE.deferredProgress.covers(candidate);
   }
@@ -122,7 +130,7 @@ bool stage(const DeferredProgress& candidate) {
 
 bool pendingForBook(const std::string& path, DeferredProgress& out) {
   const auto& deferred = APP_STATE.deferredProgress;
-  if (deferred.provider != 2 || !deferred.forBook(path)) return false;
+  if (deferred.provider != 2 || !deferred.forBook(path) || !ownerMatches(deferred)) return false;
   out = deferred;
   return true;
 }
@@ -130,7 +138,7 @@ bool pendingForBook(const std::string& path, DeferredProgress& out) {
 std::optional<int> readerSpine(const std::shared_ptr<Epub>& epub) {
   const auto& deferred = APP_STATE.deferredProgress;
   if (deferred.provider != 2 || !deferred.forBook(epub->getPath())) return std::nullopt;
-  if (expectedDocument(deferred) != deferred.document) {
+  if (expectedDocument(deferred) != deferred.document || !ownerMatches(deferred)) {
     persistClear();
     return std::nullopt;
   }
@@ -155,8 +163,8 @@ bool applyForBook(const std::string& path, GfxRenderer& renderer) {
   if (deferred.provider != 2 || !deferred.forBook(path) || !FsHelpers::hasEpubExtension(path)) return false;
 
   const std::string document = expectedDocument(deferred);
-  if (document.empty() || document != deferred.document) {
-    LOG_ERR("SyncDef", "Discarding deferred progress after book/provider identity changed");
+  if (document.empty() || document != deferred.document || !ownerMatches(deferred)) {
+    LOG_ERR("SyncDef", "Discarding deferred progress after book/provider/account identity changed");
     persistClear();
     return false;
   }

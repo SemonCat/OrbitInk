@@ -75,6 +75,7 @@ target_link_libraries(PowerLifecycleTest PRIVATE crosspoint_test_common GTest::g
 gtest_discover_tests(PowerLifecycleTest)
 
 add_executable(SyncRepairTest SyncRepairTest.cpp sync_stubs/ProgressSyncReceiptStub.cpp
+  sync_stubs/BookOrbitSyncStateStoreStub.cpp
   sync_stubs/LowBatteryGuardStub.cpp
   ${REPO_ROOT}/src/util/ProgressSyncPosition.cpp
   ${REPO_ROOT}/src/util/ProgressSyncNetwork.cpp

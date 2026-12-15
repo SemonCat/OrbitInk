@@ -491,3 +491,31 @@ TEST(SyncReaderContract, PendingAnchorUsesBudgetedBuildAndSuppressesPlaceholderS
   EXPECT_EQ(failure.find("ProgressSyncDeferred::clear"), std::string::npos);
 }
 }  // namespace
+
+extern std::string g_testBookOrbitOwner;
+
+TEST_F(SyncRepair, AccountChangeDiscardsAnotherAccountsHandoffAndKeepsProgress) {
+  g_testBookOrbitOwner = std::string(32, 'a');
+  auto candidate = remote();
+  candidate.owner = g_testBookOrbitOwner;
+  ASSERT_TRUE(ProgressSyncDeferred::stage(candidate));
+  DeferredProgress out;
+  EXPECT_TRUE(ProgressSyncDeferred::pendingForBook("/book.epub", out));
+  g_testBookOrbitOwner = std::string(32, 'b');  // user switched BookOrbit account
+  EXPECT_FALSE(ProgressSyncDeferred::pendingForBook("/book.epub", out));
+  GfxRenderer renderer;
+  EXPECT_FALSE(ProgressSyncDeferred::applyForBook("/book.epub", renderer));
+  EXPECT_EQ(EpubReaderUtils::saves, 0);
+  EXPECT_FALSE(APP_STATE.deferredProgress.valid());  // discarded, never applied
+  // The new account's own (even older) candidate is not blocked by the old one.
+  ASSERT_TRUE(ProgressSyncDeferred::stage(candidate));
+  auto mine = remote();
+  mine.owner = g_testBookOrbitOwner;
+  mine.timestamp = candidate.timestamp - 100;
+  ASSERT_TRUE(ProgressSyncDeferred::stage(mine));
+  EXPECT_EQ(APP_STATE.deferredProgress.owner, g_testBookOrbitOwner);
+  // Handoffs staged by older firmware carry no owner and keep working.
+  APP_STATE.deferredProgress.owner.clear();
+  EXPECT_TRUE(ProgressSyncDeferred::pendingForBook("/book.epub", out));
+  g_testBookOrbitOwner.clear();
+}

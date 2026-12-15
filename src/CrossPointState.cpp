@@ -35,6 +35,7 @@ void CrossPointState::toJson(JsonDocument& doc) const {
     doc["deferredProgressPercentage"] = deferredProgress.percentage;
     doc["deferredProgressTimestamp"] = deferredProgress.timestamp;
     doc["deferredProgressBookOrbitReset"] = deferredProgress.bookOrbitReset;
+    if (!deferredProgress.owner.empty()) doc["deferredProgressOwner"] = deferredProgress.owner;
     doc["deferredProgressHasRich"] = deferredProgress.hasRichPosition;
     if (deferredProgress.hasRichPosition) {
       doc["deferredProgressRichPctQ"] = deferredProgress.richPctQ;
@@ -97,6 +98,7 @@ bool CrossPointState::fromJson(JsonVariantConst doc) {
     deferredProgress.percentage = static_cast<float>(deferredPercentage);
     deferredProgress.timestamp = deferredTimestamp;
     deferredProgress.bookOrbitReset = doc["deferredProgressBookOrbitReset"] | false;
+    deferredProgress.owner = doc["deferredProgressOwner"] | "";
     deferredProgress.hasRichPosition = doc["deferredProgressHasRich"] | false;
     deferredProgress.richPctQ = static_cast<uint32_t>(richPctQ);
     deferredProgress.richSpineIndex = static_cast<uint16_t>(richSpine);

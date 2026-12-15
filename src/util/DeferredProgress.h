@@ -14,6 +14,9 @@ struct DeferredProgress {
   float percentage = -1.0f;
   uint64_t timestamp = 0;
   bool bookOrbitReset = false;
+  // BookOrbitOwnerId hex of the account the remote came from. Empty only for handoffs staged by
+  // older firmware (treated as the current account, as before). A different account discards it.
+  std::string owner;
 
   bool hasRichPosition = false;
   uint32_t richPctQ = 0;
