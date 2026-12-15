@@ -1,5 +1,7 @@
 #pragma once
 
+#include "BleSettingsRows.h"
+
 #include <cstdint>
 #include <string>
 
@@ -21,7 +23,7 @@ class BleSettingsActivity final : public Activity {
   bool preventAutoSleep() override { return learning_ != Learn::None || pairing_; }
 
  private:
-  enum class Row : uint8_t { Enabled, Pair, Paired, LearnNext, LearnPrev, ResetKeys, Restart };
+  using Row = blesettings::Row;
   enum class Learn : uint8_t { None, Next, Prev };
 
   int fixedRowCount() const;
@@ -35,6 +37,8 @@ class BleSettingsActivity final : public Activity {
 
   ButtonNavigator buttonNavigator_;
   int selected_ = 0;
+  blesettings::UnpairGuard unpair_;  // two presses on 取消配對; disarmed by any other input
+  bool unpairArmed_ = false;         // what the screen last drew for the Unpair row
   Learn learning_ = Learn::None;
   unsigned long learnStartedMs_ = 0;
   bool scanning_ = false;

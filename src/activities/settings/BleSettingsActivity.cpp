@@ -35,6 +35,7 @@ void BleSettingsActivity::onEnter() {
 }
 
 void BleSettingsActivity::onExit() {
+  unpair_.cancel();
   bleturner::switchOff();
   Activity::onExit();
 }
@@ -46,18 +47,15 @@ void BleSettingsActivity::startRadio() {
 
 int BleSettingsActivity::fixedRowCount() const {
   const auto& c = pageturner::config();
-  if (!c.enabled) return 1;
-  if (!pageturner::memoryReservedThisBoot()) return 2;  // Enabled, Restart
-  return c.peerAddr[0] != '\0' ? 6 : 2;               // + Paired/LearnNext/LearnPrev/ResetKeys
+  Row rows[blesettings::MAX_FIXED_ROWS];
+  return blesettings::fixedRows(c.enabled, pageturner::memoryReservedThisBoot(), c.peerAddr[0] != '\0', rows);
 }
 
 BleSettingsActivity::Row BleSettingsActivity::fixedRow(const int index) const {
   const auto& c = pageturner::config();
-  if (index == 0) return Row::Enabled;
-  if (!pageturner::memoryReservedThisBoot()) return Row::Restart;
-  if (c.peerAddr[0] == '\0') return Row::Pair;
-  static constexpr Row paired[] = {Row::Enabled, Row::Paired, Row::LearnNext, Row::LearnPrev, Row::ResetKeys, Row::Pair};
-  return paired[index < 6 ? index : 0];
+  Row rows[blesettings::MAX_FIXED_ROWS];
+  const int n = blesettings::fixedRows(c.enabled, pageturner::memoryReservedThisBoot(), c.peerAddr[0] != '\0', rows);
+  return index >= 0 && index < n ? rows[index] : Row::Enabled;
 }
 
 int BleSettingsActivity::rowCount() const {
@@ -84,6 +82,8 @@ std::string BleSettingsActivity::rowTitle(const int index) const {
       return tr(STR_BLE_LEARN_PREV);
     case Row::ResetKeys:
       return tr(STR_BLE_RESET_KEYS);
+    case Row::Unpair:
+      return tr(STR_BLE_FORGET);
     case Row::Restart:
       return tr(STR_BLE_RESTART_NOW);
   }
@@ -102,8 +102,10 @@ std::string BleSettingsActivity::rowValue(const int index) const {
       const auto st = bleturner::status();
       if (st.connected) return tr(STR_BLE_CONNECTED);
       if (st.connecting) return tr(STR_BLE_CONNECTING);
-      return tr(STR_BLE_FORGET);
+      return tr(STR_BLE_NOT_CONNECTED);
     }
+    case Row::Unpair:
+      return unpairArmed_ ? tr(STR_BLE_FORGET_CONFIRM) : "";
     case Row::LearnNext:
       return learning_ == Learn::Next ? tr(STR_BLE_PRESS_KEY) : keyLabel(c.nextKeyUsage);
     case Row::LearnPrev:
@@ -144,6 +146,7 @@ void BleSettingsActivity::activate(const int index) {
   pairFailed_ = false;
   keySaved_ = false;
   const int fixed = fixedRowCount();
+  if (index >= fixed || fixedRow(index) != Row::Unpair) unpair_.cancel();
   if (index >= fixed) {
     const auto peer = bleturner::found(static_cast<uint8_t>(index - fixed));
     if (peer.addr == nullptr || peer.addr[0] == '\0') return;
@@ -174,8 +177,13 @@ void BleSettingsActivity::activate(const int index) {
       }
       break;
     case Row::Paired:
-      if (bleturner::forgetAll()) pageturner::saveConfig();
-      selected_ = 0;
+      break;  // shows the remote and its link; erasing is the separate, confirmed 取消配對 row
+    case Row::Unpair:
+      if (unpair_.press(millis())) {
+        if (bleturner::forgetAll()) pageturner::saveConfig();
+        learning_ = Learn::None;
+        selected_ = 0;
+      }
       break;
     case Row::LearnNext:
     case Row::LearnPrev:
@@ -200,7 +208,8 @@ void BleSettingsActivity::loop() {
   if (bleturner::status().running && bleturner::service()) {
     pageturner::saveConfig();
     pairing_ = false;
-    selected_ = 1;
+    unpair_.cancel();
+    selected_ = blesettings::focusAfterPairing();
     requestUpdate();
   }
   if (pairing_) {
@@ -239,7 +248,17 @@ void BleSettingsActivity::loop() {
     }
   }
 
+  if (unpairArmed_ != unpair_.armed(now)) {
+    unpairArmed_ = !unpairArmed_;  // expired: the row reads 取消配對 again
+    requestUpdate();
+  }
   if (mappedInput.wasPressed(MappedInputManager::Button::Back)) {
+    if (unpair_.armed(now)) {
+      unpair_.cancel();  // Back first disarms a pending unpair
+      unpairArmed_ = false;
+      requestUpdate();
+      return;
+    }
     if (pairing_) {
       bleturner::cancelPairing();  // Back first cancels a pairing in flight
       pairing_ = false;
@@ -251,15 +270,21 @@ void BleSettingsActivity::loop() {
   }
   if (mappedInput.wasPressed(MappedInputManager::Button::Confirm)) {
     activate(selected_);
+    unpairArmed_ = unpair_.armed(millis());
+    requestUpdate();
     return;
   }
   const int total = rowCount();
   if (selected_ >= total) selected_ = total > 0 ? total - 1 : 0;
   buttonNavigator_.onNextRelease([this, total] {
+    unpair_.cancel();
+    unpairArmed_ = false;
     selected_ = ButtonNavigator::nextIndex(selected_, total);
     requestUpdate();
   });
   buttonNavigator_.onPreviousRelease([this, total] {
+    unpair_.cancel();
+    unpairArmed_ = false;
     selected_ = ButtonNavigator::previousIndex(selected_, total);
     requestUpdate();
   });
