@@ -53,10 +53,15 @@ class SyncRepair : public testing::Test {
     progress.timestamp = 1800000000;
     return progress;
   }
-  static void finalizedSection(int spine = 0) {
+  // v35 layout: paragraph LUT, li LUT, then the visible-text LUT (page starts 0 and 3 = "two").
+  static void finalizedSection(int spine = 0, uint32_t secondPageEntry = 3) {
     constexpr uint16_t count = 2;
     constexpr uint32_t lutOffset = 128;
-    std::vector<uint8_t> bytes(lutOffset + sizeof(count) * (count + 1), 0);
+    constexpr uint32_t liLutOffset = lutOffset + sizeof(count) * (count + 1);
+    constexpr uint32_t visibleLutOffset = liLutOffset + sizeof(uint16_t) * count;
+    std::vector<uint8_t> bytes(visibleLutOffset + sizeof(uint32_t) * count, 0);
+    std::memcpy(bytes.data() + sectionmetadata::HEADER_SIZE - sizeof(uint32_t), &liLutOffset, sizeof(liLutOffset));
+    std::memcpy(bytes.data() + visibleLutOffset + sizeof(uint32_t), &secondPageEntry, sizeof(secondPageEntry));
     bytes[0] = sectionmetadata::FILE_VERSION;
     std::memcpy(bytes.data() + sectionmetadata::HEADER_SIZE - sizeof(uint32_t) * 4 - sizeof(count), &count, sizeof(count));
     std::memcpy(bytes.data() + sectionmetadata::HEADER_SIZE - sizeof(uint32_t) * 2, &lutOffset, sizeof(lutOffset));
@@ -279,12 +284,14 @@ TEST_F(SyncRepair, AutomaticMappingUsesTheSamePageStartBoundaryAsTheReader) {
   Epub::defaultCachedPages = 2;
   finalizedSection();
   CrossPointPosition readerPosition{0, 1, 2};
-  // The LUT stores the paragraph at page completion; the preceding entry starts page 1.
+  // The reader passes the page's LUT start offset (3 = "two"), as headless sync reads it.
   readerPosition.paragraphIndex = 1;
   readerPosition.hasParagraphIndex = true;
+  readerPosition.visibleTextOffset = 3;
+  readerPosition.hasVisibleTextOffset = true;
   const auto expected = ProgressMapper::toSavedProgress(book, readerPosition);
   const auto actual = ProgressSyncPosition::resolve(book, {0, 1, 2}, std::string(32, 'a'));
-  ASSERT_NE(expected.xpath.find("/p[1]"), std::string::npos);
+  ASSERT_EQ(expected.xpath, "/body/DocFragment[1]/body/p[2]/text()[1].0");
   EXPECT_EQ(actual.xpath, expected.xpath);
   EXPECT_EQ(actual.percentage, expected.percentage);
   const auto streams = book->streamCalls();
@@ -295,7 +302,7 @@ TEST_F(SyncRepair, AutomaticMappingUsesTheSamePageStartBoundaryAsTheReader) {
   JsonDocument old;
   ASSERT_FALSE(deserializeJson(old, cache));
   cache.close();
-  for (int version : {1, 2}) {
+  for (int version : {1, 2, 3}) {  // v3 held paragraph anchors: recomputed, never reused
     old["version"] = version;
     old["xpath"] = "/body/DocFragment[1]/body/p[2]";
     std::string stale;
@@ -313,6 +320,8 @@ TEST_F(SyncRepair, HeadlessCacheMissCannotReplaceTheReadersParagraphBoundary) {
   CrossPointPosition readerPosition{0, 1, 2};
   readerPosition.paragraphIndex = 1;
   readerPosition.hasParagraphIndex = true;
+  readerPosition.visibleTextOffset = 3;
+  readerPosition.hasVisibleTextOffset = true;
   const auto expected = ProgressMapper::toSavedProgress(book, readerPosition);
   const auto headless = ProgressSyncPosition::resolve(book, {0, 1, 2}, std::string(32, 'a'));
   EXPECT_EQ(headless.xpath, expected.xpath);
@@ -335,7 +344,7 @@ TEST_F(SyncRepair, FailedParagraphMetadataReadRetriesBeforeCachingTheAnchor) {
     const auto streams = book->streamCalls();
     HalStorage::setReadFailure("/cache/sections/0.bin", std::numeric_limits<size_t>::max());
     const auto repaired = ProgressSyncPosition::resolve(book, {0, 1, 2}, std::string(32, 'a'));
-    EXPECT_NE(repaired.xpath.find("/p[1]"), std::string::npos);
+    EXPECT_EQ(repaired.xpath, "/body/DocFragment[1]/body/p[2]/text()[1].0");  // page-start anchor
     EXPECT_GT(book->streamCalls(), streams);
     const auto warmStreams = book->streamCalls();
     EXPECT_EQ(ProgressSyncPosition::resolve(book, {0, 1, 2}, std::string(32, 'a')).xpath, repaired.xpath);
@@ -368,6 +377,30 @@ TEST_F(SyncRepair, SectionMetadataValidatesFinalizationBoundsAndIoFailures) {
   HalStorage::registerTestFile("/cache/sections/0.bin", std::move(bytes));
   auto truncated = Storage.open("/cache/sections/0.bin");
   EXPECT_FALSE(sectionmetadata::paragraphIndexForPage(truncated, 0));
+}
+
+TEST_F(SyncRepair, VisibleTextLutGivesPageStartAndImageOnlyPagesFallBack) {
+  finalizedSection();
+  auto file = Storage.open("/cache/sections/0.bin");
+  EXPECT_EQ(sectionmetadata::visibleTextEntryForPage(file, 0), 0u);
+  EXPECT_EQ(sectionmetadata::visibleTextEntryForPage(file, 1), 3u);
+  EXPECT_FALSE(sectionmetadata::visibleTextEntryForPage(file, 2));
+  auto book = std::make_shared<Epub>("/book.epub", "/cache");
+  // An image-only page carries the previous start, flagged: headless sync must not anchor at it.
+  finalizedSection(0, 0x80000000u);
+  Storage.remove("/cache/sync_position.json");
+  const auto imageOnly = ProgressSyncPosition::resolve(book, {0, 1, 2}, std::string(32, 'a'));
+  EXPECT_FALSE(imageOnly.xpath.empty());
+  EXPECT_EQ(imageOnly.xpath.find("text()[1].0"), std::string::npos) << imageOnly.xpath;
+  // Truncated LUT (pre-v35 shape): no visible anchor, nothing cached, older anchors still work.
+  finalizedSection();
+  auto bytes = HalStorage::readTestFile("/cache/sections/0.bin");
+  bytes.resize(bytes.size() - 4);
+  HalStorage::registerTestFile("/cache/sections/0.bin", std::move(bytes));
+  Storage.remove("/cache/sync_position.json");
+  const auto truncated = ProgressSyncPosition::resolve(book, {0, 1, 2}, std::string(32, 'a'));
+  EXPECT_FALSE(truncated.xpath.empty());
+  EXPECT_FALSE(Storage.exists("/cache/sync_position.json"));
 }
 
 TEST(SyncReaderContract, EveryProviderEntryUsesSharedLocalPositionValidation) {
