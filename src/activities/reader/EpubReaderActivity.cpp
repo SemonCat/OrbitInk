@@ -266,6 +266,19 @@ void EpubReaderActivity::onEnter() {
                                         progressEventOwner);
   positionEstablished = hadSavedProgress;
   if (hadSavedProgress) notePersisted(currentSpineIndex, nextPageNumber, cachedChapterTotalPageCount);
+  // An event older firmware saved: its push proof lives in that firmware's v34 section and v3
+  // position cache, which this open's first layout replaces. Keep it for this event now, offline
+  // too, so a later sync still recognises the server's echo of that push (review cc4751f P2-2).
+  // Once recorded (or for events this firmware saved) this costs one small file read at most.
+  if (hadSavedProgress && BookOrbitSyncState::savedByOlderFirmware(persistedEvent) &&
+      !ProgressSyncPosition::legacyPushRecorded(epub->getCachePath(), progressEventTimestamp)) {
+    const std::string document = KOReaderDocumentId::calculateForStats(epub->getPath());
+    if (!document.empty()) {
+      ProgressSyncPosition::provenLegacyPush(
+          epub, CrossPointPosition{currentSpineIndex, nextPageNumber, cachedChapterTotalPageCount}, document,
+          progressEventTimestamp);
+    }
+  }
   if (hadSavedProgress) {
     cachedSpineIndex = currentSpineIndex;
     LOG_DBG("ERS", "Loaded cache: %d, %d", currentSpineIndex, nextPageNumber);

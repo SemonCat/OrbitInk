@@ -59,6 +59,8 @@ TEST_F(LocalStateTest, ABookOrbitSyncRecordAloneIsState) {
       // Reader+sync integration (review #5): another account's held reading event.
       "/bosync_held_0123456789abcdef0123456789abcdef_fedcba9876543210fedcba9876543210.json",
       "/bosync_held_0123456789abcdef0123456789abcdef_fedcba9876543210fedcba9876543210.json.tmp",
+      // The kept proof of a pre-upgrade push (review cc4751f P2-2).
+      "/bosync_legacy.json",
   };
   for (const char* name : records) {
     testStorage().reset();

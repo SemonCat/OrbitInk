@@ -4,6 +4,7 @@
 #include <Epub/SectionMetadata.h>
 #include <Epub/VisibleText.h>
 #include <HalStorage.h>
+#include <Logging.h>
 
 #include <cmath>
 #include <cstring>
@@ -97,6 +98,65 @@ std::optional<LegacyPush> legacyPushedAnchor(const std::shared_ptr<Epub>& epub, 
   LegacyPush push;
   push.xpath = ChapterXPathResolver::findXPathForParagraph(epub, position.spineIndex, *paragraph);
   if (push.xpath.empty()) return std::nullopt;
+  // What that firmware sent with it: toSavedProgress()'s percentage for the saved page and count.
+  const float intra = static_cast<float>(position.pageNumber) / static_cast<float>(position.totalPages - 1);
+  push.percentage = epub->calculateProgress(position.spineIndex, intra);
+  return push;
+}
+
+namespace {
+constexpr int LEGACY_RECORD_VERSION = 1;
+std::string legacyRecordPath(const std::string& cachePath) { return cachePath + "/bosync_legacy.json"; }
+
+bool readLegacyRecord(const std::string& cachePath, JsonDocument& doc) {
+  const std::string path = legacyRecordPath(cachePath);
+  if (cachePath.empty() || !AtomicFileReplace::recover("SyncPos", path)) return false;
+  HalFile file;
+  if (!Storage.openFileForRead("SyncPos", path, file) || file.size() > 2048) return false;
+  return !deserializeJson(doc, file) && doc["v"] == LEGACY_RECORD_VERSION && doc["ts"].is<uint64_t>();
+}
+}  // namespace
+
+bool legacyPushRecorded(const std::string& cachePath, const uint64_t eventTimestamp) {
+  JsonDocument doc;
+  return eventTimestamp != 0 && readLegacyRecord(cachePath, doc) && doc["ts"].as<uint64_t>() == eventTimestamp;
+}
+
+std::optional<LegacyPush> provenLegacyPush(const std::shared_ptr<Epub>& epub, const CrossPointPosition& position,
+                                           const std::string& binaryDocument, const uint64_t eventTimestamp) {
+  if (!epub || binaryDocument.size() != 32 || eventTimestamp == 0) return std::nullopt;
+  JsonDocument doc;
+  if (readLegacyRecord(epub->getCachePath(), doc) && doc["ts"].as<uint64_t>() == eventTimestamp &&
+      doc["doc"].is<std::string>() && doc["doc"].as<std::string>() == binaryDocument && doc["spine"] == position.spineIndex &&
+      doc["xpath"].is<std::string>() && doc["pct"].is<float>()) {
+    LegacyPush push{doc["xpath"].as<std::string>(), doc["pct"].as<float>(), true};
+    if (!push.xpath.empty() && push.xpath.size() <= 1024 && std::isfinite(push.percentage) &&
+        push.percentage >= 0.0f && push.percentage <= 1.0f) {
+      return push;
+    }
+  }
+  auto push = legacyPushedAnchor(epub, position, binaryDocument);
+  if (!push) return std::nullopt;
+  push->fromCache = true;  // the percentage is the one that firmware sent, either way
+  JsonDocument out;
+  out["v"] = LEGACY_RECORD_VERSION;
+  out["doc"] = binaryDocument;
+  out["ts"] = eventTimestamp;
+  out["spine"] = position.spineIndex;
+  out["xpath"] = push->xpath;
+  out["pct"] = push->percentage;
+  const std::string path = legacyRecordPath(epub->getCachePath());
+  HalFile file;
+  if (AtomicFileReplace::recover("SyncPos", path) &&
+      Storage.openFileForWrite("SyncPos", AtomicFileReplace::tmpPath(path), file)) {
+    const size_t expected = measureJson(out);
+    const bool written = serializeJson(out, file) == expected;
+    const bool closed = file.close();
+    if (!(written && closed && AtomicFileReplace::verifyTmp("SyncPos", path, expected) &&
+          AtomicFileReplace::promote("SyncPos", path))) {
+      LOG_ERR("SyncPos", "Could not keep the pre-upgrade push proof");
+    }
+  }
   return push;
 }
 

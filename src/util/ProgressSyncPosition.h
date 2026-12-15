@@ -44,6 +44,19 @@ struct LegacyPush {
 std::optional<LegacyPush> legacyPushedAnchor(const std::shared_ptr<Epub>& epub, const CrossPointPosition& position,
                                              const std::string& binaryDocument);
 
+// The proof above, kept for this very event once found: <epub cache>/bosync_legacy.json holds the
+// document, the event's origin time and spine, and the anchor and percentage that firmware pushed
+// (review cc4751f P2-2). The reader calls this at open, before its first layout replaces the v34
+// section (offline too); the sync calls it before resolve(). It matches only the same document
+// and event time (sameLocal semantics: page and page-count estimates may change with the event
+// unchanged); a reread is a new time and never matches. The bosync_ prefix keeps it under the
+// library's replacement guard. One small write per event, none once recorded.
+// `eventTimestamp`: progress.bin's origin time; callers pass only events older firmware saved.
+std::optional<LegacyPush> provenLegacyPush(const std::shared_ptr<Epub>& epub, const CrossPointPosition& position,
+                                           const std::string& binaryDocument, uint64_t eventTimestamp);
+// True when a record for this event time is already on the card (no hash or chapter work needed).
+bool legacyPushRecorded(const std::string& cachePath, uint64_t eventTimestamp);
+
 // The exact page start the reader showed for a saved event (PageStartRecord.h): written beside
 // progress.bin while the chapter's layout is incomplete (or its cache was just cleared).
 using PageStart = PageStartRecord::PageStart;

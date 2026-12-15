@@ -384,7 +384,7 @@ ProgressSyncRetry::Outcome synchronizeProgress(const std::string& epubPath, GfxR
   // it pushed from that firmware's own files before resolve() below can rewrite them (review #3).
   std::optional<ProgressSyncPosition::LegacyPush> legacyPush;
   if (hasLocal && BookOrbitSyncState::savedByOlderFirmware(snapshotOf(localTimestamp, localLegacy, localOwner))) {
-    legacyPush = ProgressSyncPosition::legacyPushedAnchor(epub, {spineIndex, pageNumber, pageCount}, hash);
+    legacyPush = ProgressSyncPosition::provenLegacyPush(epub, {spineIndex, pageNumber, pageCount}, hash, localTimestamp);
   }
   float localPercentage = 0.0f;
   SavedProgressPosition saved;
@@ -408,7 +408,7 @@ ProgressSyncRetry::Outcome synchronizeProgress(const std::string& epubPath, GfxR
       makeNote(*epub, hash, hasLocal, spineIndex, pageNumber, pageCount, localTimestamp, localLegacy, saved.xpath,
                localOwner);
   draft.legacyAnchor = legacyPush ? legacyPush->xpath : std::string();
-  draft.legacyPercentage = legacyPush && legacyPush->fromCache ? legacyPush->percentage : saved.percentage;
+  draft.legacyPercentage = legacyPush ? legacyPush->percentage : 0.0f;
   const SyncStateNote note = std::move(draft);
   epub.reset();
   if (renderer) {
@@ -636,7 +636,7 @@ SyncNowResult syncNow(const std::string& epubPath, GfxRenderer& renderer, std::s
   // it pushed from that firmware's own files before resolve() below can rewrite them (review #3).
   std::optional<ProgressSyncPosition::LegacyPush> legacyPush;
   if (hasLocal && BookOrbitSyncState::savedByOlderFirmware(snapshotOf(localTimestamp, localLegacy, localOwner))) {
-    legacyPush = ProgressSyncPosition::legacyPushedAnchor(epub, {spineIndex, pageNumber, pageCount}, hash);
+    legacyPush = ProgressSyncPosition::provenLegacyPush(epub, {spineIndex, pageNumber, pageCount}, hash, localTimestamp);
   }
   float localPercentage = 0.0f;
   SavedProgressPosition saved;
@@ -656,7 +656,7 @@ SyncNowResult syncNow(const std::string& epubPath, GfxRenderer& renderer, std::s
       makeNote(*epub, hash, hasLocal, spineIndex, pageNumber, pageCount, localTimestamp, localLegacy, saved.xpath,
                localOwner);
   draft.legacyAnchor = legacyPush ? legacyPush->xpath : std::string();
-  draft.legacyPercentage = legacyPush && legacyPush->fromCache ? legacyPush->percentage : saved.percentage;
+  draft.legacyPercentage = legacyPush ? legacyPush->percentage : 0.0f;
   const SyncStateNote note = std::move(draft);
   epub.reset();
   if (auto* fcm = renderer.getFontCacheManager()) fcm->forceReleaseTransientCaches();

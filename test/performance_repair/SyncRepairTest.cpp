@@ -15,6 +15,7 @@
 #include <WiFi.h>
 #include <activities/reader/EpubReaderUtils.h>
 
+#include <cmath>
 #include <cstring>
 #include <filesystem>
 #include <fstream>
@@ -750,6 +751,80 @@ TEST_F(SyncRepair, TheOldPushIsProvedFromItsOwnV3PositionCacheForTheExactPositio
                    ProgressSyncPosition::LegacyPush{}).fromCache);
 }
 
+// Review cc4751f P2-2: the first open after the upgrade is OFFLINE. The reader keeps the proof for
+// this event before its first layout replaces the v34 section; the later sync (after the reader
+// re-saved the event with a new estimate, 73 -> 60) still recognises the echo of that push and
+// converges, while a deliberate reread or another document never borrows it.
+TEST_F(SyncRepair, AnOfflineFirstOpenKeepsTheOldPushProofForThatEventOnly) {
+  auto book = std::make_shared<Epub>("/book.epub", "/cache");
+  const std::string doc(32, 'a');
+  const uint64_t event = 1797323298;
+  HalStorage::registerTestFile("/cache/sections/0.bin", v34Section(73));
+  // Reader open, offline (EpubReaderActivity::onEnter), before any layout.
+  EXPECT_FALSE(ProgressSyncPosition::legacyPushRecorded("/cache", event));
+  const auto atOpen = ProgressSyncPosition::provenLegacyPush(book, {0, 1, 73}, doc, event);
+  ASSERT_TRUE(atOpen.has_value());
+  EXPECT_EQ(atOpen->xpath, "/body/DocFragment[1]/body/p[1]");
+  EXPECT_NEAR(atOpen->percentage, book->calculateProgress(0, 1.0f / 72.0f), 1e-6);
+  EXPECT_TRUE(ProgressSyncPosition::legacyPushRecorded("/cache", event));
+  ASSERT_TRUE(HalStorage::hasTestFile("/cache/bosync_legacy.json")) << "bosync_ prefix: under the replacement guard";
+
+  // The reader's first layout replaces v34 with v36, and the event is re-saved as 1/60.
+  finalizedSection();
+  EXPECT_FALSE(ProgressSyncPosition::legacyPushedAnchor(book, {0, 1, 60}, doc)) << "the files prove nothing now";
+  const auto atSync = ProgressSyncPosition::provenLegacyPush(book, {0, 1, 60}, doc, event);
+  ASSERT_TRUE(atSync.has_value());
+  EXPECT_EQ(atSync->xpath, atOpen->xpath);
+  EXPECT_NEAR(atSync->percentage, atOpen->percentage, 1e-6) << "the record keeps it to JSON's float precision";
+
+  // Reconnect: 3.11 serves the shared web echo of that push, at reading_progress time.
+  BookOrbitProgress echo;
+  echo.document = doc;
+  echo.progress = atSync->xpath;
+  echo.percentage = std::round(atSync->percentage * 10000.0f) / 10000.0f;
+  echo.device = "web";
+  echo.deviceId = "bookorbit-web";
+  echo.timestamp = 1797329602;
+  using namespace ProgressPullPolicy;
+  DecisionInput input{true, event, RemoteState::Found, 1797329602};
+  input.localSameAsRemote = BookOrbitSyncState::sameAsRemote(
+      false, false, false, sharedEchoOfOldPush(doc, atSync->xpath, atSync->percentage, event, echo));
+  EXPECT_EQ(decide(input), SyncAction::AlreadySynced);
+
+  // A deliberate reread after reconnecting is a new event (now, after the echo's server time):
+  // it has no proof and its newer local time pushes.
+  const uint64_t reread = 1797329602 + 600;
+  EXPECT_FALSE(ProgressSyncPosition::provenLegacyPush(book, {0, 1, 60}, doc, reread));
+  input = DecisionInput{true, reread, RemoteState::Found, 1797329602};
+  EXPECT_EQ(decide(input), SyncAction::PushLocal);
+  // A newer remote elsewhere is still pulled.
+  auto elsewhere = echo;
+  elsewhere.progress = "/body/DocFragment[2]/body/p[2]";
+  elsewhere.percentage = 0.61f;
+  input = DecisionInput{true, event, RemoteState::Found, 1797329602};
+  input.localSameAsRemote = BookOrbitSyncState::sameAsRemote(
+      false, false, false, sharedEchoOfOldPush(doc, atSync->xpath, atSync->percentage, event, elsewhere));
+  EXPECT_EQ(decide(input), SyncAction::PullRemote);
+  // Another document (a replaced edition) or spine never matches the record.
+  EXPECT_FALSE(ProgressSyncPosition::provenLegacyPush(book, {0, 1, 60}, std::string(32, 'b'), event));
+  EXPECT_FALSE(ProgressSyncPosition::provenLegacyPush(book, {1, 1, 60}, doc, event));
+}
+
+TEST_F(SyncRepair, AMalformedLegacyRecordProvesNothing) {
+  auto book = std::make_shared<Epub>("/book.epub", "/cache");
+  const std::string doc(32, 'a');
+  finalizedSection();
+  for (const char* bad : {"{", "{\"v\":2,\"doc\":\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\",\"ts\":1797323298,\"spine\":0,"
+                               "\"xpath\":\"/p\",\"pct\":0.1}",
+                          "{\"v\":1,\"doc\":\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\",\"ts\":1797323298,\"spine\":0,"
+                          "\"xpath\":\"\",\"pct\":0.1}",
+                          "{\"v\":1,\"doc\":\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\",\"ts\":1797323298,\"spine\":0,"
+                          "\"xpath\":\"/p\",\"pct\":7}"}) {
+    HalStorage::registerTestFile("/cache/bosync_legacy.json", std::vector<uint8_t>(bad, bad + strlen(bad)));
+    EXPECT_FALSE(ProgressSyncPosition::provenLegacyPush(book, {0, 1, 60}, doc, 1797323298)) << bad;
+  }
+}
+
 // The decision for an upgraded device: the echo of its own pre-upgrade push is AlreadySynced; a
 // genuinely newer remote at another anchor or a new local reading event is not masked.
 TEST_F(SyncRepair, TheOldPushEchoConvergesWithoutMaskingNewerReadingOrRereads) {
@@ -1348,7 +1423,7 @@ TEST(SyncRepairSource, TheOldPushEchoIsGatedToOlderFirmwareEventsAndRemembered) 
   const std::string gate = "if (hasLocal && BookOrbitSyncState::savedByOlderFirmware(snapshotOf(localTimestamp";
   for (size_t at = src.find(gate); at != std::string::npos; at = src.find(gate, at + 1)) {
     ++gates;
-    const size_t proof = src.find("ProgressSyncPosition::legacyPushedAnchor(", at);
+    const size_t proof = src.find("ProgressSyncPosition::provenLegacyPush(", at);
     const size_t resolve = src.find("ProgressSyncPosition::resolve(", at);  // may rewrite the v3 cache
     const size_t wifi = src.find("connectToSavedWifi()", at);
     ASSERT_NE(proof, std::string::npos);
@@ -1367,4 +1442,24 @@ TEST(SyncRepairSource, TheOldPushEchoIsGatedToOlderFirmwareEventsAndRemembered) 
   ASSERT_NE(remember, std::string::npos);
   EXPECT_LT(echo, remember);
   EXPECT_NE(body.find("!foreign"), std::string::npos) << "never for another account's event";
+}
+
+// Review cc4751f P2-2 wiring: the reader keeps the pre-upgrade push proof at open, gated to events
+// older firmware saved and skipped once recorded, before any section is built for rendering.
+TEST(SyncRepairSource, TheReaderKeepsTheOldPushProofBeforeItsFirstLayout) {
+  std::ifstream file(std::string(REPO_ROOT) + "/src/activities/reader/EpubReaderActivity.cpp");
+  std::stringstream buffer;
+  buffer << file.rdbuf();
+  const std::string src = buffer.str();
+  const size_t gate = src.find("if (hadSavedProgress && BookOrbitSyncState::savedByOlderFirmware(persistedEvent) &&\n"
+                               "      !ProgressSyncPosition::legacyPushRecorded(epub->getCachePath(), progressEventTimestamp)) {");
+  ASSERT_NE(gate, std::string::npos);
+  const size_t keep = src.find("ProgressSyncPosition::provenLegacyPush(", gate);
+  const size_t firstLayout = src.find("new Section(epub, currentSpineIndex, renderer)");
+  ASSERT_NE(keep, std::string::npos);
+  ASSERT_NE(firstLayout, std::string::npos);
+  EXPECT_LT(keep, firstLayout);
+  const size_t onEnter = src.rfind("void EpubReaderActivity::onEnter()", gate);
+  ASSERT_NE(onEnter, std::string::npos);
+  EXPECT_EQ(src.find("\n}\n", onEnter) > gate, true) << "the proof is kept inside onEnter()";
 }
