@@ -34,6 +34,13 @@ class BookOrbitJsonKeyDropper {
   // Consume top-level items individually, leaving an empty items array in the envelope.
   // A long page therefore retains one bounded item at a time, without skipping server offsets.
   void setItemSink(std::function<void(const char*, size_t)> sink) { itemSink_ = std::move(sink); }
+  // Streams the elements of the first array named `arrayKey` at any depth instead of the
+  // top-level `items` (a dashboard row's `section.books`, the dashboard's `continueReading`).
+  void setItemSink(std::function<void(const char*, size_t)> sink, const char* arrayKey) {
+    itemSink_ = std::move(sink);
+    itemsKey_ = arrayKey;
+    itemsAnyDepth_ = true;
+  }
 
   // True once a retained byte had to be discarded because `cap` was reached.
   bool truncated() const { return truncated_; }
@@ -142,8 +149,8 @@ class BookOrbitJsonKeyDropper {
   }
 
   void emitMode(char c) {
-    if (itemSink_ && itemsArray_ && depth_ == 2 && !inString_ && c == ',') return;
-    if (itemSink_ && itemsArray_ && depth_ == 2 && !inString_ && c == '{') itemStart_ = out_.size();
+    if (itemSink_ && itemsArray_ && depth_ == itemsBase_ + 1 && !inString_ && c == ',') return;
+    if (itemSink_ && itemsArray_ && depth_ == itemsBase_ + 1 && !inString_ && c == '{') itemStart_ = out_.size();
     emit(c);
     if (inString_) {
       if (escape_) {
@@ -176,18 +183,22 @@ class BookOrbitJsonKeyDropper {
         expectKey_ = true;
         break;
       case '[':
-        if (depth_ == 1 && keyLen_ == 5 && memcmp(key_, "items", 5) == 0) itemsArray_ = true;
+        if (!itemsArray_ && (itemsAnyDepth_ || depth_ == 1) && !keyOverflow_ && keyLen_ == strlen(itemsKey_) &&
+            memcmp(key_, itemsKey_, keyLen_) == 0) {
+          itemsArray_ = true;
+          itemsBase_ = depth_;
+        }
         push(false);
         expectKey_ = false;
         break;
       case '}':
       case ']':
         if (depth_ == 3 && !truncated_) lastElementEnd_ = out_.size();
-        if (itemSink_ && itemsArray_ && depth_ == 3 && c == '}' && !truncated_) {
+        if (itemSink_ && itemsArray_ && depth_ == itemsBase_ + 2 && c == '}' && !truncated_) {
           itemSink_(out_.data() + itemStart_, out_.size() - itemStart_);
           out_.resize(itemStart_);
         }
-        if (depth_ == 2 && c == ']') itemsArray_ = false;
+        if (itemsArray_ && depth_ == itemsBase_ + 1 && c == ']') itemsArray_ = false;
         if (depth_ > 0) depth_--;
         expectKey_ = false;
         break;
@@ -211,6 +222,9 @@ class BookOrbitJsonKeyDropper {
   std::function<void(const char*, size_t)> itemSink_;
   bool itemsArray_ = false;
   size_t itemStart_ = 0;
+  const char* itemsKey_ = "items";
+  bool itemsAnyDepth_ = false;
+  int itemsBase_ = 1;  // depth of the object that holds the streamed array
 
   Mode mode_ = Mode::Emit;
   int depth_ = 0;

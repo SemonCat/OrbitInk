@@ -1658,3 +1658,181 @@ TEST_F(BookOrbitCatalogClientTest, FacetCountsDistinguishZeroFromUnreported) {
   EXPECT_TRUE(page.items[1].hasBookCount);
   EXPECT_EQ(page.items[1].bookCount, 0u);
 }
+
+// ---- Phase 2: manifest, dashboard, permission and temp verification ---------------------------
+namespace {
+
+constexpr const char* MANIFEST_PAGE = R"({"items":[
+ {"id":11,"title":"Saga 1","authors":["Ann","Bo"],"seriesName":"Saga","seriesIndex":1,"formats":["epub","pdf"],
+  "files":[{"id":101,"format":"pdf","downloadVariant":"original","sizeBytes":9,"contentVersion":"v","fileHash":null,
+            "downloadUrl":"/x","devicePath":"/y"},
+           {"id":102,"format":"EPUB","downloadVariant":"original","sizeBytes":2048,
+            "contentVersion":"2026-12-01T00:00:00.000Z","fileHash":"0123456789abcdef0123456789abcdef",
+            "downloadUrl":"/plugin/catalog/files/102/download","devicePath":"/books/very/long/path.epub",
+            "delivery":{"huge":"ignored"}}]},
+ {"id":12,"title":"Saga 2","authors":[],"seriesName":"Saga","seriesIndex":2.5,
+  "files":[{"id":103,"format":"epub","downloadVariant":"audioless_epub","sizeBytes":null,
+            "contentVersion":"2026-12-02T00:00:00.000Z","fileHash":null}]}],
+ "hasNext":true,"nextCursor":"eyJ2IjoxfQ","manifestVersion":"lib-42","restartRequired":false})";
+
+TEST_F(BookOrbitCatalogClientTest, ManifestParsesEpubFilesWithSizeVersionAndHashEvidence) {
+  FakeKOSyncTransport* fake = nullptr;
+  auto session = makeJsonSession({{200, MANIFEST_PAGE}}, &fake);
+  fake->chunkSize = 7;
+  Client::ManifestQuery query;
+  query.seriesId = "8";
+  query.deviceId = "dev_1";
+  Client::ManifestPage page;
+  ASSERT_EQ(session->fetchManifest(query, page), Client::OK);
+  EXPECT_EQ(fake->urls.front(),
+            "https://books.example.test/api/v1/koreader/plugin/catalog/manifest?size=20&format=epub&seriesId=8&deviceId=dev_1");
+  ASSERT_EQ(page.items.size(), 2u);
+  EXPECT_EQ(page.items[0].authors, "Ann, Bo");
+  ASSERT_EQ(page.items[0].files.size(), 1u) << "PDF dropped";
+  EXPECT_EQ(page.items[0].files[0].id, "102");
+  EXPECT_TRUE(page.items[0].files[0].sizeKnown);
+  EXPECT_EQ(page.items[0].files[0].sizeBytes, 2048u);
+  EXPECT_EQ(page.items[0].files[0].fileHash, "0123456789abcdef0123456789abcdef");
+  EXPECT_EQ(page.items[0].files[0].contentVersion, "2026-12-01T00:00:00.000Z");
+  EXPECT_FALSE(page.items[1].files[0].sizeKnown) << "null size is no evidence, never 0";
+  EXPECT_TRUE(page.items[1].files[0].fileHash.empty());
+  EXPECT_FALSE(page.items[1].files[0].original);
+  EXPECT_EQ(page.items[1].seriesIndex, "2.5");
+  EXPECT_TRUE(page.hasNext);
+  EXPECT_EQ(page.nextCursor, "eyJ2IjoxfQ");
+  EXPECT_EQ(page.manifestVersion, "lib-42");
+}
+
+TEST_F(BookOrbitCatalogClientTest, ManifestSelectionSendsIdsAndTheCursorOnTheSameQuery) {
+  FakeKOSyncTransport* fake = nullptr;
+  auto session = makeJsonSession({{200, R"({"items":[],"hasNext":false,"nextCursor":null,"manifestVersion":"m",
+                                           "restartRequired":true})"}},
+                                 &fake);
+  Client::ManifestQuery query;
+  query.ids = {"5", "7"};
+  query.cursor = "a+b/c=";
+  Client::ManifestPage page;
+  ASSERT_EQ(session->fetchManifest(query, page), Client::OK);
+  EXPECT_NE(fake->urls.front().find("cursor=a%2Bb%2Fc%3D&ids=5%2C7"), std::string::npos) << fake->urls.front();
+  EXPECT_TRUE(page.restartRequired);
+  query.ids = {"5", "x"};
+  EXPECT_EQ(session->fetchManifest(query, page), Client::BAD_REQUEST);
+  query.ids.assign(Client::MAX_MANIFEST_IDS + 1, "1");
+  EXPECT_EQ(session->fetchManifest(query, page), Client::BAD_REQUEST);
+}
+
+TEST_F(BookOrbitCatalogClientTest, ManifestCursorMismatchAuthAndPermissionAreDistinctErrors) {
+  auto session = makeJsonSession({{400, "{}"}, {401, ""}, {403, ""}, {200, R"({"items":[],"hasNext":true})"}});
+  Client::ManifestQuery query;
+  Client::ManifestPage page;
+  EXPECT_EQ(session->fetchManifest(query, page), Client::BAD_REQUEST) << "a cursor minted for another filter";
+  EXPECT_EQ(session->fetchManifest(query, page), Client::AUTH_FAILED);
+  EXPECT_EQ(session->fetchManifest(query, page), Client::FORBIDDEN);
+  EXPECT_EQ(session->fetchManifest(query, page), Client::JSON_ERROR) << "hasNext without a cursor cannot resume";
+}
+
+TEST_F(BookOrbitCatalogClientTest, DashboardWidgetsKeepGoalStreakAndContinueReadingAndDropTheHighlightUnread) {
+  std::string big(20000, 'x');  // a heatmap-sized list the device never keeps
+  const std::string body = R"({"generatedAt":"t","username":"u","displayName":"U","totalBooks":321,
+    "sections":[{"id":"a","title":")" + big + R"("}],
+    "continueReading":[{"id":5,"title":"Reading A","authors":["X"],"progressPercentage":41.5,"hasCover":true,
+                        "thumbnailUrl":")" + big + R"("},
+                       {"id":6,"title":"Reading B","authors":[],"seriesName":"S","seriesIndex":3}],
+    "discover":[],"readingYear":{"startDate":"2026-01-01","minutes":[)" + std::string("1,2,3") + R"(]},
+    "readingGoal":{"goalBooks":12,"completedBooks":3,"year":2026},
+    "readingStreak":{"currentStreak":5,"longestStreak":9,"lastSevenDays":[true,false,true,true,true,true,true]},
+    "highlightOfTheDay":{"text":")" + big + R"(","note":null,"bookTitle":"唐詩","bookId":77,"hasCover":false,
+                         "chapterTitle":"c","createdAt":"d"},
+    "achievements":{"earned":1}})";
+  FakeKOSyncTransport* fake = nullptr;
+  auto session = makeJsonSession({{200, body}}, &fake);
+  fake->chunkSize = 64;
+  Client::DashboardWidgets w;
+  ASSERT_EQ(session->fetchDashboardWidgets(w), Client::OK);
+  EXPECT_EQ(fake->urls.front(),
+            "https://books.example.test/api/v1/koreader/plugin/catalog/dashboard?section=up-next-in-series");
+  EXPECT_EQ(w.totalBooks, 321u);
+  EXPECT_TRUE(w.hasGoal);
+  EXPECT_EQ(w.goalBooks, 12);
+  EXPECT_EQ(w.completedBooks, 3);
+  EXPECT_EQ(w.currentStreak, 5);
+  EXPECT_EQ(w.longestStreak, 9);
+  EXPECT_EQ(w.lastSevenDays, 0x7D);
+  // Highlights are out of scope: the widget is dropped while streaming and never parsed.
+  EXPECT_EQ(std::string(fake->requests.front().url).find("highlight"), std::string::npos);
+  ASSERT_EQ(w.continueReading.size(), 2u);
+  EXPECT_EQ(w.continueReading[0].title, "Reading A");
+  EXPECT_FLOAT_EQ(w.continueReading[0].progressPercent, 41.5f);
+  EXPECT_EQ(w.continueReading[1].seriesIndex, "3");
+}
+
+TEST_F(BookOrbitCatalogClientTest, DashboardWithoutAGoalIsStillValid) {
+  auto session = makeJsonSession({{200, R"({"totalBooks":0,"continueReading":[],"readingGoal":{"goalBooks":null,
+      "completedBooks":0,"year":2026},"readingStreak":{"currentStreak":0,"longestStreak":0,"lastSevenDays":[]},
+      "highlightOfTheDay":null})"},
+                                  {404, ""}});
+  Client::DashboardWidgets w;
+  ASSERT_EQ(session->fetchDashboardWidgets(w), Client::OK);
+  EXPECT_TRUE(w.hasGoal);
+  EXPECT_EQ(w.goalBooks, -1);
+  EXPECT_EQ(session->fetchDashboardWidgets(w), Client::UNSUPPORTED) << "older server: keep existing entries";
+}
+
+TEST_F(BookOrbitCatalogClientTest, DashboardSectionStreamsBooksOfOneRowAndCapsThem) {
+  std::string books;
+  for (int i = 1; i <= 9; i++) {
+    if (i > 1) books += ",";
+    books += R"({"id":)" + std::to_string(i) + R"(,"title":"Next )" + std::to_string(i) +
+             R"(","authors":["A"],"thumbnailUrl":"/t","readStatus":"want_to_read"})";
+  }
+  FakeKOSyncTransport* fake = nullptr;
+  auto session = makeJsonSession(
+      {{200, R"({"section":{"type":"want-to-read","smartScopeId":null,"books":[)" + books + "]}}"}}, &fake);
+  fake->chunkSize = 5;
+  std::vector<Client::DashboardBook> row;
+  ASSERT_EQ(session->fetchDashboardSection(Client::SECTION_WANT_TO_READ, row), Client::OK);
+  EXPECT_EQ(fake->urls.front(),
+            "https://books.example.test/api/v1/koreader/plugin/catalog/dashboard/sections/want-to-read");
+  ASSERT_EQ(row.size(), Client::MAX_DASHBOARD_BOOKS);
+  EXPECT_EQ(row[0].title, "Next 1");
+  EXPECT_EQ(row[0].readStatus, "want_to_read");
+  EXPECT_EQ(session->fetchDashboardSection("random", row), Client::BAD_REQUEST);
+}
+
+bool rejectAll(void* calls, const std::string&) {
+  ++*static_cast<int*>(calls);
+  return false;
+}
+bool acceptAll(void* calls, const std::string& tmp) {
+  ++*static_cast<int*>(calls);
+  return Storage.exists(tmp.c_str());
+}
+
+TEST_F(BookOrbitCatalogClientTest, DownloadVerifiesTheTempBeforeTheExistingFileIsEvenMoved) {
+  testStorage().files["/Books/dune.epub"] = {'o', 'l', 'd'};
+  ScriptedFetch fetch;
+  fetch.content = "tampered";
+  auto session = makeDownloadSession(fetch);
+  int calls = 0;
+  const int renamesBefore = testStorage().renameCount;
+  EXPECT_EQ(session->downloadFile("f1", "/Books/dune.epub", nullptr, nullptr, &rejectAll, &calls),
+            Client::VERIFY_FAILED);
+  EXPECT_EQ(calls, 1);
+  EXPECT_EQ(fileContent("/Books/dune.epub"), "old");
+  EXPECT_EQ(testStorage().renameCount, renamesBefore) << "the original was never staged aside";
+  EXPECT_FALSE(Storage.exists("/Books/dune.epub.tmp"));
+  EXPECT_FALSE(Storage.exists(downloadTransactionPath("/Books/dune.epub").c_str()));
+  fetch.content = "good";
+  EXPECT_EQ(session->downloadFile("f1", "/Books/dune.epub", nullptr, nullptr, &acceptAll, &calls), Client::OK);
+  EXPECT_EQ(fileContent("/Books/dune.epub"), "good");
+}
+
+TEST_F(BookOrbitCatalogClientTest, DownloadForbiddenIsAPermissionErrorNotAnAuthFailure) {
+  ScriptedFetch fetch;
+  fetch.httpCode = 403;
+  auto session = makeDownloadSession(fetch);
+  EXPECT_EQ(session->downloadFile("f1", "/Books/x.epub"), Client::FORBIDDEN);
+  EXPECT_FALSE(Storage.exists("/Books/x.epub"));
+}
+
+}  // namespace
