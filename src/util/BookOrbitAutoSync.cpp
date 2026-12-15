@@ -141,7 +141,7 @@ struct SyncStateNote {
   bool repeatSuppressed(const BookOrbitProgress& remote) const {
     if (!usable()) return false;
     BookOrbitSyncState::Record stored;
-    return BookOrbitSyncStateStore::load(cachePath, stored) &&
+    return BookOrbitSyncStateStore::load(cachePath, owner, document, stored) &&
            BookOrbitSyncState::suppressRepeatPush(&stored, owner, document, local, remote.progress,
                                                   static_cast<uint64_t>(remote.timestamp));
   }

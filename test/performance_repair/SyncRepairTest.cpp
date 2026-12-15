@@ -20,6 +20,7 @@
 #include "ProgressSyncDeferred.h"
 #include "ProgressSyncNetwork.h"
 #include "ProgressSyncPosition.h"
+#include "BookOrbitSyncStateStore.h"
 
 namespace {
 class SyncRepair : public testing::Test {
@@ -518,4 +519,79 @@ TEST_F(SyncRepair, AccountChangeDiscardsAnotherAccountsHandoffAndKeepsProgress) 
   APP_STATE.deferredProgress.owner.clear();
   EXPECT_TRUE(ProgressSyncDeferred::pendingForBook("/book.epub", out));
   g_testBookOrbitOwner.clear();
+}
+
+namespace {
+using BookOrbitSyncState::PushResult;
+using BookOrbitSyncState::State;
+const std::string kOwnerA(32, 'a');
+const std::string kOwnerB(32, 'b');
+const std::string kDoc1 = "0123456789abcdef0123456789abcdef";
+const std::string kDoc2 = "fedcba9876543210fedcba9876543210";
+BookOrbitSyncState::LocalSnapshot eventAt(uint64_t ts) {
+  BookOrbitSyncState::LocalSnapshot l;
+  l.has = true;
+  l.timestamp = ts;
+  l.spine = 1;
+  l.page = 2;
+  l.pages = 9;
+  return l;
+}
+}  // namespace
+
+TEST_F(SyncRepair, SyncStatePartitionsSurviveAccountAndEditionRoundTrips) {
+  const auto local = eventAt(1800000000);
+  // A: the server kept another position -> conflict with a recoverable remote.
+  const auto conflictA = BookOrbitSyncState::afterPush(kOwnerA, kDoc1, local, PushResult::NotConfirmed,
+                                                       "/body/DocFragment[2]/body/p[9]/text()[1].0", 0.6f, 1799999700);
+  ASSERT_EQ(conflictA.state, State::Conflict);
+  ASSERT_TRUE(BookOrbitSyncStateStore::save("/cache", conflictA));
+  // B syncs the same book and confirms; then another edition of the file under A.
+  ASSERT_TRUE(BookOrbitSyncStateStore::save(
+      "/cache", BookOrbitSyncState::afterPush(kOwnerB, kDoc1, local, PushResult::Confirmed, "", 0, 0)));
+  ASSERT_TRUE(BookOrbitSyncStateStore::save(
+      "/cache", BookOrbitSyncState::afterPush(kOwnerA, kDoc2, local, PushResult::Confirmed, "", 0, 0)));
+  // Back to A, original edition: the hold and the remote position are intact.
+  BookOrbitSyncState::Record back;
+  ASSERT_TRUE(BookOrbitSyncStateStore::load("/cache", kOwnerA, kDoc1, back));
+  EXPECT_EQ(back.state, State::Conflict);
+  EXPECT_EQ(back.remoteXpath, "/body/DocFragment[2]/body/p[9]/text()[1].0");
+  EXPECT_EQ(back.remoteTimestamp, 1799999700u);
+  EXPECT_TRUE(BookOrbitSyncState::suppressRepeatPush(&back, kOwnerA, kDoc1, local, back.remoteXpath,
+                                                     back.remoteTimestamp));
+  BookOrbitSyncState::Record b;
+  ASSERT_TRUE(BookOrbitSyncStateStore::load("/cache", kOwnerB, kDoc1, b));
+  EXPECT_EQ(b.state, State::Verified);
+  EXPECT_TRUE(Storage.exists(("/cache/bosync_" + kOwnerA + "_" + kDoc1 + ".json").c_str()));
+  EXPECT_TRUE(Storage.exists(("/cache/bosync_" + kOwnerB + "_" + kDoc1 + ".json").c_str()));
+}
+
+TEST_F(SyncRepair, SyncStateRefusesUnsafeIdsAndForeignOrDamagedFiles) {
+  const auto local = eventAt(1800000000);
+  auto record = BookOrbitSyncState::afterPush(kOwnerA, kDoc1, local, PushResult::Confirmed, "", 0, 0);
+  for (const std::string bad : {std::string(""), std::string("../../x"), std::string(32, 'A'), std::string(31, 'a')}) {
+    auto r = record;
+    r.owner = bad;
+    EXPECT_FALSE(BookOrbitSyncStateStore::save("/cache", r)) << bad;
+    BookOrbitSyncState::Record out;
+    EXPECT_FALSE(BookOrbitSyncStateStore::load("/cache", bad, kDoc1, out)) << bad;
+  }
+  // A file copied into another account's partition is not that account's record.
+  ASSERT_TRUE(BookOrbitSyncStateStore::save("/cache", record));
+  const auto bytes = HalStorage::readTestFile("/cache/bosync_" + kOwnerA + "_" + kDoc1 + ".json");
+  HalStorage::registerTestFile("/cache/bosync_" + kOwnerB + "_" + kDoc1 + ".json", bytes);
+  BookOrbitSyncState::Record out;
+  EXPECT_FALSE(BookOrbitSyncStateStore::load("/cache", kOwnerB, kDoc1, out));
+  // A failed write keeps the previous record (temp+rename), and an offline result does not
+  // overwrite a confirmation of the same event.
+  HalStorage::setWriteFailure("/cache/bosync_" + kOwnerA + "_" + kDoc1 + ".json.tmp", 3);
+  EXPECT_FALSE(BookOrbitSyncStateStore::save(
+      "/cache", BookOrbitSyncState::afterPush(kOwnerA, kDoc1, eventAt(1800000100), PushResult::Failed, "", 0, 0)));
+  HalStorage::setWriteFailure("/cache/bosync_" + kOwnerA + "_" + kDoc1 + ".json.tmp", std::numeric_limits<size_t>::max());
+  ASSERT_TRUE(BookOrbitSyncStateStore::load("/cache", kOwnerA, kDoc1, out));
+  EXPECT_EQ(out.state, State::Verified);
+  ASSERT_TRUE(BookOrbitSyncStateStore::save(
+      "/cache", BookOrbitSyncState::afterPush(kOwnerA, kDoc1, local, PushResult::Failed, "", 0, 0)));
+  ASSERT_TRUE(BookOrbitSyncStateStore::load("/cache", kOwnerA, kDoc1, out));
+  EXPECT_EQ(out.state, State::Verified);
 }

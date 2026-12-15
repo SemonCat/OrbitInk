@@ -1,7 +1,5 @@
 #include "BookOrbitSyncStateStore.h"
 
-#include <BookOrbitCredentialStore.h>
-#include <BookOrbitOwnerId.h>
 #include <HalStorage.h>
 #include <Logging.h>
 
@@ -10,30 +8,44 @@
 
 namespace BookOrbitSyncStateStore {
 namespace {
-std::string pathFor(const std::string& cachePath) { return cachePath + "/bookorbit_sync.json"; }
-}  // namespace
-
-std::string currentOwner() {
-  if (!BOOKORBIT_STORE.hasCredentials()) return {};
-  return BookOrbitOwnerId::derive(BOOKORBIT_STORE.getBaseUrl(), BOOKORBIT_STORE.getUsername()).toHex();
+// Exactly `n` lower-case hex digits: the only shape an owner fingerprint (BookOrbitOwnerId::toHex)
+// or a binary document hash takes, so nothing else can reach a file name.
+bool isHexId(const std::string& id, size_t n) {
+  if (id.size() != n) return false;
+  for (const char c : id) {
+    if (!((c >= '0' && c <= '9') || (c >= 'a' && c <= 'f'))) return false;
+  }
+  return true;
 }
 
-bool load(const std::string& cachePath, BookOrbitSyncState::Record& out) {
-  const std::string path = pathFor(cachePath);
-  if (!AtomicFileReplace::recover("BOState", path)) return false;
+// One file per (account, document) inside the book's cache directory (itself named from a hash of
+// the book path): switching account or replacing the file with another edition never overwrites
+// the other partition's hold or recoverable remote position.
+std::string pathFor(const std::string& cachePath, const std::string& owner, const std::string& document) {
+  if (cachePath.empty() || !isHexId(owner, 32) || !isHexId(document, 32)) return {};
+  return cachePath + "/bosync_" + owner + "_" + document + ".json";
+}
+}  // namespace
+
+bool load(const std::string& cachePath, const std::string& owner, const std::string& document,
+          BookOrbitSyncState::Record& out) {
+  const std::string path = pathFor(cachePath, owner, document);
+  if (path.empty() || !AtomicFileReplace::recover("BOState", path)) return false;
   HalFile file;
   if (!Storage.openFileForRead("BOState", path, file) || file.size() > 4096) return false;
   std::string json(file.size(), '\0');
   const int read = file.read(json.data(), json.size());
   if (read != static_cast<int>(json.size())) return false;
-  return BookOrbitSyncState::decode(json, out);
+  // A record is only ever valid in its own partition (a copied or damaged file is ignored).
+  return BookOrbitSyncState::decode(json, out) && out.owner == owner && out.document == document;
 }
 
 bool save(const std::string& cachePath, const BookOrbitSyncState::Record& record) {
+  const std::string path = pathFor(cachePath, record.owner, record.document);
+  if (path.empty()) return false;  // no configured account or no valid document identity
   BookOrbitSyncState::Record existing;
-  const bool hasExisting = load(cachePath, existing);
+  const bool hasExisting = load(cachePath, record.owner, record.document, existing);
   if (!BookOrbitSyncState::shouldReplace(hasExisting ? &existing : nullptr, record)) return true;
-  const std::string path = pathFor(cachePath);
   const std::string json = BookOrbitSyncState::encode(record);
   if (!AtomicFileReplace::recover("BOState", path)) return false;
   HalFile file;
@@ -63,8 +75,9 @@ BookOrbitSyncState::LocalSnapshot readLocal(const std::string& cachePath) {
 }
 
 BookOrbitSyncState::State current(const std::string& cachePath, const std::string& document) {
+  const std::string owner = currentOwner();
   BookOrbitSyncState::Record record;
-  const bool has = load(cachePath, record);
-  return BookOrbitSyncState::effective(has ? &record : nullptr, currentOwner(), document, readLocal(cachePath));
+  const bool has = load(cachePath, owner, document, record);
+  return BookOrbitSyncState::effective(has ? &record : nullptr, owner, document, readLocal(cachePath));
 }
 }  // namespace BookOrbitSyncStateStore

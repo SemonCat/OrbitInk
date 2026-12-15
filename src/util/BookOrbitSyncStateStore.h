@@ -4,13 +4,15 @@
 
 #include <string>
 
-// SD adapter for BookOrbitSyncState: one small JSON per book at <epub cache>/bookorbit_sync.json,
-// written temp+rename (AtomicFileReplace). Owner-scoped: a record of another account is ignored,
-// never shown or reused. Firmware-only (derives the owner through BookOrbitCredentialStore).
+// SD adapter for BookOrbitSyncState: one small JSON per (account, document) at
+// <epub cache>/bosync_<owner hex>_<document hex>.json, written temp+rename (AtomicFileReplace).
+// Both ids must be 32 lower-case hex digits; anything else is refused before it reaches a path.
+// currentOwner() is firmware-only (BookOrbitSyncStateOwner.cpp, from BookOrbitCredentialStore).
 namespace BookOrbitSyncStateStore {
 // BookOrbitOwnerId hex of the configured account, empty when none.
 std::string currentOwner();
-bool load(const std::string& cachePath, BookOrbitSyncState::Record& out);
+bool load(const std::string& cachePath, const std::string& owner, const std::string& document,
+          BookOrbitSyncState::Record& out);
 // Applies BookOrbitSyncState::shouldReplace against what is stored; false only on I/O failure.
 bool save(const std::string& cachePath, const BookOrbitSyncState::Record& record);
 // progress.bin as a snapshot (xpath left empty: sameLocal() then compares the event only).
