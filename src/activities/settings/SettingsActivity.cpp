@@ -8,6 +8,7 @@
 #include <cstdio>
 #include <cstring>
 
+#include "AboutActivity.h"
 #include "BleSettingsActivity.h"
 #include "BookOrbitSettingsActivity.h"
 #include "ButtonRemapActivity.h"
@@ -58,7 +59,10 @@ void SettingsActivity::rebuildSettingsLists() {
       if (setting.valuePtr == &CrossPointSettings::browseBooksStartInSeries && !SETTINGS.groupBySeries) {
         continue;
       }
+      const bool isUiTheme = setting.valuePtr == &CrossPointSettings::uiTheme;
       displaySettings.push_back(setting);
+      // CrossPoint 2.1: the UI font sits right under the UI theme.
+      if (isUiTheme) displaySettings.push_back(SettingInfo::Action(StrId::STR_UI_FONT, SettingAction::UiFont));
     } else if (setting.category == StrId::STR_CAT_READER) {
       // Settings merged into "Text Settings"
       // (they stay in the shared list for the web settings API)
@@ -87,6 +91,43 @@ void SettingsActivity::rebuildSettingsLists() {
                                                                               SettingAction::RemapReaderFrontButtons));
   }
   controlsSettings.push_back(SettingInfo::Action(StrId::STR_BLE_PAGE_TURNER, SettingAction::BlePageTurner));
+
+  // CrossPoint 2.1 Controls grouping (ControlsGroups.h): the Controls tab lists one entry per
+  // non-empty group, then the rows of no group; each group page lists its rows in the order above.
+  {
+    using controls_groups::Group;
+    const auto groupOf = [](const SettingInfo& s, const Group g) {
+      if (s.action == SettingAction::RemapFrontButtons || s.action == SettingAction::RemapReaderFrontButtons) {
+        return g == Group::Front;
+      }
+      if (s.type == SettingType::ACTION) return g == Group::Root;
+      return controls_groups::inGroup(s.key, g);
+    };
+    std::vector<SettingInfo> page;
+    if (isGroupPage()) {
+      for (auto& s : controlsSettings) {
+        if (groupOf(s, controlsGroup)) page.push_back(std::move(s));
+      }
+    } else {
+      static constexpr struct {
+        Group group;
+        StrId title;
+        SettingAction action;
+      } kGroups[] = {{Group::Front, StrId::STR_FRONT_BUTTONS, SettingAction::ControlsFront},
+                     {Group::Side, StrId::STR_SIDE_BUTTONS, SettingAction::ControlsSide},
+                     {Group::Power, StrId::STR_POWER_BUTTON, SettingAction::ControlsPower},
+                     {Group::Touch, StrId::STR_TAPS_AND_GESTURES, SettingAction::ControlsTouch}};
+      for (const auto& g : kGroups) {
+        const bool any = std::any_of(controlsSettings.begin(), controlsSettings.end(),
+                                     [&](const SettingInfo& s) { return groupOf(s, g.group); });
+        if (any) page.push_back(SettingInfo::Action(g.title, g.action));
+      }
+      for (auto& s : controlsSettings) {
+        if (groupOf(s, Group::Root)) page.push_back(std::move(s));
+      }
+    }
+    controlsSettings = std::move(page);
+  }
   systemSettings.push_back(SettingInfo::Action(StrId::STR_WIFI_NETWORKS, SettingAction::Network));
   systemSettings.push_back(SettingInfo::Action(StrId::STR_BOOKORBIT_SYNC, SettingAction::BookOrbitSync));
   systemSettings.push_back(SettingInfo::Action(StrId::STR_OPDS_SERVERS, SettingAction::OPDSBrowser));
@@ -107,6 +148,7 @@ void SettingsActivity::rebuildSettingsLists() {
   }
   systemSettings.push_back(SettingInfo::Action(StrId::STR_SD_FIRMWARE_UPDATE, SettingAction::SdFirmwareUpdate));
   systemSettings.push_back(SettingInfo::Action(StrId::STR_LANGUAGE, SettingAction::Language));
+  systemSettings.push_back(SettingInfo::Action(StrId::STR_ABOUT, SettingAction::About));
   readerSettings.insert(readerSettings.begin(),
                         SettingInfo::Action(StrId::STR_TEXT_SETTINGS, SettingAction::TextSettings));
 #if !CROSSFADE_CUSTOM_ZH_TW
@@ -136,9 +178,9 @@ void SettingsActivity::rebuildSettingsLists() {
 void SettingsActivity::onEnter() {
   Activity::onEnter();
 
-  // Reset selection to first category
-  selectedCategoryIndex = 0;
-  selectedSettingIndex = 0;
+  // Reset selection to first category; a Controls group page starts on its first row.
+  selectedCategoryIndex = isGroupPage() ? 2 : 0;
+  selectedSettingIndex = isGroupPage() ? 1 : 0;
 
   rebuildSettingsLists();
 
@@ -154,6 +196,7 @@ void SettingsActivity::onExit() {
 
 void SettingsActivity::loop() {
   if (optionPopup.handleInput(mappedInput, [this] { requestUpdate(); })) return;
+  if (isGroupPage()) selectedSettingIndex = std::max(1, std::min(selectedSettingIndex, std::max(1, settingsCount)));
 
   bool hasChangedCategory = false;
 
@@ -177,7 +220,7 @@ void SettingsActivity::loop() {
 
   // Handle actions with early return
   if (mappedInput.wasPressed(MappedInputManager::Button::Confirm)) {
-    if (selectedSettingIndex == 0) {
+    if (selectedSettingIndex == 0 && !isGroupPage()) {
       selectedCategoryIndex = (selectedCategoryIndex < categoryCount - 1) ? (selectedCategoryIndex + 1) : 0;
       hasChangedCategory = true;
       requestUpdate();
@@ -189,6 +232,12 @@ void SettingsActivity::loop() {
   }
 
   if (mappedInput.wasPressed(MappedInputManager::Button::Back)) {
+    if (isGroupPage()) {
+      // A Controls group page: Back returns to the Controls tab it was opened from.
+      SETTINGS.saveToFile();
+      finish();
+      return;
+    }
     if (selectedSettingIndex > 0) {
       selectedSettingIndex = 0;
       requestUpdate();
@@ -233,7 +282,7 @@ void SettingsActivity::loop() {
   if (mappedInput.wasScreenTouchDown(tx, ty)) {
     int touchedCategory = -1;
     const auto tabs = buildTabs();
-    if (GUI.tabIndexFromPoint(renderer, Rect{0, tabTop, renderer.getScreenWidth(), metrics.tabBarHeight}, tabs, tx, ty,
+    if (!isGroupPage() && GUI.tabIndexFromPoint(renderer, Rect{0, tabTop, renderer.getScreenWidth(), metrics.tabBarHeight}, tabs, tx, ty,
                               touchedCategory)) {
       if (selectedCategoryIndex != touchedCategory || selectedSettingIndex != 0) {
         selectedCategoryIndex = touchedCategory;
@@ -257,7 +306,7 @@ void SettingsActivity::loop() {
   if (mappedInput.wasScreenTapped(tx, ty)) {
     int tappedCategory = -1;
     const auto tabs = buildTabs();
-    if (GUI.tabIndexFromPoint(renderer, Rect{0, tabTop, renderer.getScreenWidth(), metrics.tabBarHeight}, tabs, tx, ty,
+    if (!isGroupPage() && GUI.tabIndexFromPoint(renderer, Rect{0, tabTop, renderer.getScreenWidth(), metrics.tabBarHeight}, tabs, tx, ty,
                               tappedCategory)) {
       selectedCategoryIndex = tappedCategory;
       selectedSettingIndex = 0;
@@ -293,6 +342,22 @@ void SettingsActivity::loop() {
     selectedSettingIndex =
         ButtonNavigator::previousPageIndex(selectedSettingIndex, settingsCount + 1, settingsPageItems);
     requestUpdate();
+    return;
+  }
+
+  if (isGroupPage()) {
+    // Rows only (no tab row to land on), and no category change by holding.
+    if (settingsCount > 0) {
+      buttonNavigator.onNextRelease([this] {
+        selectedSettingIndex = ButtonNavigator::nextIndex(selectedSettingIndex - 1, settingsCount) + 1;
+        requestUpdate();
+      });
+      buttonNavigator.onPreviousRelease([this] {
+        selectedSettingIndex = ButtonNavigator::previousIndex(selectedSettingIndex - 1, settingsCount) + 1;
+        requestUpdate();
+      });
+    }
+    selectedSettingIndex = std::max(1, std::min(selectedSettingIndex, std::max(1, settingsCount)));
     return;
   }
 
@@ -449,6 +514,25 @@ void SettingsActivity::toggleCurrentSetting() {
         startActivityForResult(std::make_unique<BleSettingsActivity>(renderer, mappedInput),
                                [this](const ActivityResult&) { requestUpdate(); });
         break;
+      case SettingAction::UiFont:
+        openUiFontPicker();
+        break;
+      case SettingAction::ControlsFront:
+        openControlsGroup(controls_groups::Group::Front);
+        break;
+      case SettingAction::ControlsSide:
+        openControlsGroup(controls_groups::Group::Side);
+        break;
+      case SettingAction::ControlsPower:
+        openControlsGroup(controls_groups::Group::Power);
+        break;
+      case SettingAction::ControlsTouch:
+        openControlsGroup(controls_groups::Group::Touch);
+        break;
+      case SettingAction::About:
+        startActivityForResult(std::make_unique<AboutActivity>(renderer, mappedInput),
+                               [this](const ActivityResult&) { requestUpdate(); });
+        break;
       case SettingAction::None:
         // Do nothing
         break;
@@ -476,6 +560,76 @@ void SettingsActivity::openSleepTimeoutPicker() {
         }
         requestUpdate();
       });
+}
+
+// Display -> UI font (CrossPoint 2.1.0 SettingsActivity UiFont, adapted to OptionPopup): "Default"
+// first, then every family SdCardFontSystem::offersUiFont() accepts, current one marked. A choice is
+// applied at once; one that does not load keeps the previous UI font and says so.
+void SettingsActivity::openUiFontPicker() {
+  const auto& families = sdFontSystem.registry().getFamilies();
+  std::vector<std::string> labels;
+  std::vector<std::string> names;
+  labels.reserve(families.size() + 1);
+  names.reserve(families.size() + 1);
+  labels.emplace_back(tr(STR_DEFAULT_VALUE));
+  names.emplace_back();
+  int current = 0;
+  for (const auto& family : families) {
+    if (!SdCardFontSystem::offersUiFont(family)) continue;
+    if (family.name == sdFontSystem.activeUiFontName()) current = static_cast<int>(names.size());
+    labels.push_back(family.label());
+    names.push_back(family.name);
+  }
+  optionPopup.show(StrId::STR_UI_FONT, labels, current, [this, names](const int idx) {
+    if (idx < 0 || idx >= static_cast<int>(names.size())) return;
+    const std::string& name = names[idx];
+    bool applied = false;
+    {
+      RenderLock lock;
+      if (name == sdFontSystem.activeUiFontName() && name == SETTINGS.uiFontFamilyName) return;
+      const std::string previous = sdFontSystem.activeUiFontName();
+      applied = sdFontSystem.applyUiFont(renderer, name.c_str());
+      if (!applied) sdFontSystem.applyUiFont(renderer, previous.c_str());  // "" restores the default
+    }
+    if (!applied) {
+      const char* options[] = {tr(STR_OK_BUTTON)};
+      optionPopup.show(tr(STR_UI_FONT_LOAD_FAILED), options, 1, 0, [](int) {});
+      requestUpdate();
+      return;
+    }
+    if (name != SETTINGS.uiFontFamilyName) {
+      snprintf(SETTINGS.uiFontFamilyName, sizeof(SETTINGS.uiFontFamilyName), "%s", name.c_str());
+      SETTINGS.saveToFile();
+    }
+    rebuildSettingsLists();
+    requestUpdate();
+  });
+  requestUpdate();
+}
+
+const char* SettingsActivity::groupTitle() const {
+  switch (controlsGroup) {
+    case controls_groups::Group::Front:
+      return tr(STR_FRONT_BUTTONS);
+    case controls_groups::Group::Side:
+      return tr(STR_SIDE_BUTTONS);
+    case controls_groups::Group::Power:
+      return tr(STR_POWER_BUTTON);
+    case controls_groups::Group::Touch:
+      return tr(STR_TAPS_AND_GESTURES);
+    case controls_groups::Group::Root:
+      break;
+  }
+  return tr(STR_CAT_CONTROLS);
+}
+
+void SettingsActivity::openControlsGroup(const controls_groups::Group group) {
+  startActivityForResult(std::make_unique<SettingsActivity>(renderer, mappedInput, group),
+                         [this](const ActivityResult&) {
+                           // A changed power-button action shows or hides its footnote row.
+                           rebuildSettingsLists();
+                           requestUpdate();
+                         });
 }
 
 void SettingsActivity::openDeviceNameEditor() {
@@ -524,8 +678,13 @@ void SettingsActivity::render(RenderLock&&) {
 
   std::vector<TabInfo> tabs;
   tabs.reserve(categoryCount);
-  for (int i = 0; i < categoryCount; i++) {
-    tabs.push_back({I18N.get(categoryNames[i]), selectedCategoryIndex == i});
+  if (isGroupPage()) {
+    // Same geometry as the tabs, so rows sit where they do on the Controls tab.
+    tabs.push_back({groupTitle(), true});
+  } else {
+    for (int i = 0; i < categoryCount; i++) {
+      tabs.push_back({I18N.get(categoryNames[i]), selectedCategoryIndex == i});
+    }
   }
   GUI.drawTabBar(renderer, Rect{0, metrics.topPadding + metrics.headerHeight, pageWidth, metrics.tabBarHeight}, tabs,
                  selectedSettingIndex == 0);
@@ -543,6 +702,17 @@ void SettingsActivity::render(RenderLock&&) {
         std::string valueText = "";
         if (setting.nameId == StrId::STR_DEVICE_NAME) {
           valueText = SETTINGS.getEffectiveDeviceName();
+        } else if (setting.action == SettingAction::UiFont) {
+          const char* active = sdFontSystem.activeUiFontName();
+          if (active[0] != '\0') {
+            const auto* family = sdFontSystem.registry().findFamily(active);
+            valueText = family ? family->label() : std::string(active);
+          } else if (SETTINGS.uiFontFamilyName[0] != '\0') {
+            // Saved but not on this card (or not loadable now): the default fonts render the UI.
+            valueText = tr(STR_UI_FONT_UNAVAILABLE);
+          } else {
+            valueText = tr(STR_DEFAULT_VALUE);
+          }
         } else if (setting.type == SettingType::TOGGLE && setting.valuePtr != nullptr) {
           const bool value = SETTINGS.*(setting.valuePtr);
           valueText = value ? tr(STR_STATE_ON) : tr(STR_STATE_OFF);
@@ -576,7 +746,9 @@ void SettingsActivity::render(RenderLock&&) {
 
   // Draw help text
   const auto isSelectNotToggle = [](const StrId nameId) {
-    return nameId == StrId::STR_TIME_TO_SLEEP || nameId == StrId::STR_DEVICE_NAME;
+    return nameId == StrId::STR_TIME_TO_SLEEP || nameId == StrId::STR_DEVICE_NAME || nameId == StrId::STR_UI_FONT ||
+           nameId == StrId::STR_FRONT_BUTTONS || nameId == StrId::STR_SIDE_BUTTONS ||
+           nameId == StrId::STR_POWER_BUTTON || nameId == StrId::STR_TAPS_AND_GESTURES || nameId == StrId::STR_ABOUT;
   };
   const auto confirmLabel =
       (selectedSettingIndex == 0)
