@@ -4,8 +4,14 @@
 add_executable(BookOrbitLibraryStoreTest
   BookOrbitLibraryStoreTest.cpp
   BookOrbitCatalogCacheTest.cpp
+  BookOrbitCatalogSnapshotTest.cpp
+  BookOrbitBulkDownloadTest.cpp
+  BookOrbitDashboardCacheTest.cpp
   ${REPO_ROOT}/src/util/BookOrbitLibraryStore.cpp
   ${REPO_ROOT}/src/util/BookOrbitCatalogCache.cpp
+  ${REPO_ROOT}/src/util/BookOrbitCatalogSnapshot.cpp
+  ${REPO_ROOT}/src/util/BookOrbitBulkDownload.cpp
+  ${REPO_ROOT}/src/util/BookOrbitDashboardCache.cpp
   ${REPO_ROOT}/src/util/StringUtils.cpp
   ${REPO_ROOT}/lib/KOReaderSync/BookOrbitOwnerId.cpp
   ${REPO_ROOT}/lib/Utf8/Utf8.cpp
