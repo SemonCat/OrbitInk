@@ -79,8 +79,12 @@ bool switchOn();
 // Stop the radio (waiting up to 1 s).
 bool switchOff();
 void scan(uint32_t durationMs);
-// Pair (or connect) this remote. It becomes the chosen one only once it links (service()).
+// Pair (or connect) this remote. It becomes the chosen one only once it links with its own
+// address and is bonded (service()). A previous candidate is cancelled first.
 bool pair(const char* addr, const char* name);
+// Abandon the candidate (timeout, failure, screen closed): its link is dropped and any bond the
+// stack made for it is forgotten. The chosen remote is untouched.
+void cancelPairing();
 // Connection work while the settings screen is open. True when the Config changed (a remote being
 // paired linked and became the chosen one; every other bond was forgotten): the host saves it.
 bool service();

@@ -46,6 +46,12 @@ Why lastWhy = Why::Off;
 char pairingAddr[sizeof(Config::peerAddr)] = "";
 char pairingName[sizeof(Config::peerName)] = "";
 bool pairingScreen = false;
+// Set when the radio came up and the chosen remote was not among the bonds: fail closed until the
+// user pairs again (the reader never starts the radio for it meanwhile).
+bool bondMissing = false;
+// Address of the link the queued keys belong to ("" = none). A change of link drains the queue:
+// keys a previous (or rejected) link left behind never act for the new one.
+char keyOwnerAddr[sizeof(Config::peerAddr)] = "";
 
 void say(const bool error, const char* format, ...) {
   va_list args;
@@ -67,6 +73,7 @@ Inputs inputsFor(const Scene& s) {
   in.storageBusy = s.storageBusy;
   in.where = pairingScreen ? Where::PairingScreen : s.where;
   in.hasBond = config->peerAddr[0] != '\0';
+  in.bondMissing = bondMissing;
   in.pageShown = s.pageShown;
   in.bookIndexing = s.bookIndexing;
   in.heapHeld = heapHeld;
@@ -119,13 +126,11 @@ bool startRadio(const Inputs& in) {
   return true;
 }
 
-// Known paired device only: a link to anything else is dropped before a single key is read.
-bool linkedToChosen() {
-  if (!port::connected()) return false;
-  if (peerAllowed(*config, port::linkedAddr(), port::linkedName())) return true;
-  if (pairingAddr[0] != '\0') return false;  // the settings screen decides about a candidate
-  say(true, "Dropping link to a remote that is not the paired one\n");
-  port::disconnect();
+bool isBonded(const char* addr) {
+  if (addr == nullptr || addr[0] == '\0') return false;
+  for (uint8_t i = 0; i < port::bondCount(); ++i) {
+    if (sameAddr(port::bond(i).addr, addr)) return true;
+  }
   return false;
 }
 
@@ -133,6 +138,57 @@ void drainKeys() {
   port::KeyPress key;
   while (port::popKey(key)) {
   }
+}
+
+// Keys in the SDK's queue carry no peer: they belong to whatever link was up when they arrived.
+// Whenever the link the runtime would read keys for changes (up, down, or another address), what
+// is queued is dropped first.
+void followKeyOwner(const char* addr) {
+  const char* owner = addr != nullptr ? addr : "";
+  if (strcmp(owner, keyOwnerAddr) == 0) return;
+  drainKeys();
+  snprintf(keyOwnerAddr, sizeof(keyOwnerAddr), "%s", owner);
+}
+
+// Known paired device only, failing closed: a link that is not provably the chosen, bonded remote
+// is dropped before a single key is read.
+bool linkedToChosen() {
+  if (!port::connected()) {
+    followKeyOwner("");
+    return false;
+  }
+  const char* addr = port::linkedAddr();
+  if (peerAllowed(*config, addr, isBonded(config->peerAddr))) {
+    followKeyOwner(addr);
+    return true;
+  }
+  followKeyOwner("");
+  // A candidate being paired on the settings screen is service()'s to judge, not dropped here.
+  if (pairingAddr[0] != '\0' && (addr[0] == '\0' || sameAddr(addr, pairingAddr))) return false;
+  say(true, "Dropping link %s: not the paired, bonded remote\n", addr[0] != '\0' ? addr : "(address unknown)");
+  port::disconnect();
+  return false;
+}
+
+// After the stack came up the bonds are known. The chosen remote missing from them (NVS erased
+// by a reflash, settings from another device's card) fails closed until the user pairs again;
+// bonds of other remotes are forgotten, since the SDK's own reconnect would try every bond.
+bool checkBonds() {
+  if (config->peerAddr[0] == '\0') return true;
+  if (!isBonded(config->peerAddr)) {
+    bondMissing = true;
+    lastWhy = Why::BondMissing;
+    say(true, "Chosen remote %s is not bonded; pair it again\n", config->peerAddr);
+    return false;
+  }
+  for (uint8_t i = port::bondCount(); i > 0; --i) {
+    const Peer other = port::bond(static_cast<uint8_t>(i - 1));
+    if (other.addr != nullptr && !sameAddr(other.addr, config->peerAddr)) {
+      say(false, "Forgetting extra bond %s\n", other.addr);
+      port::forget(other.addr);
+    }
+  }
+  return true;
 }
 
 }  // namespace
@@ -222,7 +278,11 @@ bool tick(const Scene& s) {
       // One attempt per visit, heap refusal included: retrying every pass would churn the heap.
       visitStarted = true;
       if (why == Why::Ok && startRadio(in)) {
-        port::armReconnect(config->peerAddr);
+        if (checkBonds()) {
+          port::armReconnect(config->peerAddr);
+        } else {
+          stopRadio(0);
+        }
       }
     }
   } else if (!port::running()) {
@@ -266,15 +326,31 @@ bool switchOn() {
   const Why why = startVerdict(in);
   lastWhy = why;
   if (why != Why::Ok) return false;
-  return startRadio(in);
+  if (!startRadio(in)) return false;
+  checkBonds();  // a missing chosen bond is reported; the screen is where it gets paired again
+  return true;
 }
 
 bool switchOff() {
+  cancelPairing();
   pairingScreen = false;
+  drainKeys();
+  keyOwnerAddr[0] = '\0';
+  return stopRadio(1000);
+}
+
+void cancelPairing() {
+  if (pairingAddr[0] == '\0') return;
+  // A candidate never becomes the chosen remote unless service() accepted it. Whatever the SDK
+  // bonded or connected for it meanwhile goes, so it cannot come back on a later reconnect.
+  if (!sameAddr(pairingAddr, config->peerAddr)) {
+    if (port::connected() && sameAddr(port::linkedAddr(), pairingAddr)) port::disconnect();
+    if (port::running() && isBonded(pairingAddr)) port::forget(pairingAddr);
+  }
+  say(false, "Pairing with %s cancelled\n", pairingAddr);
   pairingAddr[0] = '\0';
   pairingName[0] = '\0';
   drainKeys();
-  return stopRadio(1000);
 }
 
 void scan(const uint32_t durationMs) {
@@ -282,7 +358,7 @@ void scan(const uint32_t durationMs) {
 }
 
 bool pair(const char* addr, const char* name) {
-  pairingAddr[0] = '\0';
+  cancelPairing();
   if (addr == nullptr || addr[0] == '\0' || !port::running()) return false;
   port::scan(0);
   if (!port::connect(addr)) return false;
@@ -294,25 +370,27 @@ bool pair(const char* addr, const char* name) {
 bool service() {
   port::poll();
   if (pairingAddr[0] == '\0' || !port::connected()) return false;
+  // Only the candidate itself, identified by its actual address and bonded by the stack, becomes
+  // the chosen remote. An unknown address (ambiguous link) or another remote that reconnected in
+  // the meantime is never taken for it.
   const char* addr = port::linkedAddr();
+  if (!sameAddr(addr, pairingAddr) || !isBonded(pairingAddr)) return false;
   const char* name = port::linkedName();
-  // The X3 SDK cannot report the linked address: the remote that linked right after connect() to
-  // the candidate is the candidate.
-  if (addr != nullptr && addr[0] != '\0' && strncasecmp(addr, pairingAddr, sizeof(pairingAddr)) != 0) return false;
   copyField(config->peerAddr, pairingAddr, sizeof(config->peerAddr));
   copyField(config->peerName, name != nullptr && name[0] != '\0' ? name : pairingName, sizeof(config->peerName));
   config->prevKeyUsage = kUsageNone;
   config->nextKeyUsage = kUsageNone;
+  bondMissing = false;
   // One bond only: the SDK's own reconnect cycles through every bond, and only this remote may
   // ever come back.
   for (uint8_t i = port::bondCount(); i > 0; --i) {
     const Peer other = port::bond(static_cast<uint8_t>(i - 1));
-    if (other.addr != nullptr && strncasecmp(other.addr, config->peerAddr, sizeof(config->peerAddr)) != 0) {
-      port::forget(other.addr);
-    }
+    if (other.addr != nullptr && !sameAddr(other.addr, config->peerAddr)) port::forget(other.addr);
   }
   pairingAddr[0] = '\0';
   pairingName[0] = '\0';
+  drainKeys();
+  snprintf(keyOwnerAddr, sizeof(keyOwnerAddr), "%s", config->peerAddr);
   say(false, "Paired remote %s\n", config->peerAddr);
   return true;
 }
@@ -327,7 +405,10 @@ bool forgetAll() {
   config->peerName[0] = '\0';
   config->prevKeyUsage = kUsageNone;
   config->nextKeyUsage = kUsageNone;
+  bondMissing = false;
   if (port::connected()) port::disconnect();
+  drainKeys();
+  keyOwnerAddr[0] = '\0';
   return changed;
 }
 
@@ -337,9 +418,14 @@ Peer linked() { return {port::linkedAddr(), port::linkedName()}; }
 
 bool pollKey(uint8_t& usage, uint8_t& mods) {
   port::poll();
+  // Decided before reading: a link change drains the queue, and an unproven link reads nothing.
+  if (!linkedToChosen()) {
+    drainKeys();
+    return false;
+  }
   port::KeyPress key;
   while (port::popKey(key)) {
-    if (!key.pressed || !linkedToChosen()) continue;
+    if (!key.pressed) continue;
     usage = key.keycode;
     mods = key.mods;
     return true;
@@ -372,6 +458,8 @@ void resetForTests() {
   pairingAddr[0] = '\0';
   pairingName[0] = '\0';
   pairingScreen = false;
+  bondMissing = false;
+  keyOwnerAddr[0] = '\0';
 }
 }  // namespace detail
 #endif

@@ -1,13 +1,18 @@
 // RadioPort over the pinned SDK's BleKeyboardHost. Two API generations are supported:
 //   - freeink-sdk-x4c @5e94fe7 (X4C): end(timeout) -> bool, isStopping(), connectedAddr(),
 //     armSelectedPeerReconnect(). Detected by its BleRemoteProfiles.h header.
-//   - freeink-sdk @566fce3 (X3): end() is void and blocks until the stack is down, the linked
-//     address is not reported and poll() reconnects every bond (the runtime keeps one bond only).
+//   - freeink-sdk @566fce3 (X3): end() is void and blocks until the stack is down, the SDK does
+//     not report the linked address and poll() reconnects every bond (the runtime keeps one).
+// On both, the linked address comes from NimBLE's connected client (resolveLinkedAddr()).
 // Neither SDK checkout is modified.
 #if defined(FREEINK_CAP_BLE_HID_HOST) && FREEINK_CAP_BLE_HID_HOST
 
 #include <BleKeyboardHost.h>
+#include <NimBLEDevice.h>
 #include <esp_timer.h>
+
+#include <cstdio>
+#include <cstring>
 
 #include "RadioPort.h"
 
@@ -20,11 +25,50 @@
 namespace bleturner::port {
 namespace {
 freeink::BleKeyboardHost& hid() { return freeink::BleKeyboardHost::getInstance(); }
+
+// The actual peer of the live link, read from NimBLE itself (the SDK's own client is one of
+// NimBLEDevice's clients) rather than from what the SDK was asked to connect to. "" whenever it is
+// not exactly one connected client with a non-null address, or when the X4C SDK's own report
+// disagrees: the runtime then fails closed. Resolved once per link; a dropped link clears it.
+char resolvedAddr[18] = "";
+bool resolved = false;
+int64_t resolvedAtUs = 0;
+// A definite answer is re-checked this often while the link stays up, so a drop and reconnect to
+// another remote between two polls is still seen (getConnectedClients() allocates; not per call).
+constexpr int64_t RECHECK_US = 500 * 1000;
+
+const char* resolveLinkedAddr() {
+  if (!hid().isRunning() || !hid().isConnected()) {
+    resolved = false;
+    resolvedAddr[0] = '\0';
+    return resolvedAddr;
+  }
+  const int64_t now = esp_timer_get_time();
+  if (resolved && now - resolvedAtUs < RECHECK_US) return resolvedAddr;
+  resolvedAtUs = now;
+  resolvedAddr[0] = '\0';
+  const std::vector<NimBLEClient*> clients = NimBLEDevice::getConnectedClients();
+  if (clients.size() == 1 && clients[0] != nullptr) {
+    const NimBLEAddress peer = clients[0]->getPeerAddress();
+    if (!peer.isNull()) snprintf(resolvedAddr, sizeof(resolvedAddr), "%s", peer.toString().c_str());
+  }
+#if BLETURNER_SDK_HAS_STOPPING
+  const char* sdk = hid().connectedAddr();
+  if (resolvedAddr[0] != '\0' && sdk != nullptr && sdk[0] != '\0' && strcasecmp(sdk, resolvedAddr) != 0) {
+    resolvedAddr[0] = '\0';  // two answers for one link: ambiguous
+  }
+#endif
+  // Only a definite answer is kept; an empty one is retried on the next call.
+  resolved = resolvedAddr[0] != '\0';
+  return resolvedAddr;
+}
 }  // namespace
 
 bool compiledIn() { return true; }
 bool begin() { return hid().begin("OrbitInk"); }
 bool end(const uint32_t timeoutMs) {
+  resolved = false;
+  resolvedAddr[0] = '\0';
 #if BLETURNER_SDK_HAS_STOPPING
   return hid().end(timeoutMs);
 #else
@@ -55,13 +99,7 @@ bool popKey(KeyPress& out) {
   return true;
 }
 
-const char* linkedAddr() {
-#if BLETURNER_SDK_HAS_STOPPING
-  return hid().isConnected() ? hid().connectedAddr() : "";
-#else
-  return "";
-#endif
-}
+const char* linkedAddr() { return resolveLinkedAddr(); }
 const char* linkedName() { return hid().isConnected() ? hid().connectedName() : ""; }
 
 bool armReconnect(const char* addr) {
@@ -82,7 +120,11 @@ void scan(const uint32_t durationMs) {
   }
 }
 bool connect(const char* addr) { return hid().connect(addr); }
-void disconnect() { hid().disconnect(); }
+void disconnect() {
+  resolved = false;
+  resolvedAddr[0] = '\0';
+  hid().disconnect();
+}
 void forget(const char* addr) { hid().forget(addr); }
 bool takeConnectFailure(char* out, const size_t outLen) { return hid().takeConnectFailure(out, outLen); }
 uint8_t bondCount() { return hid().pairedCount(); }

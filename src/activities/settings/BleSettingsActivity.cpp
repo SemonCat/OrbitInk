@@ -121,6 +121,7 @@ std::string BleSettingsActivity::statusText() const {
   if (!st.compiledIn) return tr(STR_BLE_UNAVAILABLE);
   if (!c.enabled) return "";
   if (!st.memoryReserved) return tr(STR_BLE_RESTART_NEEDED);
+  if (st.why == bleturner::Why::BondMissing) return tr(STR_BLE_REPAIR_NEEDED);
   if (pairing_) return tr(STR_BLE_CONNECTING);
   if (pairFailed_) return tr(STR_BLE_PAIR_FAILED);
   if (keySaved_) return tr(STR_BLE_KEY_SAVED);
@@ -205,6 +206,9 @@ void BleSettingsActivity::loop() {
   if (pairing_) {
     char reason[48];
     if (bleturner::takeConnectFailure(reason, sizeof(reason)) || now - pairStartedMs_ > PAIR_TIMEOUT_MS) {
+      // A failed or timed-out candidate is dropped (and any bond made for it forgotten); the
+      // previously paired remote, if any, stays the chosen one.
+      bleturner::cancelPairing();
       pairing_ = false;
       pairFailed_ = true;
       requestUpdate();
@@ -236,6 +240,12 @@ void BleSettingsActivity::loop() {
   }
 
   if (mappedInput.wasPressed(MappedInputManager::Button::Back)) {
+    if (pairing_) {
+      bleturner::cancelPairing();  // Back first cancels a pairing in flight
+      pairing_ = false;
+      requestUpdate();
+      return;
+    }
     finish();
     return;
   }

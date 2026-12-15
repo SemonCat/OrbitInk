@@ -32,6 +32,7 @@ class BlePageTurner : public ::testing::Test {
   void SetUp() override {
     bleturner::detail::resetForTests();
     radio = FakeRadio{};
+    radio.bonds = {{kRemote, "Free3"}};
     gHeap = {200000, 100000};
     gWifi = false;
     gReleaseOk = true;
@@ -92,18 +93,19 @@ TEST(BlePolicy, DefaultKeysLearnedKeysAndModifiers) {
   EXPECT_EQ(bleturner::pageActionFor(c, 0x04, 0), bleturner::Action::None);
 }
 
-TEST(BlePolicy, OnlyThePairedRemoteIsAllowed) {
+TEST(BlePolicy, OnlyThePairedBondedAddressIsAllowed) {
   bleturner::Config c;
-  EXPECT_FALSE(bleturner::peerAllowed(c, kRemote, "Free3"));  // nothing paired
+  EXPECT_FALSE(bleturner::peerAllowed(c, kRemote, true));  // nothing paired
   strcpy(c.peerAddr, kRemote);
   strcpy(c.peerName, "Free3");
-  EXPECT_TRUE(bleturner::peerAllowed(c, kRemote, "anything"));
-  EXPECT_TRUE(bleturner::peerAllowed(c, "aa:bb:cc:dd:ee:01", ""));
-  EXPECT_FALSE(bleturner::peerAllowed(c, kStranger, "Free3"));  // address wins over a matching name
-  // X3 SDK: no address reported, the paired name stands in.
-  EXPECT_TRUE(bleturner::peerAllowed(c, "", "Free3"));
-  EXPECT_FALSE(bleturner::peerAllowed(c, "", "Other"));
-  EXPECT_FALSE(bleturner::peerAllowed(c, "", ""));
+  EXPECT_TRUE(bleturner::peerAllowed(c, kRemote, true));
+  EXPECT_TRUE(bleturner::peerAllowed(c, "aa:bb:cc:dd:ee:01", true));
+  EXPECT_FALSE(bleturner::peerAllowed(c, kStranger, true));
+  // Fail closed: no address (ambiguous or unresolved link), or the chosen remote not bonded.
+  EXPECT_FALSE(bleturner::peerAllowed(c, "", true));
+  EXPECT_FALSE(bleturner::peerAllowed(c, nullptr, true));
+  EXPECT_FALSE(bleturner::peerAllowed(c, kRemote, false));
+  EXPECT_FALSE(bleturner::peerAllowed(c, "AA:BB:CC:DD:EE:0", true));  // a prefix is not the address
 }
 
 TEST(BlePolicy, HardStopsOutrankEverything) {
@@ -145,6 +147,9 @@ TEST_F(BlePageTurner, PressesOfThePairedRemoteGoOnlyThroughDeliver) {
   ASSERT_TRUE(radio.running);
   EXPECT_EQ(radio.armed, kRemote);
   radio.link(kRemote, "Free3");
+  // The pass that first sees a link drops whatever was queued before it (fail closed): a press
+  // counts from the pass after the link came up.
+  bleturner::tick(reader());
   press(bleturner::kUsageRight);
   press(bleturner::kUsageLeft);
   EXPECT_TRUE(bleturner::tick(reader()));
@@ -165,16 +170,70 @@ TEST_F(BlePageTurner, AnUnknownRemoteIsDroppedBeforeAnyKeyIsRead) {
   EXPECT_EQ(radio.disconnects, 1);
 }
 
-TEST_F(BlePageTurner, X3SdkWithoutAddressesFallsBackToThePairedName) {
-  radio.reportsAddr = false;
+TEST_F(BlePageTurner, AnUnresolvedAddressFailsClosedEvenWithThePairedName) {
+  radio.reportsAddr = false;  // NimBLE could not tell which peer is linked
   bleturner::tick(reader());
-  radio.link("", "Other");
+  radio.link(kRemote, "Free3");
+  press(bleturner::kUsageRight);
+  EXPECT_FALSE(bleturner::tick(reader()));
+  EXPECT_TRUE(gDelivered.empty());
+  EXPECT_EQ(radio.disconnects, 1);
+}
+
+TEST_F(BlePageTurner, ASameNamedRemoteWithAnotherAddressIsRejected) {
+  radio.bonds.push_back({kStranger, "Free3"});  // e.g. NVS kept an older bond of the same model
+  bleturner::tick(reader());
+  // The extra bond was forgotten as the radio came up: the SDK's reconnect cannot pick it.
+  ASSERT_EQ(radio.bonds.size(), 1u);
+  EXPECT_EQ(radio.bonds[0].first, kRemote);
+  radio.link(kStranger, "Free3");
   press(bleturner::kUsageRight);
   bleturner::tick(reader());
   EXPECT_TRUE(gDelivered.empty());
-  radio.link("", "Free3");
+  EXPECT_EQ(radio.disconnects, 1);
+}
+
+TEST_F(BlePageTurner, AChosenRemoteMissingFromTheBondsFailsClosed) {
+  radio.bonds.clear();  // reflashed NVS, or settings from another device's card
+  bleturner::tick(reader());
+  EXPECT_EQ(radio.begins, 1);
+  EXPECT_FALSE(radio.running);  // stopped again at once
+  EXPECT_EQ(bleturner::status().why, bleturner::Why::BondMissing);
+  bleturner::tick(reader(2));  // later visits do not retry until it is paired again
+  EXPECT_EQ(radio.begins, 1);
+  EXPECT_EQ(bleturner::status().why, bleturner::Why::BondMissing);
+  // A link reporting the right address is still refused while the bond is missing.
+  ASSERT_TRUE(bleturner::switchOn());
+  radio.link(kRemote, "Free3");
+  press(bleturner::kUsageRight);
+  uint8_t usage = 0, mods = 0;
+  EXPECT_FALSE(bleturner::pollKey(usage, mods));
+}
+
+TEST_F(BlePageTurner, KeysQueuedForAnotherLinkNeverAct) {
+  bleturner::tick(reader());
+  // A stranger links and presses; its link is dropped and its keys with it.
+  radio.link(kStranger, "Other");
+  press(bleturner::kUsageRight);
+  bleturner::tick(reader());
+  EXPECT_TRUE(gDelivered.empty());
+  // Keys that arrive while nothing is linked (a late frame of the dropped link) are not carried
+  // into the chosen remote's link.
+  press(bleturner::kUsageLeft);
+  radio.link(kRemote, "Free3");
+  bleturner::tick(reader());
+  EXPECT_TRUE(gDelivered.empty());
+  // The chosen remote's own presses after its link came up do act.
   press(bleturner::kUsageRight);
   EXPECT_TRUE(bleturner::tick(reader()));
+  ASSERT_EQ(gDelivered.size(), 1u);
+  EXPECT_EQ(gDelivered[0], bleturner::Action::NextPage);
+  // Link drops and comes back: what was queued in between is dropped too.
+  radio.connected = false;
+  bleturner::tick(reader());
+  press(bleturner::kUsageRight);
+  radio.link(kRemote, "Free3");
+  bleturner::tick(reader());
   EXPECT_EQ(gDelivered.size(), 1u);
 }
 
@@ -291,8 +350,9 @@ TEST_F(BlePageTurner, PairingKeepsOneBondAndLearnsKeysWithoutTurningPages) {
   EXPECT_EQ(radio.connectTarget, kRemote);
   EXPECT_FALSE(bleturner::service());  // not linked yet: the choice is unchanged
   EXPECT_EQ(config.peerAddr[0], '\0');
-  radio.bonds.push_back({kRemote, "Free3"});
   radio.link(kRemote, "Free3");
+  EXPECT_FALSE(bleturner::service());  // linked but not bonded yet
+  radio.bonds.push_back({kRemote, "Free3"});
   ASSERT_TRUE(bleturner::service());
   EXPECT_STREQ(config.peerAddr, kRemote);
   ASSERT_EQ(radio.bonds.size(), 1u);
@@ -314,10 +374,50 @@ TEST_F(BlePageTurner, PairingKeepsOneBondAndLearnsKeysWithoutTurningPages) {
   EXPECT_TRUE(radio.bonds.empty());
 }
 
-TEST_F(BlePageTurner, AFailedPairingLeavesTheChosenRemote) {
+TEST_F(BlePageTurner, PairingNeverTakesAnUnknownOrDifferentLinkForTheCandidate) {
   ASSERT_TRUE(bleturner::switchOn());
   ASSERT_TRUE(bleturner::pair(kStranger, "New"));
+  radio.bonds.push_back({kStranger, "New"});
   radio.link(kRemote, "Free3");  // the old remote reconnected instead
   EXPECT_FALSE(bleturner::service());
   EXPECT_STREQ(config.peerAddr, kRemote);
+  radio.reportsAddr = false;  // address unresolved: never assumed to be the candidate
+  radio.link(kStranger, "New");
+  EXPECT_FALSE(bleturner::service());
+  EXPECT_STREQ(config.peerAddr, kRemote);
+}
+
+TEST_F(BlePageTurner, AFailedOrCancelledPairingForgetsTheCandidate) {
+  ASSERT_TRUE(bleturner::switchOn());
+  ASSERT_TRUE(bleturner::pair(kStranger, "New"));
+  radio.bonds.push_back({kStranger, "New"});  // the stack bonded it before the pairing failed
+  radio.link(kStranger, "New");
+  bleturner::cancelPairing();
+  EXPECT_STREQ(config.peerAddr, kRemote);
+  ASSERT_EQ(radio.bonds.size(), 1u);
+  EXPECT_EQ(radio.bonds[0].first, kRemote);
+  EXPECT_FALSE(radio.connected);
+  // The cancelled candidate reconnecting later is a stranger.
+  bleturner::switchOff();
+  bleturner::tick(reader());
+  radio.link(kStranger, "New");
+  press(bleturner::kUsageRight);
+  bleturner::tick(reader());
+  EXPECT_TRUE(gDelivered.empty());
+  // Closing the screen mid-pairing cancels the same way.
+  ASSERT_TRUE(bleturner::switchOn());
+  ASSERT_TRUE(bleturner::pair(kStranger, "New"));
+  radio.bonds.push_back({kStranger, "New"});
+  ASSERT_TRUE(bleturner::switchOff());
+  ASSERT_EQ(radio.bonds.size(), 1u);
+  EXPECT_EQ(radio.bonds[0].first, kRemote);
+}
+
+TEST_F(BlePageTurner, WifiStillExcludesThePairingRadio) {
+  ASSERT_TRUE(bleturner::switchOn());
+  ASSERT_TRUE(bleturner::beforeWifi(1000));
+  EXPECT_FALSE(radio.running);
+  gWifi = true;
+  EXPECT_FALSE(bleturner::switchOn());
+  EXPECT_EQ(radio.begins, 1);
 }

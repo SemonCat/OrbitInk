@@ -87,15 +87,16 @@ constexpr bool learnKey(Config& c, const bool next, const uint8_t usage) {
   return true;
 }
 
-// Known paired device only. The newer SDK reports the linked address; the X3 SDK only its name,
-// so there the name of the paired remote stands in (the X3 keeps a single bond, see Runtime.cpp).
-inline bool peerAllowed(const Config& c, const char* linkedAddr, const char* linkedName) {
-  if (c.peerAddr[0] == '\0') return false;
-  if (linkedAddr != nullptr && linkedAddr[0] != '\0') {
-    return strncasecmp(linkedAddr, c.peerAddr, sizeof(c.peerAddr)) == 0;
-  }
-  return linkedName != nullptr && linkedName[0] != '\0' && c.peerName[0] != '\0' &&
-         strncmp(linkedName, c.peerName, sizeof(c.peerName)) == 0;
+// Known paired device only, failing closed. The live link must report its actual peer address
+// (SdkRadio.cpp resolves it from NimBLE's connected client on both SDK pins; "" when it cannot,
+// e.g. no or more than one connected client), that address must be the chosen remote's, and the
+// chosen remote must still be a bond in NVS. A matching device NAME never suffices: two remotes of
+// one model share it.
+inline bool sameAddr(const char* a, const char* b) {
+  return a != nullptr && b != nullptr && a[0] != '\0' && strncasecmp(a, b, 17) == 0 && strlen(a) == strlen(b);
+}
+inline bool peerAllowed(const Config& c, const char* linkedAddr, const bool chosenIsBonded) {
+  return c.peerAddr[0] != '\0' && chosenIsBonded && sameAddr(linkedAddr, c.peerAddr);
 }
 
 enum class Why : uint8_t {
@@ -107,6 +108,7 @@ enum class Why : uint8_t {
   StorageBusy,        // USB drive or file transfer owns the card
   NotReading,         // no book in front, and not the pairing screen
   NoBond,             // no remote chosen: nothing the radio could link to
+  BondMissing,        // the chosen remote is not bonded in NVS (reflash, other card): pair again
   PageNotShown,       // the book has not painted its page yet
   Indexing,           // the book still builds a section and needs the heap
   HeapHeld,           // the radio was stopped for the heap in this visit
@@ -146,6 +148,7 @@ struct Inputs {
   bool storageBusy = false;
   Where where = Where::Elsewhere;
   bool hasBond = false;
+  bool bondMissing = false;  // the chosen remote was not among the bonds when the radio last came up
   bool pageShown = false;
   bool bookIndexing = false;
   bool heapHeld = false;
@@ -172,6 +175,7 @@ constexpr Why startVerdict(const Inputs& in, const Profile& profile = activeProf
   if (in.where == Where::PairingScreen) return heapFits ? Why::Ok : Why::HeapLow;
   if (in.where != Where::Reader) return Why::NotReading;
   if (!in.hasBond) return Why::NoBond;
+  if (in.bondMissing) return Why::BondMissing;
   if (!in.pageShown) return Why::PageNotShown;
   if (in.heapHeld) return Why::HeapHeld;
   if (in.idleStopped) return Why::IdleNoLink;

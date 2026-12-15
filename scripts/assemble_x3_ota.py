@@ -22,6 +22,11 @@ REQUIRED_NOTICES = {
     "project/LICENSE", "project/NOTICE", "freeink-sdk/LICENSE", "freeink-sdk/NOTICE",
     "dependencies/Arduino-wolfSSL/COPYING", "dependencies/Arduino-wolfSSL/LICENSING",
     "project/LICENSES/COPYING.GPL3",
+    # Bluetooth page turner: NimBLE-Arduino (Apache-2.0) and the Apache Mynewt NimBLE and TinyCrypt
+    # code it carries. Apache-2.0 section 4(d) requires the NOTICE files to travel with the binary.
+    "dependencies/NimBLE-Arduino/LICENSE", "dependencies/NimBLE-Arduino/NOTICE",
+    "dependencies/NimBLE-Arduino/src/nimble/LICENSE", "dependencies/NimBLE-Arduino/src/nimble/NOTICE",
+    "dependencies/NimBLE-Arduino/src/nimble/ext/tinycrypt/LICENSE",
 }
 NOTICE_NAME = re.compile(
     r"(?:licen[cs]e|licensing|copying|notice|copyright|ofl|ufl)"
