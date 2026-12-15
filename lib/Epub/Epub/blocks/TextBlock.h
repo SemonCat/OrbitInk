@@ -2,6 +2,7 @@
 #include <EpdFontFamily.h>
 #include <HalStorage.h>
 
+#include <cstdint>
 #include <memory>
 #include <string>
 #include <vector>
@@ -44,6 +45,9 @@ class TextBlock final : public Block {
   uint16_t textBytes = 0;  // total size of the text region, including NULs
   bool focusPresent = false;
   bool isValid = true;
+  // Visible-text offset (Epub/VisibleText.h) of the line's first logical word. In memory only:
+  // the section file keeps one offset per page in its LUT instead of one per line.
+  uint32_t sourceOffset_ = UINT32_MAX;
   // The ONLY allocation: makeUniqueNoThrow, so OOM yields an invalid block
   // instead of abort() (bare new is not nothrow with -fno-exceptions).
   std::unique_ptr<uint8_t[]> arena;
@@ -72,6 +76,9 @@ class TextBlock final : public Block {
   TextBlock& operator=(const TextBlock&) = delete;
 
   void setBlockStyle(const BlockStyle& blockStyle) { this->blockStyle = blockStyle; }
+  void setSourceOffset(uint32_t offset) { sourceOffset_ = offset; }
+  // UINT32_MAX when unknown (deserialized lines, synthetic lines).
+  uint32_t sourceOffset() const { return sourceOffset_; }
   const BlockStyle& getBlockStyle() const { return blockStyle; }
   bool isEmpty() override { return numWords == 0; }
   bool valid() const { return isValid; }
