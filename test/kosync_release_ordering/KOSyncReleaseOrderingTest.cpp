@@ -37,7 +37,7 @@ TEST(BookOrbitReleaseOrdering, AutomaticPushReleasesAfterEpubAndAgainBeforePut) 
   const size_t release = src.find("forceReleaseTransientCaches()", reset);
   EXPECT_LT(reset, release);
   EXPECT_LT(release, connect);
-  const size_t put = mustFind(src, "session.updateProgressAndVerify(toPush, userRequestedAbort)", "progress PUT");
+  const size_t put = mustFind(src, "session.updateProgressAndVerify(toPush, userRequestedAbort, &selected)", "progress PUT");
   const size_t secondRelease = src.rfind("forceReleaseTransientCaches()", put);
   EXPECT_LT(connect, secondRelease);
   EXPECT_LT(secondRelease, put);

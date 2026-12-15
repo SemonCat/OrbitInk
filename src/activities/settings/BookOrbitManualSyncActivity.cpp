@@ -16,8 +16,10 @@ void BookOrbitManualSyncActivity::onEnter() {
 
 void BookOrbitManualSyncActivity::performSync() {
   result = BookOrbitAutoSync::syncNow(APP_STATE.openEpubPath, renderer, errorDetail);
+  const auto latest = BookOrbitAutoSync::bookState(APP_STATE.openEpubPath);
   {
     RenderLock lock(*this);
+    bookState = latest;
     state = DONE;
   }
   requestUpdate();
@@ -66,11 +68,36 @@ void BookOrbitManualSyncActivity::render(RenderLock&&) {
       case Result::PUSHED:
         renderer.drawCenteredText(UI_10_FONT_ID, top, tr(STR_UPLOAD_SUCCESS), true, EpdFontFamily::BOLD);
         break;
+      case Result::CONFLICT:
+        renderer.drawCenteredText(UI_10_FONT_ID, top, tr(STR_BOOKORBIT_SYNC_CONFLICT), true, EpdFontFamily::BOLD);
+        renderer.drawCenteredText(UI_10_FONT_ID, top + height + 10, tr(STR_BOOKORBIT_SYNC_CONFLICT_DETAIL));
+        break;
       case Result::CHRONOLOGY_UNAVAILABLE:
         renderer.drawCenteredText(UI_10_FONT_ID, top, tr(STR_SYNC_FAILED_MSG), true, EpdFontFamily::BOLD);
         renderer.drawCenteredText(UI_10_FONT_ID, top + height + 10, errorDetail.c_str());
         break;
     }
+  }
+
+  using SyncResult = BookOrbitAutoSync::SyncNowResult;
+  if (state == DONE && result != SyncResult::NO_OPEN_BOOK && result != SyncResult::NO_CREDENTIALS) {
+    StrId label = StrId::STR_BOOKORBIT_STATE_LOCAL;
+    switch (bookState) {
+      case BookOrbitSyncState::State::Local:
+        label = StrId::STR_BOOKORBIT_STATE_LOCAL;
+        break;
+      case BookOrbitSyncState::State::Pending:
+        label = StrId::STR_BOOKORBIT_STATE_PENDING;
+        break;
+      case BookOrbitSyncState::State::Verified:
+        label = StrId::STR_BOOKORBIT_STATE_VERIFIED;
+        break;
+      case BookOrbitSyncState::State::Conflict:
+        label = StrId::STR_BOOKORBIT_STATE_CONFLICT;
+        break;
+    }
+    const std::string line = std::string(tr(STR_BOOKORBIT_STATE)) + I18n::getInstance().get(label);
+    renderer.drawCenteredText(UI_10_FONT_ID, top + (height + 10) * 3, line.c_str());
   }
 
   const auto labels = mappedInput.mapLabels(tr(STR_BACK), "", "", "");
