@@ -151,6 +151,18 @@ feed. The X3 manifest's URL must name a release whose `firmware.bin` holds the
 staged X3 bytes; verify both anonymous downloads (signature, size, hash) after
 upload.
 
+Order of operations, because GitHub moves Latest to the newest release unless
+told otherwise:
+
+1. Publish the separate X4C firmware release (`orbitink-x4c-b<N>`) with
+   `--latest=false`. It must never own Latest; if it does, every
+   `releases/latest/download/` feed resolves to a release without the X3 files
+   or `manifest-x4c.json`.
+2. Publish and promote the paired release, with all five staged files, to Latest.
+3. Verify the old and new feeds anonymously (signature, size, hash):
+   `BookOrbit-X3/releases/latest/download/manifest.json`, `x4c-stable/manifest.json`,
+   and `OrbitInk/releases/latest/download/` `manifest.json` and `manifest-x4c.json`.
+
 ### x4c-stable compatibility mirror
 
 X4C firmware 1.4.0 and older reads only `x4c-stable/manifest.json`. For every

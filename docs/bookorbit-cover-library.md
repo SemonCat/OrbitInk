@@ -131,8 +131,11 @@ Browsing never waits for optional work:
 The dashboard (閱讀動態) is never refreshed while browsing, idle or not. Only opening its
 tool refreshes it, and only when the cached rows are older than 15 minutes or came from a
 failed sign-in. The refresh is one widgets request plus bounded single-section requests
-(up next in series, recently added, want to read). Any key edge stops it at once and keeps
-the old rows. The press that stopped it is not also taken as a row choice. Offline, or on
+(up next in series, recently added, want to read). It stops at once, keeping the old rows,
+when a poll sees a new press of Back, Confirm, Left, Right, Up or Down whose key is still
+down. A release never stops it, so the release of the Confirm that opened the tool does
+not cancel it. A tap pressed and released entirely between two polls can be missed. A
+Confirm press that stopped the refresh is not also taken as a row choice. Offline, or on
 failure, the cached rows are shown, or this device's local reading totals when nothing is
 cached. The Journal Home draws its shelf and summary from the same cache and sends no
 request of its own.
@@ -267,6 +270,9 @@ offline reuse, plus these regressions for the controls and timing above:
 - `long-confirm`, `rail-tabs-back`, `search-back-up`, `p2-dashboard-idle`: long Confirm
   never activates a book, Back from the rail or a tab returns to the books, short Back
   goes up and then Home, and idle browsing never touches the dashboard.
+- `search-cancel`: Back on the search keyboard only closes it. The keyboard is entered and
+  exited once inside one library visit, nothing is searched, the same books return with
+  the first cover focused, Home is not entered, and the next Confirm opens that first book.
 
 `sim_bookorbit_library_geometry.py` measures actual pixels of both portraits (528 x 792
 and 480 x 800) against `BookOrbitLibraryLayout.h`: the rules at y150 and y738, the tabs and

@@ -1786,7 +1786,10 @@ void BookOrbitCatalogBrowserActivity::launchSearch() {
     } else {
       searchingLocal = false;
       // The keyboard cancels on Back's press; that Back's release must not also leave the books.
-      consumeBackIfHeld();
+      // Home search opens the keyboard before loop() has run once, so the entry guard
+      // (backReleasePending) still owns the first Back release: arming consumeBack too would
+      // swallow the next Back as well.
+      if (!backReleasePending) consumeBackIfHeld();
       requestUpdate();
     }
   });

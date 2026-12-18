@@ -18,7 +18,7 @@ Back, and that no request goes anywhere but the fixture's BookOrbit routes. It a
 key map (long Confirm tools, rail/tab Back, short Back up/Home) and the idle redraw regression:
 
     python3 scripts/sim_bookorbit_library_smoke.py --no-build \\
-        --only idle-redraw,idle-redraw-320ms,burst-320ms,long-confirm,rail-tabs-back,search-cancel
+        --only idle-redraw,idle-redraw-320ms,burst-320ms,long-confirm,rail-tabs-back,search-cancel,home-search-cancel
 """
 
 import argparse
@@ -566,6 +566,34 @@ def after_suite(args, fx, state, flog, failures):
         sorts = [q.get('sort') for q, s in gets(routes)]
         need(bool(sorts) and all(s == 'title' for s in sorts) and all('q' not in q for q, s in gets(routes)),
              f'search-cancel: unexpected book requests ({[q for q, s in gets(routes)]}); the cancel must not search')
+
+    # Home search cancel (fresh visual SD): Home focus hero -> 書庫 -> search, so two DOWNs reach the
+    # search tile and Confirm opens the library straight into its keyboard, before the library's
+    # loop has run once. The first Back cancels the keyboard (its release still belongs to the
+    # library's entry guard); the second Back, on the top-level books, must return Home. Before the
+    # fix both guards claimed the first Back, the second was swallowed and the library stayed open.
+    f = (Flow().press('DOWN', 400).press('DOWN', 400).press('ENTER', 3100).shot('keyboard.bmp', 'Search')
+         .press('BACK', 1500).shot('cancel.bmp', 'Back from Search')
+         .press('BACK', 1800).shot('home.bmp', 'Home'))
+    log, routes = run('home-search-cancel', f, fixture=visual)
+    # 1.35 s after the cancel: past the idle gate, so the six covers have arrived on the fast fixture.
+    check('home-search-cancel', 'cancel.bmp', 'covers', 6, 0)
+    if active:
+        need(log.count('Entering activity: BookOrbitCatalogBrowser') == 1,
+             'home-search-cancel: the library was entered more than once')
+        after = left_library(log)
+        enter_kb = after.find('Entering activity: KeyboardEntry')
+        exit_kb = after.find('Exiting activity: KeyboardEntry')
+        need(after.count('Entering activity: KeyboardEntry') == 1 and after.count('Exiting activity: KeyboardEntry') == 1,
+             'home-search-cancel: the search keyboard was not entered and exited exactly once inside the library')
+        need(0 <= enter_kb < exit_kb, 'home-search-cancel: keyboard exit not logged after its entry')
+        home_at = after.find('Entering activity: Home', exit_kb if exit_kb >= 0 else 0)
+        need(exit_kb >= 0 and home_at > exit_kb,
+             'home-search-cancel: the second Back did not return Home after the keyboard closed')
+        need(not details(routes), f'home-search-cancel: a book detail was opened ({[r[1] for r in details(routes)]})')
+        need(not any(r[1].endswith('/download') for r in routes), 'home-search-cancel: a press reached the download action')
+        need(all('q' not in q for q, s in gets(routes)),
+             f'home-search-cancel: the cancel searched ({[q for q, s in gets(routes)]})')
 
     # 0 / 1 / 6 / 7 cardinalities; side key must reach the seventh, never manufacture empty slots.
     for cardinality in (0, 1, 6, 7):
