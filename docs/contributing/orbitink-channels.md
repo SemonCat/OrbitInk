@@ -100,6 +100,7 @@ is no universal binary and no fallback from one board's file to the other's.
 |---|---|---|
 | Stable, next firmware onward | `…/OrbitInk/releases/latest/download/manifest.json` | `…/OrbitInk/releases/latest/download/manifest-x4c.json` |
 | Nightly, next firmware onward | `…/OrbitInk/releases/download/nightly/manifest.json` | `…/OrbitInk/releases/download/nightly/manifest-x4c.json` |
+| Nightly, installed 1.4.0 | `…/OrbitInk/releases/download/nightly/manifest.json` | `…/OrbitInk/releases/download/x4c-nightly/manifest.json` |
 | Stable, installed 1.4.0 and older | `…/BookOrbit-X3/releases/latest/download/manifest.json` | `…/OrbitInk/releases/download/x4c-stable/manifest.json` |
 | Signed firmware URL prefix (unchanged) | `…/BookOrbit-X3/releases/download/` | `…/OrbitInk/releases/download/` |
 
@@ -114,8 +115,9 @@ is no universal binary and no fallback from one board's file to the other's.
 - Signed channels, targets, key, payload format and build sequences are
   unchanged. Each board orders builds only against its own channel: the
   current stable builds stay X3 3501 and X4C 3.
-- No X4C nightly is published. Next-release X4C firmware gets a 404 for
-  `nightly/manifest-x4c.json` and reports no update.
+- Every nightly is published for both boards together; see "Paired nightly"
+  below. Before the first paired run, X4C firmware gets a 404 for its nightly
+  manifest and reports no update.
 
 ### Staging a stable release
 
@@ -180,14 +182,104 @@ actual SDK artifacts and corresponding build inputs. CI does not claim Linux
 success until a real ubuntu-24.04 job finishes. A macOS development build and
 host tests alone are insufficient evidence.
 
-Unsigned build job: Python/host tests, package installation, guarded build,
-source capture, relocatable guarded artifact receipt. Release job: checks out
-the same commit without persisted credentials, verifies artifact/HEAD/image
-and expected allocation, signs with the existing key, verifies that key against
-the compiled public key, assembles firmware/source/actual licenses, publishes
-immutable assets, then advances the nightly manifest pointer. Signing key
-exists only in the isolated signing step's environment and a temporary 0600
-file; it is not in build inputs, source, firmware, artifacts or command argv.
+Unsigned X3 build job (`build`): Python/host tests, package installation,
+guarded build, source capture, relocatable guarded artifact receipt. Unsigned
+X4C build job (`build-x4c`): its own fresh checkout and runner, `configure
+--board x4c`, `pio pkg install -e x4c_zh_tw_custom`, `release_x4c_zh_tw.py`,
+then `stage-x4c` (X4C source capture, see below). Release job (`needs` both):
+checks out the same commit without persisted credentials, verifies both
+artifacts' HEAD/image and the same allocation, signs both with the existing
+key, verifies that key against the compiled public key, assembles each
+board's firmware/source/actual licenses, publishes both immutable releases,
+then advances the nightly pointers. Signing key exists only in the isolated
+signing step's environment and a temporary 0600 file; it is not in build
+inputs, source, firmware, artifacts or command argv.
+
+## Paired nightly (X3 and X4C)
+
+Every push or manual nightly builds both boards from the same commit. Both
+jobs compute the same build number from `run_number`/`run_attempt` and write
+only their own board's keys to `platformio.local.ini`
+(`x3_ota_build`/`x3_ota_channel` or `x4c_ota_build`/`x4c_ota_channel`). The
+release job refuses to sign or publish unless both halves exist, carry the
+same build, channel and runtime version, and were built from `GITHUB_SHA`.
+There is no X3-only nightly path: `package` and `publish` require
+`--x4c-build` equal to `--build`.
+
+Each nightly creates, for build N:
+
+| Release | Assets | Read by |
+|---|---|---|
+| `orbitink-x4c-bN` (immutable) | `firmware.bin`, `manifest.json`, `corresponding-source.tar.gz`, `orbitink-x4c.zip`, `README-zh-TW.md`, `SHA256SUMS` | signed X4C URL `…/OrbitInk/releases/download/orbitink-x4c-bN/firmware.bin` |
+| `orbitink-bN` (immutable) | `firmware.bin`, `manifest.json`, `corresponding-source.tar.gz`, `orbitink.zip`, `README-zh-TW.md`, `SHA256SUMS` | signed X3 URL `…/BookOrbit-X3/releases/download/orbitink-bN/firmware.bin` |
+| `nightly` (pointer) | `manifest.json` (X3), `manifest-x4c.json` (X4C) | X3 all versions; X4C after 1.4.0 |
+| `x4c-nightly` (pointer) | `manifest.json`, byte-identical to `nightly/manifest-x4c.json` | X4C 1.4.0 |
+
+All four are prereleases created with `--latest=false`; stable Latest and
+`x4c-stable` are never touched. `publish` runs in this order and stops at the
+first failure:
+
+1. Re-verify both staged sets: `SHA256SUMS`, manifest size, signature against
+   the committed `OtaPublicKey.h`, exact target/channel/build/tag URL (chip and
+   X4C board tag through `verify_manifest`), the HEAD literal and the ZIP copy.
+2. Refuse a stale or repeated run: any `orbitink-bM` or `orbitink-x4c-bM`
+   release or draft with M ≥ N, or any existing pointer manifest whose build is
+   ≥ N or unreadable. Nothing is written in that case.
+3. Create both immutable releases as drafts (X4C first), check their asset
+   names and sizes, then publish X4C and then X3, reading back each
+   `firmware.bin` and `manifest.json`. A failure before publication deletes
+   the drafts. A published release is never deleted.
+4. Upload `nightly/manifest-x4c.json`, `x4c-nightly/manifest.json`, then
+   `nightly/manifest.json` (X3 last), each with a byte read-back. On failure,
+   every pointer already touched is restored to its previous bytes (or removed
+   if it did not exist) and read back. The job reports whether restoration was
+   verified or lists the pointers to restore by hand.
+
+Recovery: a failed run never publishes the same build twice. Re-run all jobs
+(never only the failed one, which allocates a different build and is refused),
+or push again; the next build is higher. If the log says `RESTORE FAILED`,
+upload the previous pointer bytes from the newest complete `orbitink-bN` /
+`orbitink-x4c-bN` pair's `manifest.json` files before the next run.
+
+GitHub limits that this cannot remove:
+
+- Assets and releases cannot be replaced atomically. `gh release upload
+  --clobber` may briefly serve a 404 for a pointer while it is replaced; the
+  device then reports no update and can check again. Between the X4C and X3
+  pointer uploads the two boards briefly point at different builds.
+- If publishing X3 fails after X4C was published, `orbitink-x4c-bN` stays
+  public with no pointer referencing it.
+- Concurrency groups may replace pending runs, so not every push publishes.
+- Pointer and immutable checks use the API; a CDN may serve older pointer bytes
+  for a short time after an update.
+- The release inventory is read with a 10000-entry bound; the job refuses at
+  the bound.
+
+### X4C corresponding source
+
+`stage-x4c` (`scripts/prepare_x4c_ota_source.py`) runs in the X4C build job
+right after the guarded build. It re-verifies `dist/x4c/last-release.json`,
+its tar and image against the unchanged checkout (both SDK pointers, the X4C
+pin `f588436`), then archives the committed project paths plus
+`partitions_x4c.csv`, `docs/x4c-zh-tw-custom.md` and the X4C README, the
+committed `freeink-sdk-x4c` tree, `.pio/libdeps/x4c_zh_tw_custom` (after the
+build's dependency patches), `managed_components` if present,
+`framework-arduinoespressif32`, the top-level files and `esp32s3` part of
+`framework-arduinoespressif32-libs` (no binaries), and the effective
+`platformio.ini`, `platformio.local.ini` and `partitions_x4c.csv`. Inputs are
+hashed before and after archiving; any change deletes the archive. The record
+binds the archive to the image as for X3, and the assembler requires the same
+notice set with `freeink-sdk-x4c/LICENSE` and `NOTICE`. Unlike X3, the X4C
+build links Espressif's prebuilt S3 libraries; their versions are in the
+archived package metadata. The parent must still accept the X4C license set.
+
+### On the device
+
+X3: Settings → System → OTA channel → Nightly, then Settings → System → Check
+for updates, and confirm on the device. X4C: the same menu path; X4C 1.4.0
+reads `x4c-nightly/manifest.json`, later firmware reads
+`nightly/manifest-x4c.json`. Switching back to stable offers the older stable
+build with a downgrade confirmation that defaults to Cancel.
 
 Parent prerequisites before enabling Actions:
 

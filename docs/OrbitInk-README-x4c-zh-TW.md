@@ -1,0 +1,36 @@
+# OrbitInk for Xteink X4 Classic（X4C）
+
+BookOrbit firmware for Xteink X4 Classic。
+
+這是 CrossFade／CrossPoint 衍生韌體，也整合 CrossInk v1.6.1 基底；
+保留各上游作者的 LICENSE、NOTICE 及元件授權。本版本僅供 Xteink X4 Classic（ESP32-S3），
+請勿安裝到 X3、標準版 X4、X4 Pro 或其他機型；韌體會檢查晶片與 `x4c` 板卡標記並拒絕其他機型的映像。
+這是只含 app 的映像，不含 bootloader 或分割區表，請勿用 USB 整片燒錄。
+
+設定 → 系統 → 更新頻道可選「穩定版」或「每夜版（實驗性）」，
+預設穩定版。選擇頻道不會自動下載或刷寫；仍須執行檢查更新並在裝置確認。
+每夜版可能不穩定，請先備份 SD 卡。切回較舊的穩定版會另外顯示降版確認，預設取消。
+
+無線更新使用既有 P-256 金鑰驗證簽章，只接受 target `x4c-zh-TW` 與 X4C 頻道，
+下載後核對大小與 SHA-256，通過檢查才寫入裝置執行中分割區表的下一個 OTA 槽。
+也可使用 SD 卡韌體更新或網頁上傳手動安裝 `firmware.bin`，實際安裝另需裝置確認。
+更新保留 SD 上的書籍、閱讀紀錄、設定及字型。尚未完成實機刷寫驗收；
+回復能力取決於裝置 bootloader，斷電仍有風險。
+既有 TLS 連線未驗證伺服器憑證，下載真實性依賴簽章及雜湊。
+
+此公開套件**不含七個選用的 SD 中文字型**，請保留 SD `/fonts/GuanKiapTsingKhai/` 中原有的字型。
+
+原始碼根目錄的 MIT 授權不涵蓋所有連結元件。wolfSSL 隨附 GPLv2／
+GPLv2-or-later 或商業授權條款；本開源交付保留其實際 COPYING、
+LICENSING 及必要對應原始碼。整合後的韌體二進位以 GPLv3 散布，
+實際 GPLv3 條文見 `licenses/project/LICENSES/COPYING.GPL3`。各原始檔仍保留自己的授權。
+對應原始碼及授權文件在 `corresponding-source.tar.gz` 與 `orbitink-x4c.zip` 的 `licenses/` 中，
+包含此二進位所用的專案、`freeink-sdk-x4c` SDK、相依函式庫與建置設定，
+沒有私人 Git 歷史或簽章私鑰。
+
+建置：@BUILD@
+來源提交：@HEAD@
+韌體 SHA-256：@SHA256@
+
+每夜版由受信任 main 推送產生，與同一提交、同一 build 編號的 X3 每夜版一起發佈，
+不會取代穩定版 latest。

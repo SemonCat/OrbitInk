@@ -54,7 +54,7 @@ def load_firmware(record_path, head):
     return firmware, record
 
 
-def source_notices(path, head, record):
+def source_notices(path, head, record, required=REQUIRED_NOTICES):
     """Copy actual notices from the matching source snapshot, never generic substitutes."""
     notices = {}
     with tarfile.open(path, "r:gz") as source:
@@ -89,7 +89,7 @@ def source_notices(path, head, record):
             notices[target] = source.extractfile(member).read()
         if captured != inputs["files"].keys():
             raise ValueError("source archive omits guarded build inputs")
-    missing = {f"licenses/{name}" for name in REQUIRED_NOTICES} - notices.keys()
+    missing = {f"licenses/{name}" for name in required} - notices.keys()
     if missing:
         raise ValueError(f"missing source license/notice files: {', '.join(sorted(missing))}")
     return notices
@@ -103,10 +103,12 @@ def assemble(args):
     manifest = json.loads(manifest_bytes)
     point = manifest_tool.header_point(manifest_tool.PUBKEY_HEADER.read_text())
     manifest_tool.verify_manifest(manifest, firmware, point)
-    expected_prefix = f"https://github.com/{manifest_tool.DEFAULT_REPO}/releases/download/"
+    # X3 by default; the X4C delivery passes its own repository and SDK notice set.
+    expected_prefix = f"https://github.com/{getattr(args, 'repo', manifest_tool.DEFAULT_REPO)}/releases/download/"
     if not manifest["url"].startswith(expected_prefix):
         raise ValueError("manifest is for another repository")
-    notices = source_notices(args.source, args.head, record)
+    notices = source_notices(args.source, args.head, record,
+                             getattr(args, "required_notices", REQUIRED_NOTICES))
     readme = args.readme.read_text().replace("@HEAD@", args.head).replace(
         "@BUILD@", str(manifest["build"])).replace("@SHA256@", sha(firmware))
     if re.search(r"@[A-Z0-9_]+@", readme):

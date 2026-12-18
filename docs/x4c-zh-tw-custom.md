@@ -172,7 +172,8 @@ python3 scripts/check_x4c_images.py \
 | nightly 通道 | `orbitink-x3-nightly` | `orbitink-x4c-nightly` |
 | stable manifest（下一版韌體起） | `…/OrbitInk/releases/latest/download/manifest.json` | `…/OrbitInk/releases/latest/download/manifest-x4c.json`（與 X3 同一個 Latest 版本） |
 | stable manifest（已安裝的 1.4.0 與更早版本） | `…/BookOrbit-X3/releases/latest/download/manifest.json` | `…/OrbitInk/releases/download/x4c-stable/manifest.json`（持續同步的相容鏡像） |
-| nightly manifest（下一版韌體起） | `…/OrbitInk/releases/download/nightly/manifest.json` | `…/OrbitInk/releases/download/nightly/manifest-x4c.json`（尚未發佈，404 時不提供更新） |
+| nightly manifest（下一版韌體起） | `…/OrbitInk/releases/download/nightly/manifest.json` | `…/OrbitInk/releases/download/nightly/manifest-x4c.json` |
+| nightly manifest（已安裝的 1.4.0） | 同上 | `…/OrbitInk/releases/download/x4c-nightly/manifest.json`（與 `manifest-x4c.json` 位元組相同） |
 | 韌體 URL 前綴 | `…/BookOrbit-X3/releases/download/` | `…/OrbitInk/releases/download/` |
 | 公鑰 | 既有 `OtaPublicKey.h` | 同一把既有公鑰 |
 | chip_id | 0x0005（ESP32-C3） | 0x0009（ESP32-S3） |
@@ -255,8 +256,9 @@ GPIO8/9 當前光 PWM 輸出，正好是 X4C 的確認/返回鍵——板卡標�
   使用的參數位元組相同（已比對確認）。這組參數**未經證實**適用於 X4 Classic 的電芯，因此百分比的準確度
   （尤其低電量區段）屬於未驗證項目；本專案沒有修改電池參數，也不做數值校正。
 - 讀取式閒置省電（ActivityManager 的 X3 快速輪詢）只在 X3 啟用。
-- CI 仍只建置 X3。X4C 穩定版由維護者另行簽章，再用 `orbitink_ci.py stage-latest` 與 X3 配對後手動發佈；
-  X4C 每夜版尚未發佈。
+- CI 的每夜版同時建置 X3 與 X4C（同一提交、同一 build 編號，X4C 在獨立 job 中建置），兩者都成功才一起發佈，
+  見 `docs/contributing/orbitink-channels.md` 的「Paired nightly」。X4C 穩定版仍由維護者另行簽章，再用
+  `orbitink_ci.py stage-latest` 與 X3 配對後手動發佈。
 
 ## 9. 來源與授權
 

@@ -18,7 +18,7 @@ OrbitInk 衍生自 [CrossFade](https://github.com/Chuckthe5th/crossfade) 與
 | 穩定版下載 | [Latest](https://github.com/SemonCat/OrbitInk/releases/latest) 的 `OrbitInk-<版本>-x3.bin` | 同一個 [Latest](https://github.com/SemonCat/OrbitInk/releases/latest) 的 `OrbitInk-<版本>-x4c.bin` |
 | 線上更新來源（下一版韌體起） | Latest 的 `manifest.json` | Latest 的 `manifest-x4c.json` |
 | 線上更新來源（已安裝的 1.4.0 與更早版本） | 舊網址 `SemonCat/BookOrbit-X3` 的 Latest `manifest.json`，指向同一個版本 | [x4c-stable](https://github.com/SemonCat/OrbitInk/releases/tag/x4c-stable) 中的 `manifest.json`，持續與 `manifest-x4c.json` 同步 |
-| 每夜版 | 實驗性，只在 Releases 有發布時可選 | 尚未發佈。下一版韌體起會查詢 nightly 的 `manifest-x4c.json`，目前沒有這個檔案，所以不會提供更新 |
+| 每夜版（實驗性） | [nightly](https://github.com/SemonCat/OrbitInk/releases/tag/nightly) 的 `manifest.json` | 與 X3 同時發佈、同一個 build 編號。1.4.0 查詢 [x4c-nightly](https://github.com/SemonCat/OrbitInk/releases/tag/x4c-nightly) 的 `manifest.json`，下一版韌體起查詢 nightly 的 `manifest-x4c.json`，兩者內容相同 |
 | 電量計 | BQ27220 | CW2017 |
 | 建置環境 | `x3_zh_tw_custom` | `x4c_zh_tw_custom` |
 
@@ -105,8 +105,15 @@ X3 與 X4C 現在共用同一個 Latest 版本，各自讀取自己的更新清�
 已安裝的 1.4.0 與更早版本繼續使用原本內建的網址，這些網址會持續保留；新的網址從下一版韌體開始使用。
 兩種機型的 build 編號各自獨立（目前 X3 為 3501、X4C 為 3），只和同機型、同頻道的版本比較。
 
-X3 也可以選每夜版（實驗性），但只在 Releases 有對應版本時可用，而且可能不穩定。
-切換到另一個頻道的較舊版本時會另外確認，預設為取消。選擇頻道本身不會下載或安裝任何東西。
+X3 與 X4C 都可以選每夜版（實驗性）。每夜版由 main 的每次程式變更自動產生，兩種機型同時發佈，可能不穩定：
+
+1. 先備份 SD 卡並充飽電。
+2. 到「設定 → 系統 → 更新頻道」選「每夜版（實驗性）」。
+3. 到「設定 → 系統 → 檢查更新」，畫面顯示有新版本後，在裝置上確認安裝。
+4. 想回到穩定版時，把更新頻道改回「穩定版」再檢查更新。較舊的穩定版會另外顯示降版確認，預設為取消。
+
+選擇頻道本身不會下載或安裝任何東西。每夜版的映像也可以從對應的 `orbitink-b<N>`（X3）或
+`orbitink-x4c-b<N>`（X4C）發布頁下載 `firmware.bin`，以 SD 卡或網頁上傳安裝。
 
 ### SD 卡安裝
 
@@ -175,10 +182,11 @@ ctest --test-dir /tmp/orbitink-host --output-on-failure
 
 ## 參與開發
 
-- main 分支受保護。推送到 main 的程式變更會建置 X3 每夜版。
+- main 分支受保護。推送到 main 的程式變更會以同一個提交與 build 編號建置 X3 與 X4C 每夜版，
+  兩者都建置並驗證成功後才一起發佈，不會只發佈其中一種機型。
 - 穩定版必須同時備妥各自簽章的 X3 與 X4C 映像，由維護者以 `python3 scripts/orbitink_ci.py stage-latest`
-  驗證配對後手動發佈。自動流程只建置 X3，所以手動觸發的穩定版在通過擁有者與 `RELEASE` 檢查後、
-  配置 build 編號之前就會被拒絕，不會建置、簽章，也不會只用 X3 推進 Latest。
+  驗證配對後手動發佈。自動流程不發佈穩定版，所以手動觸發的穩定版在通過擁有者與 `RELEASE` 檢查後、
+  配置 build 編號之前就會被拒絕，不會建置、簽章，也不會推進 Latest。
 - 提交程式變更後，要用 `python3 scripts/orbitink_ci.py notes-hash` 重新產生 `docs/release-notes.md`
   第一行的來源雜湊。條列維持 1 到 4 點簡短說明。
 - 發版、頻道與簽章規則見下方文件中的 OrbitInk 更新頻道與 CI。

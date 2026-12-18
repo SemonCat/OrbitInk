@@ -13,7 +13,7 @@ from x3_ota_source_inputs import PROJECT_PATHS
 
 # X4C target sources. Kept out of PROJECT_PATHS on purpose: that list also seals the X3 release's
 # corresponding-source inputs, which this port leaves byte-identical.
-X4C_PATHS = ["partitions_x4c.csv", "docs/x4c-zh-tw-custom.md"]
+X4C_PATHS = ["partitions_x4c.csv", "docs/x4c-zh-tw-custom.md", "docs/OrbitInk-README-x4c-zh-TW.md"]
 # Optional second SDK pin (X4C); recorded when the exported commit has it.
 X4C_SDK = "freeink-sdk-x4c"
 
