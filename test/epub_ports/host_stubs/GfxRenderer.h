@@ -29,6 +29,8 @@ class GfxRenderer {
   int getWriteRows() const { return 528; }
   Orientation getOrientation() const { return orientation; }
   RenderMode getRenderMode() const { return mode; }
+  bool ditherBw = false;
+  bool imagesDitheredInBw() const { return ditherBw; }
   void setRenderMode(RenderMode m) { mode = m; }
   void clearScreen(uint8_t value = 255) const { framebuffer.fill(value); }
   void displayGrayscaleBase(HalDisplay::RefreshMode) const {}

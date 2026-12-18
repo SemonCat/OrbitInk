@@ -119,6 +119,40 @@ Cache pressure evicts only numeric BMPs in this dedicated owner directory and pr
 Existing downloaded EPUBs, metadata/progress/bookmarks and other caches are untouched.
 Thumbnail freshness is cache-until-eviction; ETag revalidation is not implemented.
 
+## Local EPUB covers (Home, Journal, Downloaded)
+
+A downloaded book is an EPUB on the card, so its own cover is used whenever no catalog BMP
+is available (never fetched, none on the server, offline). `util/CoverThumb.h` is shared
+by the Journal/BookOrbit Home, the legacy Home and both BookOrbit lists:
+
+- Metadata comes from `book.bin` when it exists, else an OPF-only parse of the EPUB
+  (`Epub::loadMetadataOnly()`, as CrossPoint 2.1.0's `generateThumbBmpFromSource()`); a
+  full cache build (spine + TOC) never happens on these passes. The EPUB file is checked
+  on the card first; nothing is called for a missing or non-EPUB path.
+- An existing thumbnail costs one header read. A complete BMP is drawn; Epub's empty
+  "no cover image" marker is kept (no re-extraction every visit); a file whose header
+  does not parse, whose rows run past EOF (torn write) or that does not fit its box is
+  removed and rebuilt. Exact-box thumbnails (`thumb_WxH`, letterboxed) must fit on both
+  axes; cover-cropped ones (`thumb_H`, JPEG/PNG/XTC scaled by the larger fit factor) fill
+  the 0.6:1 box on one axis and may overflow the other, either way (a 1080x1920 cover at
+  H 400 is 240 x 426), up to 8x its box side. A failed decode leaves nothing and is retried
+  on a later visit.
+- Home: after the first paint, one slot per pass, once per slot per visit, no network.
+  The thumbnail template is derived from the book path in memory (a stored template
+  from older firmware can be stale); Home writes no store. A slot with no usable local
+  art -- including an online dashboard pick -- shows this account's already-cached
+  catalog BMP through a read-only lookup (`BookOrbitCoverCache::cachedPath()`: owner-
+  scoped directory, complete-row check, no scan, recovery, download or write).
+- Lists: the catalog BMP stays first; a downloaded row without one gets its EPUB's
+  112 x 166 thumbnail after the same 350 ms idle gate, at most one parse/decode per loop
+  pass, also offline. Per-row state resets whenever the rows change.
+- Progressive JPEG covers decode on JPEGDEC's 1/8 grid, so with an output box the source
+  may be up to 4096 x 6144 (`JpegSourceLimits.h`); baseline and full-size decodes keep
+  the 2048 x 3072 cap.
+
+Host coverage: `test/cover_thumbs` (production policy headers and wiring). Cover
+appearance and timing on hardware remain visual acceptance.
+
 Catalog cache version 3 adds the `hasCover` bit and still reads versions 1 and 2;
 old caches simply have no newly advertised covers. Existing cached BMPs can render
 regardless of that hint. No account/cache/data migration is destructive.

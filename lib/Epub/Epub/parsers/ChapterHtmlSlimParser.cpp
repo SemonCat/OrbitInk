@@ -20,6 +20,7 @@
 #include "Epub/converters/ImageDimsProbe.h"
 #include "Epub/converters/ImageToFramebufferDecoder.h"
 #include "Epub/htmlEntities.h"
+#include "Epub/TableColumnPlan.h"
 #include "Epub/parsers/ImageMarginClamp.h"
 
 // Minimum file size (in bytes) to show indexing popup - smaller chapters don't benefit from it
@@ -269,6 +270,7 @@ void ChapterHtmlSlimParser::flushPendingAnchor() {
 void ChapterHtmlSlimParser::flushPartWordBuffer() {
   if (!currentTextBlock) {
     partWordBufferIndex = 0;
+    partWordStartOffset_ = UINT32_MAX;
     nextWordContinues = false;
     return;
   }
@@ -298,7 +300,8 @@ void ChapterHtmlSlimParser::flushPartWordBuffer() {
   if (insideTableCell && !tableRowStacked && tableCellTextBytes + wordBytes > MAX_GRID_TABLE_CELL_BYTES) {
     fallbackTableRowToStacked();
   }
-  currentTextBlock->addWord(partWordBuffer, fontStyle, false, nextWordContinues);
+  currentTextBlock->addWord(partWordBuffer, fontStyle, false, nextWordContinues, partWordStartOffset_);
+  partWordStartOffset_ = UINT32_MAX;
   if (insideTableCell && !tableRowStacked) {
     tableCellTextBytes += wordBytes;
     if (currentTextBlock->size() > MAX_GRID_TABLE_CELL_WORDS) fallbackTableRowToStacked();
@@ -351,7 +354,8 @@ void ChapterHtmlSlimParser::startNewTextBlock(const BlockStyle& blockStyle) {
   // If the pending anchor is a TOC chapter boundary, force a page break after the previous
   // block is flushed so the chapter starts on a fresh page.
   flushPendingAnchor();
-  currentTextBlock.reset(new ParsedText(extraParagraphSpacing, hyphenationEnabled, focusReadingEnabled, blockStyle));
+  currentTextBlock.reset(
+      new ParsedText(extraParagraphSpacing, hyphenationEnabled, focusReadingEnabled, blockStyle, paragraphIndentMode));
   wordsExtractedInBlock = 0;
   listItemBulletOnly = false;
 }
@@ -498,19 +502,47 @@ void ChapterHtmlSlimParser::finishTableRow() {
   const int16_t lineHeight =
       std::max<int16_t>(1, static_cast<int16_t>(renderer.getLineHeight(fontId) * lineCompression));
   const size_t columnCount = tableRowCells.size();
-  const uint16_t cellWidth = static_cast<uint16_t>(viewportWidth / columnCount);
 
-  // Keep enough width for a few glyphs while allowing ordinary three-column
-  // tables to remain tabular at the default font size in portrait.
-  if (columnCount < 2 || cellWidth <= TABLE_CELL_HORIZONTAL_PADDING * 2 ||
-      cellWidth < lineHeight * TABLE_MIN_CELL_WIDTH_LINE_HEIGHTS) {
+  // Column widths: the table's plan when this row has the planned column count, else (first grid
+  // row) plan from this row's content, else equal widths for a row whose count differs.
+  std::array<uint16_t, MAX_GRID_TABLE_COLUMNS> widths{};
+  std::array<uint16_t, MAX_GRID_TABLE_COLUMNS> natural{};
+  for (size_t column = 0; column < columnCount; ++column) {
+    const int contentWidth = tableRowCells[column]->measureNaturalWidth(renderer, fontId);
+    natural[column] = static_cast<uint16_t>(
+        std::min<int>(UINT16_MAX, std::max(0, contentWidth) + TABLE_CELL_HORIZONTAL_PADDING * 2));
+  }
+  if (columnCount >= 2 && tableColumnPlanCount == columnCount) {
+    widths = tableColumnWidths;
+  } else if (columnCount >= 2 && tableColumnPlanCount == 0) {
+    table_column_plan::plan(natural.data(), columnCount, viewportWidth, widths.data());
+  } else {
+    for (size_t column = 0; column < columnCount; ++column) {
+      widths[column] = static_cast<uint16_t>(viewportWidth / std::max<size_t>(1, columnCount));
+    }
+  }
+
+  // Keep enough width for a few glyphs while allowing ordinary three-column tables to remain
+  // tabular at the default font size in portrait. A column narrower than that is fine when its
+  // content already fits (a number, a short label); it fails only when it would have to wrap.
+  bool columnsUsable = columnCount >= 2;
+  for (size_t column = 0; column < columnCount && columnsUsable; ++column) {
+    if (widths[column] <= TABLE_CELL_HORIZONTAL_PADDING * 2) columnsUsable = false;
+    if (widths[column] < lineHeight * TABLE_MIN_CELL_WIDTH_LINE_HEIGHTS && natural[column] > widths[column]) {
+      columnsUsable = false;
+    }
+  }
+  if (!columnsUsable) {
     fallbackTableRowToStacked();
     addTableRowSeparator();
     tableRowStacked = false;
     return;
   }
+  if (tableColumnPlanCount == 0) {
+    tableColumnWidths = widths;
+    tableColumnPlanCount = static_cast<uint8_t>(columnCount);
+  }
 
-  const uint16_t textWidth = static_cast<uint16_t>(cellWidth - TABLE_CELL_HORIZONTAL_PADDING * 2);
   for (auto& lines : tableCellLines) {
     lines.clear();
   }
@@ -523,6 +555,7 @@ void ChapterHtmlSlimParser::finishTableRow() {
     if (lines.capacity() < MAX_GRID_TABLE_CELL_WORDS * 2) {
       lines.reserve(MAX_GRID_TABLE_CELL_WORDS * 2);
     }
+    const uint16_t textWidth = static_cast<uint16_t>(widths[column] - TABLE_CELL_HORIZONTAL_PADDING * 2);
     tableRowCells[column]->layoutAndExtractLines(
         renderer, fontId, textWidth, [&lines](const std::shared_ptr<TextBlock>& line) { lines.push_back(line); });
     maxLineCount = std::max(maxLineCount, lines.size());
@@ -568,8 +601,8 @@ void ChapterHtmlSlimParser::finishTableRow() {
 
       auto& line = tableCellLines[column][lineIndex];
       auto style = line->getBlockStyle();
-      const size_t physicalColumn = rowRtl ? columnCount - column - 1 : column;
-      style.marginLeft = static_cast<int16_t>(physicalColumn * cellWidth + TABLE_CELL_HORIZONTAL_PADDING);
+      style.marginLeft = static_cast<int16_t>(table_column_plan::columnX(widths.data(), columnCount, column, rowRtl) +
+                                              TABLE_CELL_HORIZONTAL_PADDING);
       style.paddingLeft = 0;
       line->setBlockStyle(style);
 
@@ -587,6 +620,7 @@ void ChapterHtmlSlimParser::finishTableRow() {
 
 void XMLCALL ChapterHtmlSlimParser::startElement(void* userData, const XML_Char* name, const XML_Char** atts) {
   auto* self = static_cast<ChapterHtmlSlimParser*>(userData);
+  self->visibleTracker_.onStart(name);  // before any skip: offsets must not depend on layout choices
 
   // Middle of skip
   if (self->skipUntilDepth < self->depth) {
@@ -722,6 +756,7 @@ void XMLCALL ChapterHtmlSlimParser::startElement(void* userData, const XML_Char*
     self->tableCellTextBytes = 0;
     self->tableRowCells.clear();
     self->tableRowCells.reserve(MAX_GRID_TABLE_COLUMNS);
+    self->tableColumnPlanCount = 0;
     self->depth += 1;
     return;
   }
@@ -764,21 +799,29 @@ void XMLCALL ChapterHtmlSlimParser::startElement(void* userData, const XML_Char*
     }
 
     auto tableCellBlockStyle = BlockStyle();
+    // Cells are laid out as grid columns: a paragraph indent would push the first line of every
+    // cell off its column edge (and, with BOOK mode and no extra spacing, did so by three spaces).
+    tableCellBlockStyle.suppressParagraphIndent = true;
     tableCellBlockStyle.textAlignDefined = true;
+    // A header cell centers by default, as in every browser's stylesheet, unless the book aligns it.
+    const bool headerCell = strcmp(name, "th") == 0;
     tableCellBlockStyle.alignment =
         cssStyle.hasTextAlign()
             ? cssStyle.textAlign
             : (self->effectiveTextAlignDefined
                    ? self->effectiveTextAlign
-                   : (cssStyle.hasDirection() && cssStyle.direction == CssTextDirection::Rtl ? CssTextAlign::Right
-                                                                                             : CssTextAlign::Left));
+                   : (headerCell ? CssTextAlign::Center
+                                 : (cssStyle.hasDirection() && cssStyle.direction == CssTextDirection::Rtl
+                                        ? CssTextAlign::Right
+                                        : CssTextAlign::Left)));
     if (cssStyle.hasDirection()) {
       tableCellBlockStyle.directionDefined = true;
       tableCellBlockStyle.isRtl = cssStyle.direction == CssTextDirection::Rtl;
     }
 
     self->currentTextBlock = makeUniqueNoThrow<ParsedText>(self->extraParagraphSpacing, self->hyphenationEnabled,
-                                                           self->focusReadingEnabled, tableCellBlockStyle);
+                                                           self->focusReadingEnabled, tableCellBlockStyle,
+                                                           self->paragraphIndentMode);
     if (!self->currentTextBlock) {
       LOG_ERR("EHP", "OOM: table cell");
       self->skipUntilDepth = self->depth;
@@ -1247,7 +1290,9 @@ void XMLCALL ChapterHtmlSlimParser::startElement(void* userData, const XML_Char*
       self->updateEffectiveInlineStyle();
 
       if (strcmp(name, "li") == 0) {
-        self->currentTextBlock->addWord("\xe2\x80\xa2", EpdFontFamily::REGULAR);
+        // The bullet is synthetic: give it the offset of the item's first text.
+        self->currentTextBlock->addWord("\xe2\x80\xa2", EpdFontFamily::REGULAR, false, false,
+                                        self->visibleTextOffset_);
         self->listItemBulletOnly = true;
       }
     }
@@ -1368,6 +1413,22 @@ void XMLCALL ChapterHtmlSlimParser::startElement(void* userData, const XML_Char*
 void XMLCALL ChapterHtmlSlimParser::characterData(void* userData, const XML_Char* s, const int len) {
   auto* self = static_cast<ChapterHtmlSlimParser*>(userData);
 
+  // Count first, whatever this text's layout fate (skipped, table, footnote): the offset is the
+  // shared sync unit and must match ChapterXPathResolver's tokenizer byte for byte.
+  const uint32_t chunkStart = self->visibleTextOffset_;
+  if (self->visibleTracker_.counting() && len > 0) {
+    self->visibleTextOffset_ += visibletext::countCodepoints(s, static_cast<size_t>(len));
+  }
+  int leadsScanned = 0;
+  uint32_t leadsBefore = 0;
+  // Offset of the code point starting at byte i of this chunk.
+  const auto offsetAt = [&](const int i) -> uint32_t {
+    for (; leadsScanned < i; ++leadsScanned) {
+      if (visibletext::isUtf8Lead(static_cast<uint8_t>(s[leadsScanned]))) leadsBefore++;
+    }
+    return chunkStart + leadsBefore;
+  };
+
   // Nested content needs an enclosing bounded cell collector.
   if (self->tableDepth > 1 && !self->insideTableCell) {
     return;
@@ -1396,7 +1457,8 @@ void XMLCALL ChapterHtmlSlimParser::characterData(void* userData, const XML_Char
     const BlockStyle flowStyle =
         self->blockStyleStack.empty() ? BlockStyle() : self->blockStyleStack.back().withoutBottom();
     self->currentTextBlock = makeUniqueNoThrow<ParsedText>(self->extraParagraphSpacing, self->hyphenationEnabled,
-                                                           self->focusReadingEnabled, flowStyle);
+                                                           self->focusReadingEnabled, flowStyle,
+                                                           self->paragraphIndentMode);
     if (!self->currentTextBlock) {
       LOG_ERR("EHP", "OOM: text block for character data");
       return;
@@ -1467,6 +1529,7 @@ void XMLCALL ChapterHtmlSlimParser::characterData(void* userData, const XML_Char
         self->flushPartWordBuffer();
       }
 
+      self->partWordStartOffset_ = offsetAt(i);
       self->partWordBuffer[0] = ' ';
       self->partWordBuffer[1] = '\0';
       self->partWordBufferIndex = 1;
@@ -1486,6 +1549,7 @@ void XMLCALL ChapterHtmlSlimParser::characterData(void* userData, const XML_Char
         self->flushPartWordBuffer();
       }
 
+      self->partWordStartOffset_ = offsetAt(i);
       self->partWordBuffer[0] = ' ';
       self->partWordBuffer[1] = '\0';
       self->partWordBufferIndex = 1;
@@ -1534,12 +1598,14 @@ void XMLCALL ChapterHtmlSlimParser::characterData(void* userData, const XML_Char
           self->partWordBuffer[j] = saved[j];
         }
         self->partWordBufferIndex = overflow;
+        self->partWordStartOffset_ = offsetAt(i) - 1;  // the held bytes start the code point before s[i]
       } else {
         self->flushPartWordBuffer();
         self->nextWordContinues = true;
       }
     }
 
+    if (self->partWordBufferIndex == 0) self->partWordStartOffset_ = offsetAt(i);
     self->partWordBuffer[self->partWordBufferIndex++] = s[i];
   }
 
@@ -1585,6 +1651,7 @@ void XMLCALL ChapterHtmlSlimParser::defaultHandlerExpand(void* userData, const X
 
 void XMLCALL ChapterHtmlSlimParser::endElement(void* userData, const XML_Char* name) {
   auto* self = static_cast<ChapterHtmlSlimParser*>(userData);
+  self->visibleTracker_.onEnd(name);
   // Only the document root can make later bytes ignorable. Dictionary fragments
   // can contain an inner <html>; closing it must not mask a later XML error.
   if (strcmp(name, "html") == 0 && self->depth == 1) self->htmlEnded_ = true;
@@ -1698,7 +1765,8 @@ void XMLCALL ChapterHtmlSlimParser::endElement(void* userData, const XML_Char* n
     const BlockStyle flowStyle =
         self->blockStyleStack.empty() ? BlockStyle() : self->blockStyleStack.back().withoutBottom();
     self->currentTextBlock = makeUniqueNoThrow<ParsedText>(self->extraParagraphSpacing, self->hyphenationEnabled,
-                                                           self->focusReadingEnabled, flowStyle);
+                                                           self->focusReadingEnabled, flowStyle,
+                                                           self->paragraphIndentMode);
     if (!self->currentTextBlock) {
       LOG_ERR("EHP", "OOM: text block after table");
     }
@@ -1916,6 +1984,8 @@ void ChapterHtmlSlimParser::addLineToPage(std::shared_ptr<TextBlock> line) {
   // Apply horizontal left inset (margin + padding) as x position offset
   const int16_t xOffset = line->getBlockStyle().leftInset();
   currentPage->elements.push_back(std::make_shared<PageLine>(line, xOffset, currentPageNextY));
+  // The page's LUT offset is its first text line's; image/rule-only pages keep UINT32_MAX.
+  if (currentPage->visibleTextOffset == UINT32_MAX) currentPage->visibleTextOffset = line->sourceOffset();
   currentPageNextY += lineHeight;
 }
 

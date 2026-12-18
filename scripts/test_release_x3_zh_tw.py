@@ -593,5 +593,32 @@ class VerifyReleaseTarballTests(unittest.TestCase):
                 )
 
 
+class SubmoduleGate(unittest.TestCase):
+    """X3 releases must not need the X4C-only SDK, but must keep every other provenance check."""
+
+    SHA_A = "566fce3d4fe45fdcf76853be788e4d497547b592"
+    SHA_B = "f588436f25c226d4d9e9de53ab042d1871a885ac"
+    LUCIDE = "c81680e066f45b640743ca78ae36cdedda3f0318"
+
+    def test_initialized_and_matching_passes(self):
+        status = (f" {self.SHA_A} freeink-sdk (heads/main)\n {self.LUCIDE} freeink-sdk/libs/assets/Icons/lucide (v1)\n"
+                  f" {self.SHA_B} freeink-sdk-x4c (remotes/origin/main)\n")
+        self.assertEqual(rel.submodule_blockers(status), [])
+
+    def test_uninitialized_x4c_sdk_and_its_nested_modules_are_exempt(self):
+        status = (f" {self.SHA_A} freeink-sdk (heads/main)\n {self.LUCIDE} freeink-sdk/libs/assets/Icons/lucide (v1)\n"
+                  f"-{self.SHA_B} freeink-sdk-x4c\n-{self.LUCIDE} freeink-sdk-x4c/libs/assets/Icons/lucide\n")
+        self.assertEqual(rel.submodule_blockers(status), [])
+
+    def test_everything_else_still_blocks(self):
+        for line in (f"-{self.SHA_A} freeink-sdk",                          # X3 SDK missing
+                     f"-{self.LUCIDE} freeink-sdk/libs/assets/Icons/lucide",  # X3 SDK nested missing
+                     f"+{self.SHA_B} freeink-sdk-x4c (f588436-1-gabc)",      # X4C checked out but moved
+                     f"U{self.SHA_B} freeink-sdk-x4c",
+                     f"-{self.SHA_B} freeink-sdk-x4c-extra",                 # prefix lookalike
+                     f"+{self.SHA_A} freeink-sdk (heads/main)"):
+            self.assertEqual(rel.submodule_blockers(line + "\n"), [line], line)
+
+
 if __name__ == "__main__":
     unittest.main()

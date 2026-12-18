@@ -34,12 +34,11 @@
 // one codepoint," not the decoded character itself -- KOReader XPath text offsets are visible
 // CODEPOINT counts, never the underlying bytes/entities.
 //
-// Behavioral parity with the Expat implementation this replaces (not the separate, pre-existing
-// ParagraphStreamer in ProgressMapper.cpp, which serves a different fallback and is untouched):
-// tag-name comparisons are case-SENSITIVE (matching XHTML's own case-sensitivity and the prior
-// std::string == comparisons here), and characters inside <script>/<style>/<head> are not
-// specially excluded beyond the existing <body> gate, matching the prior classes' behavior
-// exactly (that filtering exists only in ProgressMapper.cpp's separate implementation).
+// Visible-text counting follows lib/Epub/Epub/VisibleText.h, the same rule ChapterHtmlSlimParser
+// uses for each page's LUT offset (head/style/script/title/rp excluded, all other body text
+// counted). Ancestry tag-name comparisons stay case-SENSITIVE, matching XHTML. Offset<->XPath
+// semantics are adapted from CrossPoint Reader 2.0.0 ChapterXPathResolver (#3923, MIT); this
+// implementation keeps the bounded, stack-only tokenizer instead of Expat.
 //
 // Deterministic depth/cap overflow fallback: see ChapterXPathResolverInternal.h's
 // AncestryRecordingScanner and LevelSiblingState comments.
@@ -74,6 +73,41 @@ std::string ChapterXPathResolver::findXPathForParagraph(const std::shared_ptr<Ep
   return "";
 }
 
+std::string ChapterXPathResolver::findXPathForVisibleTextOffset(const std::shared_ptr<Epub>& epub, const int spineIndex,
+                                                                const uint32_t visibleTextOffset) {
+  if (!epub || spineIndex < 0 || spineIndex >= epub->getSpineItemsCount()) return "";
+  if (epub->getSpineItem(spineIndex).href.empty()) return "";
+
+  koxpath_detail::BoundedOffsetXPathResolver resolver(visibleTextOffset);
+  resolver.spineIndex = spineIndex;
+  if (!epub->readSpineContentsToStream(spineIndex, resolver, 1024, true) || !resolver.finish()) return "";
+  if (!resolver.hasMatch()) {
+    LOG_DBG("KOX", "Visible offset %u not found in spine %d", visibleTextOffset, spineIndex);
+    return "";
+  }
+  LOG_DBG("KOX", "Resolved visible offset %u in spine %d -> %s", visibleTextOffset, spineIndex,
+          resolver.getXPath().c_str());
+  return resolver.getXPath();
+}
+
+std::optional<uint32_t> ChapterXPathResolver::findVisibleTextOffsetForXPath(const std::shared_ptr<Epub>& epub,
+                                                                            const int spineIndex,
+                                                                            const std::string& xpath) {
+  if (!epub || spineIndex < 0 || spineIndex >= epub->getSpineItemsCount()) return std::nullopt;
+  koxpath_detail::ParsedXPointer pointer;
+  if (!koxpath_detail::parseXPointer(xpath, pointer) || pointer.docFragment != spineIndex + 1) return std::nullopt;
+  if (epub->getSpineItem(spineIndex).href.empty()) return std::nullopt;
+
+  koxpath_detail::BoundedXPathOffsetResolver resolver(pointer);
+  if (!epub->readSpineContentsToStream(spineIndex, resolver, 1024, true) || !resolver.finish()) return std::nullopt;
+  if (!resolver.hasMatch()) {
+    LOG_DBG("KOX", "XPath %s has no visible text in spine %d", xpath.c_str(), spineIndex);
+    return std::nullopt;
+  }
+  LOG_DBG("KOX", "Resolved %s -> visible offset %u", xpath.c_str(), resolver.offset());
+  return resolver.offset();
+}
+
 std::string ChapterXPathResolver::findXPathForProgress(const std::shared_ptr<Epub>& epub, const int spineIndex,
                                                        const float intraSpineProgress) {
   if (!epub || spineIndex < 0 || spineIndex >= epub->getSpineItemsCount()) {
@@ -89,21 +123,24 @@ std::string ChapterXPathResolver::findXPathForProgress(const std::shared_ptr<Epu
     return "/body/DocFragment[" + std::to_string(spineIndex + 1) + "]/body";
   }
 
-  koxpath_detail::BoundedVisibleCharCounter counter;
+  // Denominator and target share the visible-text rule used by page layout (all body text, not
+  // only <p>): chapters built from div/span, headings or list items now resolve to real text.
+  koxpath_detail::BoundedVisibleTextCounter counter;
   if (!epub->readSpineContentsToStream(spineIndex, counter, 1024) || !counter.finish()) {
     return "";
   }
 
-  const size_t totalVisibleChars = counter.totalVisibleChars();
+  const uint32_t totalVisibleChars = counter.textEnd();
   if (totalVisibleChars == 0) {
     return "";
   }
 
   const float clamped = std::max(0.0f, std::min(1.0f, intraSpineProgress));
-  const size_t targetVisibleChar =
-      std::max<size_t>(1, std::min(totalVisibleChars, static_cast<size_t>(std::ceil(clamped * totalVisibleChars))));
+  const uint32_t targetVisibleChar = std::max<uint32_t>(
+      1, std::min(totalVisibleChars, static_cast<uint32_t>(std::ceil(clamped * static_cast<float>(totalVisibleChars)))));
 
-  koxpath_detail::BoundedXPathProgressResolver resolver(targetVisibleChar);
+  koxpath_detail::BoundedOffsetXPathResolver resolver(targetVisibleChar,
+                                                      koxpath_detail::BoundedOffsetXPathResolver::Mode::Inclusive);
   resolver.spineIndex = spineIndex;
   if (!epub->readSpineContentsToStream(spineIndex, resolver, 1024, true) || !resolver.finish()) {
     return "";

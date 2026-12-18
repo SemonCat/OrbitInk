@@ -27,6 +27,7 @@
 #include "fontIds.h"
 #include "util/BookCacheUtils.h"
 #include "util/BookOrbitCatalogBrowserPolicy.h"
+#include "util/BookOrbitLocalState.h"
 #include "util/BookOrbitStatsSync.h"
 #include "util/InputReleaseGuard.h"
 
@@ -67,6 +68,27 @@ std::string formatSize(const uint64_t bytes) {
   return buf;
 }
 
+// Single-book download: the temp must be non-empty and, when the server sent a hash (the
+// original file), match it -- checked before the temp may replace anything.
+struct SingleVerify {
+  const BOClient::BookFile* file = nullptr;
+  bool hashChecked = false;
+};
+bool verifySingleDownload(void* context, const std::string& tmpPath) {
+  auto* v = static_cast<SingleVerify*>(context);
+  size_t size = 0;
+  {
+    HalFile f;
+    if (!Storage.openFileForRead("BOCatalog", tmpPath, f)) return false;
+    size = f.fileSize();
+  }
+  if (size == 0) return false;
+  if (v->file->fileHash.empty()) return true;
+  if (v->file->sizeBytes > 0 && size != v->file->sizeBytes) return false;
+  v->hashChecked = true;
+  return KOReaderDocumentId::calculate(tmpPath) == v->file->fileHash;
+}
+
 bool wifiConnected() { return WiFi.status() == WL_CONNECTED && WiFi.localIP() != IPAddress(0, 0, 0, 0); }
 
 // Transport-level failure: the request never got an HTTP answer. Only these fall back to the
@@ -90,6 +112,12 @@ constexpr const char* FILTERS[] = {"", "unread", "reading", "finished"};
 const char* sortLabel(int i) {
   const StrId ids[] = {StrId::STR_BO_TITLE, StrId::STR_BO_AUTHOR, StrId::STR_BO_SERIES, StrId::STR_BO_RECENT, StrId::STR_BO_RECENT_READ,
                        StrId::STR_BO_RECENT_UPDATE};
+  return I18N.get(ids[i]);
+}
+// Downloaded view: index sorts in BookOrbitLibrary::Sort order, then 在本機搜尋.
+constexpr int LOCAL_OPTION_COUNT = 5;
+const char* localSortLabel(int i) {
+  const StrId ids[] = {StrId::STR_BO_LOCAL_SORT_RECENT, StrId::STR_BO_TITLE, StrId::STR_BO_AUTHOR, StrId::STR_BO_SERIES};
   return I18N.get(ids[i]);
 }
 const char* filterLabel(int i) {
@@ -132,6 +160,8 @@ const char* localizedError(BOClient::Error error) {
     case BOClient::UNSUPPORTED: return tr(STR_BO_UNSUPPORTED_ERROR);
     case BOClient::FILE_ERROR: return tr(STR_BO_FILE_ERROR);
     case BOClient::ABORTED: return tr(STR_BO_CANCEL_ERROR);
+    case BOClient::FORBIDDEN: return tr(STR_BO_PERMISSION_ERROR);
+    case BOClient::VERIFY_FAILED: return tr(STR_BO_VERIFY_ERROR);
     case BOClient::OK: return "";
   }
   return tr(STR_BO_SERVER_ERROR);
@@ -179,11 +209,58 @@ void BookOrbitCatalogBrowserActivity::onEnter() {
     library = makeUniqueNoThrow<BookOrbitLibrary::Store>(owner, bookOrbitFirmwareSha256());
     catalogCache = makeUniqueNoThrow<BookOrbitCatalogCache::Cache>(owner, bookOrbitFirmwareSha256());
     coverCache = makeUniqueNoThrow<BookOrbitCoverCache>(owner);
+    snapshot = makeUniqueNoThrow<BookOrbitCatalogSnapshot::Store>(owner, bookOrbitFirmwareSha256());
+    dashboardCache = makeUniqueNoThrow<BookOrbitDashboard::Cache>(owner, bookOrbitFirmwareSha256());
     if (!library || !catalogCache) LOG_ERR("BOCatalog", "OOM: library stores");
+    if (snapshot) snapshotStatus = snapshot->status();
   }
+  localSort = BookOrbitLibrary::Sort::Recent;
+  localSearch.clear();
+  localOrder.release();
+  localOrderStale = true;
+  searchingLocal = selecting = fromSnapshot = dashboardTried = bulkStop = bulkLowBattery = false;
+  dashboardAttempts = 0;
+  bulkLoadTried = bulkJobPresent = bulkJobResumable = bulkPlanComplete = false;
+  pendingScope = BookOrbitBulk::Scope{};
+  selectedIds.clear();
+  snapshotOrder.release();
+  snapshotOrderKey.clear();
+  // A legacy migration or a rebuild from sidecars can take a while on SPI SD: draw its status
+  // first and run it from the next loop turn (review finding #3).
+  pendingPrepare = library && library->prepareNeedsWork();
+  if (pendingPrepare) {
+    pendingPrepareAt = millis();
+    state = BrowserState::LOADING;
+    statusMessage = tr(STR_BO_MIGRATING);
+    requestUpdate(true);
+    return;
+  }
+  if (library && !library->prepare()) LOG_ERR("BOCatalog", "Library index unavailable this session");
   statusMessage = tr(STR_CHECKING_WIFI);
   requestUpdate();
 
+  checkAndConnectWifi();
+}
+
+void BookOrbitCatalogBrowserActivity::runPendingPrepare() {
+  pendingPrepare = false;
+  struct Progress {
+    static void update(void* context, const size_t books) {
+      auto* self = static_cast<BookOrbitCatalogBrowserActivity*>(context);
+      char buf[64];
+      snprintf(buf, sizeof(buf), tr(STR_BO_MIGRATING_COUNT), static_cast<unsigned>(books));
+      self->statusMessage = buf;
+      self->requestUpdate(true);
+    }
+  };
+  if (library) {
+    library->setProgress(&Progress::update, this);
+    // Idempotent and restartable: a power cut here re-runs it, reusing every sidecar written so far.
+    if (!library->prepare()) LOG_ERR("BOCatalog", "Library index unavailable this session");
+    library->setProgress(nullptr, nullptr);
+  }
+  statusMessage = tr(STR_CHECKING_WIFI);
+  requestUpdate();
   checkAndConnectWifi();
 }
 
@@ -195,10 +272,25 @@ void BookOrbitCatalogBrowserActivity::onExit() {
   std::vector<uint8_t>().swap(booksDownloaded);
   std::vector<BOClient::FacetEntry>().swap(facets);
   std::vector<BookOrbitLibrary::Entry>().swap(downloaded);
+  // Under the manager's RenderLock already (exitActivity): no resetLocalCovers(), which locks.
+  std::vector<std::string>().swap(localCoverThumbs);
+  std::vector<uint8_t>().swap(localCoverAttempts);
+  invalidateLocalOrder();  // idle buffer: rebuilt when the downloaded list is shown again
   navigationHistory.clear();
   library.reset();
   catalogCache.reset();
   coverCache.reset();
+  snapshot.reset();
+  dashboardCache.reset();
+  releaseBulk();  // the runner and ports go before the job and library they point into
+  bulkJob.reset();
+  bulkLoadTried = bulkJobPresent = false;
+  pendingPrepare = false;
+  localOrder.release();
+  snapshotOrder.release();
+  std::vector<std::string>().swap(selectedIds);
+  std::vector<DashboardRow>().swap(dashboardRows);
+  dashboardData = BookOrbitDashboard::Data{};
 
   if (WiFi.getMode() != WIFI_MODE_NULL) {
     WiFi.disconnect(false);
@@ -296,6 +388,11 @@ void BookOrbitCatalogBrowserActivity::moveSelection(int delta) {
 }
 
 void BookOrbitCatalogBrowserActivity::loop() {
+  if (pendingPrepare) {
+    // Give the render task a moment to put the status on screen before the SD work starts.
+    if (millis() - pendingPrepareAt >= 250) runPendingPrepare();
+    return;
+  }
   if (state == BrowserState::WIFI_SELECTION || state == BrowserState::SEARCH_INPUT) return;
   if (InputReleaseGuard::consumeInitialRelease(mappedInput, MappedInputManager::Button::Back, backReleasePending)) {
     return;
@@ -315,48 +412,79 @@ void BookOrbitCatalogBrowserActivity::loop() {
       state = BrowserState::BROWSING;
       requestUpdate();
     } else if (mappedInput.wasReleased(MappedInputManager::Button::Confirm)) {
-      switch (choiceIndex) {
-        case 0:
-          view = view == View::Covers ? View::Titles : View::Covers;
-          state = BrowserState::BROWSING;
-          browseFocus = -1;
-          browseIdleAt = millis();
-          break;
-        case 1: launchSearch(); return;
-        case 2: choiceIndex = 0; state = BrowserState::OPTIONS; break;
-        case 3:
-        case 4:
-          navigationHistory.push({listKind, facetKind, currentQuery, currentPage, selectorIndex, location});
-          if (choiceIndex == 3) { location = tr(STR_BO_LOCAL); loadDownloaded(0); }
-          else loadRoot();
-          browseFocus = -1;
-          break;
-        case 5: navigateBack(); return;
-        case 6:
-          if (wifiConnected()) {
-            offline = false;
-            if (listKind == ListKind::DOWNLOADED) {
-              currentQuery = BOClient::BookQuery{};
-              currentQuery.sort = "title";
-              location = tr(STR_BO_ALL_BOOKS);
-              loadBooks(0);
-            } else retryRequest();
-          }
-          else { resumeRequestAfterWifi = true; launchWifiSelection(); }
-          return;
-        case 7: goBackOrHome(); return;
-      }
-      requestUpdate();
+      if (choiceIndex >= 0 && choiceIndex < static_cast<int>(tools.size())) runTool(tools[choiceIndex]);
     } else {
-      buttonNavigator.onNextRelease([this] { choiceIndex = std::min(7, choiceIndex + 1); requestUpdate(); });
+      const int last = std::max(0, static_cast<int>(tools.size()) - 1);
+      buttonNavigator.onNextRelease([this, last] { choiceIndex = std::min(last, choiceIndex + 1); requestUpdate(); });
+      buttonNavigator.onPreviousRelease([this] { choiceIndex = std::max(0, choiceIndex - 1); requestUpdate(); });
+    }
+    return;
+  }
+
+  if (state == BrowserState::BULK_REPLACE) {
+    // 取代未完成的下載? Back keeps the old job untouched; Confirm replaces it (finding #4).
+    if (mappedInput.wasReleased(MappedInputManager::Button::Back)) {
+      pendingScope = BookOrbitBulk::Scope{};
+      state = BrowserState::BROWSING;
+      requestUpdate();
+    } else if (mappedInput.wasReleased(MappedInputManager::Button::Confirm)) {
+      const BookOrbitBulk::Scope scope = std::move(pendingScope);
+      pendingScope = BookOrbitBulk::Scope{};
+      startBulk(scope);
+    }
+    return;
+  }
+
+  if (state == BrowserState::BULK_CONFIRM || state == BrowserState::BULK_SUMMARY) {
+    if (mappedInput.wasReleased(MappedInputManager::Button::Back)) {
+      releaseBulk();  // the job stays on the card; 繼續下載 resumes it
+      state = BrowserState::BROWSING;
+      requestUpdate();
+    } else if (mappedInput.wasReleased(MappedInputManager::Button::Confirm)) {
+      if (state == BrowserState::BULK_CONFIRM && bulkPreflight.spaceOk && bulkPreflight.indexOk &&
+          bulkPreflight.toDownload + bulkPreflight.summary.pending > 0) {
+        bulkStop = bulkLowBattery = false;
+        bulkMessage.clear();
+        state = BrowserState::BULK_RUN;
+        requestUpdate(true);
+      } else {
+        releaseBulk();
+        state = BrowserState::BROWSING;
+        requestUpdate();
+      }
+    }
+    return;
+  }
+
+  if (state == BrowserState::BULK_RUN) {
+    // A Back released between two books pauses before the next one starts.
+    if (mappedInput.wasReleased(MappedInputManager::Button::Back)) bulkStop = true;  // this release is consumed here
+    bulkStepOnce();  // one book per loop turn; Back is also polled inside the transfer
+    return;
+  }
+
+  if (state == BrowserState::DASHBOARD) {
+    if (mappedInput.wasReleased(MappedInputManager::Button::Back)) {
+      state = BrowserState::BROWSING;
+      requestUpdate();
+    } else if (mappedInput.wasReleased(MappedInputManager::Button::Confirm)) {
+      if (choiceIndex >= 0 && choiceIndex < static_cast<int>(dashboardRows.size())) {
+        const DashboardRow& row = dashboardRows[choiceIndex];
+        if (row.row >= 0 && row.index < dashboardData.rows[row.row].size()) {
+          openDashboardBook(dashboardData.rows[row.row][row.index]);
+        }
+      }
+    } else {
+      const int last = std::max(0, static_cast<int>(dashboardRows.size()) - 1);
+      buttonNavigator.onNextRelease([this, last] { choiceIndex = std::min(last, choiceIndex + 1); requestUpdate(); });
       buttonNavigator.onPreviousRelease([this] { choiceIndex = std::max(0, choiceIndex - 1); requestUpdate(); });
     }
     return;
   }
 
   if (state == BrowserState::OPTIONS || state == BrowserState::READ_STATUS || state == BrowserState::RATING) {
-    const int count = state == BrowserState::OPTIONS ? 11 : state == BrowserState::READ_STATUS ? 6 :
-                      BOClient::MAX_RATING_HALVES + 1;
+    const int count = state == BrowserState::OPTIONS ? (listKind == ListKind::DOWNLOADED ? LOCAL_OPTION_COUNT : 11)
+                      : state == BrowserState::READ_STATUS ? 6 : BOClient::MAX_RATING_HALVES + 1;
     if (mappedInput.wasReleased(MappedInputManager::Button::Back)) {
       state = state == BrowserState::OPTIONS ? BrowserState::BROWSING : BrowserState::DETAIL;
       requestUpdate();
@@ -457,6 +585,8 @@ void BookOrbitCatalogBrowserActivity::loop() {
       if (mappedInput.wasReleased(MappedInputManager::Button::Confirm)) {
         if (browseFocus == 4) openTools();
         else if (browseFocus >= 0) changeTab(browseFocus);
+        else if (selecting && listKind == ListKind::BOOKS && selectorIndex < static_cast<int>(books.size()))
+          toggleSelected(books[selectorIndex].id);  // 選取多本: Confirm marks instead of opening
         else activateSelected();
         return;
       }
@@ -478,6 +608,8 @@ void BookOrbitCatalogBrowserActivity::loop() {
         return;
       }
       fetchVisibleCover();
+      deriveVisibleLocalCover();
+      maybeRefreshDashboard();
       return;
     }
     if (mappedInput.wasReleased(MappedInputManager::Button::Confirm)) {
@@ -511,12 +643,18 @@ std::string ratingDisplayText(int ratingHalves) {
 void BookOrbitCatalogBrowserActivity::render(RenderLock&&) {
   renderer.clearScreen();
   if (state == BrowserState::BROWSING && isBookBrowse()) { renderLibrary(); return; }
+  if (state == BrowserState::BULK_CONFIRM || state == BrowserState::BULK_RUN || state == BrowserState::BULK_SUMMARY ||
+      state == BrowserState::BULK_REPLACE) {
+    renderBulk();
+    return;
+  }
   const auto& metrics = UITheme::getInstance().getMetrics();
   const int pageWidth = renderer.getScreenWidth();
   const int pageHeight = renderer.getScreenHeight();
   const bool choices = state == BrowserState::OPTIONS || state == BrowserState::READ_STATUS || state == BrowserState::RATING ||
-                       state == BrowserState::TOOLS;
+                       state == BrowserState::TOOLS || state == BrowserState::DASHBOARD;
   const char* title = state == BrowserState::TOOLS ? tr(STR_BO_TOOLS) : state == BrowserState::OPTIONS ? tr(STR_BO_OPTIONS) :
+                      state == BrowserState::DASHBOARD ? tr(STR_BO_DASHBOARD) :
                       state == BrowserState::READ_STATUS ? tr(STR_BOOKORBIT_READ_STATUS) :
                       state == BrowserState::RATING ? tr(STR_BOOKORBIT_RATING) : tr(STR_BO_LIBRARY);
   GUI.drawHeader(renderer, Rect{0, metrics.topPadding, pageWidth, metrics.headerHeight}, title);
@@ -576,20 +714,21 @@ void BookOrbitCatalogBrowserActivity::render(RenderLock&&) {
   if (state == BrowserState::DETAIL) { renderDetail(pageWidth, pageHeight); return; }
 
   if (choices) {
-    const int count = state == BrowserState::TOOLS ? 8 : state == BrowserState::OPTIONS ? 11 :
-                      state == BrowserState::RATING ? BOClient::MAX_RATING_HALVES + 1 : 6;
-    const auto label = [this](int i) -> std::string {
+    const bool localOptions = state == BrowserState::OPTIONS && listKind == ListKind::DOWNLOADED;
+    const int count = state == BrowserState::DASHBOARD ? static_cast<int>(dashboardRows.size())
+                      : state == BrowserState::TOOLS ? static_cast<int>(tools.size())
+                      : state == BrowserState::OPTIONS ? (localOptions ? LOCAL_OPTION_COUNT : 11)
+                      : state == BrowserState::RATING ? BOClient::MAX_RATING_HALVES + 1 : 6;
+    const auto label = [this, localOptions](int i) -> std::string {
+      if (state == BrowserState::DASHBOARD) return dashboardRows[i].label;
       if (state == BrowserState::TOOLS) {
-        switch (i) {
-          case 0: return (view == View::Covers ? tr(STR_BO_TITLE_VIEW) : tr(STR_BO_COVER_VIEW));
-          case 1: return tr(STR_BO_SEARCH_LIST);
-          case 2: return tr(STR_BO_OPTIONS);
-          case 3: return tr(STR_BO_LOCAL);
-          case 4: return tr(STR_BO_LOCATIONS);
-          case 5: return tr(STR_BO_PARENT);
-          case 6: return tr(STR_RETRY);
-          default: return tr(STR_BO_EXIT);
-        }
+        std::string scratch;
+        const char* text = toolLabel(tools[i], scratch);
+        return text ? std::string(text) : scratch;
+      }
+      if (localOptions) {
+        if (i < 4) return std::string(tr(STR_BO_SORT)) + ": " + localSortLabel(i);
+        return tr(STR_BO_LOCAL_SEARCH);
       }
       if (state == BrowserState::OPTIONS) {
         if (i < 6) return std::string(tr(STR_BO_SORT)) + ": " + sortLabel(i);
@@ -600,9 +739,12 @@ void BookOrbitCatalogBrowserActivity::render(RenderLock&&) {
       // Row i is i half stars: No rating, 0.5/5, 1/5 ... 5/5.
       return i == 0 ? tr(STR_BO_NO_RATING) : BOClient::ratingText(i);
     };
-    const auto value = [this](int i) -> std::string {
+    const auto value = [this, localOptions](int i) -> std::string {
       bool current = false;
-      if (state == BrowserState::OPTIONS) {
+      if (state == BrowserState::DASHBOARD) return dashboardRows[i].value;
+      if (localOptions) {
+        current = i < 4 && static_cast<int>(localSort) == i;
+      } else if (state == BrowserState::OPTIONS) {
         current = i < 6 ? (currentQuery.sort.empty() ? i == 0 : currentQuery.sort == SORTS[i]) :
                   i < 10 && currentQuery.readStatus == FILTERS[i - 6];
       } else if (state == BrowserState::TOOLS) return "";
@@ -842,6 +984,27 @@ void BookOrbitCatalogBrowserActivity::loadRoot() {
       loadDownloaded(0);
     }
     if (pendingSearch && !offline) { pendingSearch = false; launchSearch(); }
+    if (!pendingBookId.empty()) {
+      // Home's dashboard shelf: open that book's detail over the library (Back returns here).
+      BOClient::BookSummary summary;
+      summary.id = pendingBookId;
+      pendingBookId.clear();
+      BookOrbitDashboard::Data cached;
+      if (dashboardCache && dashboardCache->load(cached)) {
+        for (const auto& row : cached.rows) {
+          for (const auto& b : row) {
+            if (b.id != summary.id) continue;
+            summary.title = b.title;
+            summary.authors = b.authors;
+            summary.seriesName = b.seriesName;
+            summary.seriesIndex = b.seriesIndex;
+            summary.readStatus = b.readStatus;
+            summary.progressPercent = b.progressPercent;
+          }
+        }
+      }
+      if (state == BrowserState::BROWSING) openBookDetail(summary);
+    }
     return;
   }
   listKind = ListKind::ROOT;
@@ -889,6 +1052,7 @@ void BookOrbitCatalogBrowserActivity::loadRoot() {
   std::vector<uint8_t>().swap(booksDownloaded);
   std::vector<BOClient::FacetEntry>().swap(facets);
   std::vector<BookOrbitLibrary::Entry>().swap(downloaded);
+  invalidateLocalOrder();  // idle buffer: rebuilt when the downloaded list is shown again
   currentPage = 0;
   currentPageHasNext = false;
   selectorIndex = 0;
@@ -919,6 +1083,7 @@ void BookOrbitCatalogBrowserActivity::loadBooks(const int page) {
   BOClient::BookPage result;
   offlineSavedDate.clear();
   bool fromCache = false;
+  fromSnapshot = false;
   if (!offline) {
     const BOClient::Error error = catalogSession().fetchBooks(request, result);
     if (error == BOClient::OK) {
@@ -933,12 +1098,17 @@ void BookOrbitCatalogBrowserActivity::loadBooks(const int page) {
   }
   if (offline) {
     BookOrbitCatalogCache::Meta meta;
-    if (!catalogCache || !catalogCache->loadBooks(request, result, meta)) {
+    if (loadSnapshotPage(request, result)) {
+      // Every page of the catalog, offline: the snapshot, labeled with its own date.
+      fromSnapshot = true;
+      offlineSavedDate = formatSavedDate(snapshotStatus.savedAt);
+    } else if (!catalogCache || !catalogCache->loadBooks(request, result, meta)) {
       reportSessionError(BOClient::NETWORK_ERROR);
       return;
+    } else {
+      fromCache = true;
+      offlineSavedDate = formatSavedDate(meta.savedAt);
     }
-    fromCache = true;
-    offlineSavedDate = formatSavedDate(meta.savedAt);
   }
   listKind = ListKind::BOOKS;
   books = std::move(result.items);
@@ -948,8 +1118,10 @@ void BookOrbitCatalogBrowserActivity::loadBooks(const int page) {
   std::vector<BOClient::Section>().swap(sections);
   std::vector<BOClient::FacetEntry>().swap(facets);
   std::vector<BookOrbitLibrary::Entry>().swap(downloaded);
+  invalidateLocalOrder();  // idle buffer: rebuilt when the downloaded list is shown again
   markDownloadedBooks();
   coverAttempts.assign(books.size(), 0);
+  resetLocalCovers(books.size());
   browseIdleAt = millis();
   currentPage = page;
   // Offline, only the cached page exists: never offer a next page that cannot be loaded.
@@ -957,6 +1129,38 @@ void BookOrbitCatalogBrowserActivity::loadBooks(const int page) {
   selectorIndex = 0;
   state = BrowserState::BROWSING;
   requestUpdate();
+}
+
+bool BookOrbitCatalogBrowserActivity::loadSnapshotPage(const BOClient::BookQuery& request, BOClient::BookPage& out) {
+  out = BOClient::BookPage{};
+  if (!snapshot || !snapshotStatus.available) return false;
+  // The snapshot is the whole catalog in title order: only an unfiltered title list maps onto it.
+  if (!request.authorId.empty() || !request.seriesId.empty() || !request.libraryId.empty() ||
+      !request.collectionId.empty() || !request.smartScopeId.empty() || !request.readStatus.empty() ||
+      !(request.sort.empty() || request.sort == "title")) {
+    return false;
+  }
+  const std::string key = std::string("\x01") + request.searchText;
+  if (snapshotOrderKey != key) {
+    snapshotOrder.release();
+    if (!snapshot->ordered(request.searchText, snapshotOrder)) return false;
+    snapshotOrderKey = key;
+  }
+  const size_t first = static_cast<size_t>(std::max(0, request.page)) * BOClient::PAGE_SIZE;
+  for (size_t i = first; i < snapshotOrder.size() && out.items.size() < static_cast<size_t>(BOClient::PAGE_SIZE); ++i) {
+    BookOrbitCatalogSnapshot::Item item;
+    if (!snapshot->readAt(snapshotOrder[i], item)) continue;
+    BOClient::BookSummary book;
+    book.id = item.bookId;
+    book.title = item.title;
+    book.authors = item.authors;
+    book.seriesName = item.series;
+    book.seriesIndex = item.seriesIndex;
+    out.items.push_back(std::move(book));
+  }
+  out.total = static_cast<uint32_t>(snapshotOrder.size());
+  out.hasNext = first + BOClient::PAGE_SIZE < snapshotOrder.size();
+  return true;
 }
 
 void BookOrbitCatalogBrowserActivity::loadFacets(const int page) {
@@ -1013,20 +1217,46 @@ void BookOrbitCatalogBrowserActivity::loadFacets(const int page) {
   requestUpdate();
 }
 
+void BookOrbitCatalogBrowserActivity::reloadLocalOrder() {
+  localOrder.release();
+  localOrderStale = false;
+  bool degraded = false;
+  if (library && !library->ordered(localSort, localSearch, localOrder, &degraded) && library->count() > 0) {
+    // No memory (or no readable index) for the order: say so instead of "no downloaded books".
+    listNotice = tr(STR_BO_MEMORY_ERROR);
+    localOrderStale = true;
+  }
+  if (degraded) LOG_ERR("BOCatalog", "Downloaded books shown in index order (no sort memory)");
+}
+
+// Any index change can move records (a replacement rewrites the index), so ordinals taken
+// before it must never be read again (review: stale order).
+void BookOrbitCatalogBrowserActivity::invalidateLocalOrder() {
+  localOrder.release();
+  localOrderStale = true;
+}
+
 void BookOrbitCatalogBrowserActivity::loadDownloaded(const int page) {
   requestedPage = page;
   listKind = ListKind::DOWNLOADED;
   localBookCount = library ? library->count() : 0;
-  const int pageSize = BOClient::PAGE_SIZE;
-  std::vector<BookOrbitLibrary::Entry> rows(static_cast<size_t>(pageSize) + 1);
-  size_t got = 0;
-  if (library) got = library->page(static_cast<size_t>(page) * pageSize, rows.data(), rows.size());
-  rows.resize(got);
-  currentPageHasNext = got > static_cast<size_t>(pageSize);
-  if (currentPageHasNext) rows.pop_back();
+  if (localOrderStale) reloadLocalOrder();
+  const size_t pageSize = BOClient::PAGE_SIZE;
+  const size_t first = static_cast<size_t>(page) * pageSize;
+  std::vector<BookOrbitLibrary::Entry> rows;
+  rows.reserve(pageSize);
+  for (size_t i = first; i < localOrder.size() && rows.size() < pageSize; ++i) {
+    BookOrbitLibrary::Entry e;
+    if (library && library->readAt(localOrder[i], e)) rows.push_back(std::move(e));
+  }
+  currentPageHasNext = first + pageSize < localOrder.size();
+  // One existence probe per shown row: a renamed or removed file says so instead of opening.
+  downloadedPresent.assign(rows.size(), 0);
+  for (size_t i = 0; i < rows.size(); ++i) downloadedPresent[i] = Storage.exists(rows[i].path.c_str()) ? 1 : 0;
   listKind = ListKind::DOWNLOADED;
   facetKind = FacetKind::NONE;
   downloaded = std::move(rows);
+  resetLocalCovers(downloaded.size());
   std::vector<BOClient::Section>().swap(sections);
   std::vector<BOClient::BookSummary>().swap(books);
   std::vector<uint8_t>().swap(booksDownloaded);
@@ -1037,6 +1267,7 @@ void BookOrbitCatalogBrowserActivity::loadDownloaded(const int page) {
   state = BrowserState::BROWSING;
   requestUpdate();
 }
+
 void BookOrbitCatalogBrowserActivity::activateSelected() {
   const size_t count = displayCount();
   if (count == 0 || static_cast<size_t>(selectorIndex) >= count) return;
@@ -1056,6 +1287,8 @@ void BookOrbitCatalogBrowserActivity::activateSelected() {
       requestUpdate(true);
       currentQuery = BOClient::BookQuery{};
       if (section.id == ROOT_DOWNLOADED) {
+        localSearch.clear();
+        reloadLocalOrder();
         loadDownloaded(0);
       } else if (section.id == "authors") {
         facetKind = FacetKind::AUTHOR;
@@ -1215,7 +1448,12 @@ void BookOrbitCatalogBrowserActivity::resolveLocalCopy() {
       linked.authors = detail.authors;
       linked.sizeBytes = static_cast<uint32_t>(std::min<uint64_t>(file.sizeBytes, UINT32_MAX));
       linked.downloadedAt = nowEpochSeconds();
-      if (library->upsert(linked)) LOG_INF("BOCatalog", "Re-linked a verified local copy");
+      linked.series = detail.seriesName;
+      linked.contentVersion = file.contentVersion;
+      linked.seriesIndex = detail.seriesIndex;
+      linked.hashVerified = true;
+      if (library->upsert(linked) == BookOrbitLibrary::Upsert::Ok) LOG_INF("BOCatalog", "Re-linked a verified local copy");
+      invalidateLocalOrder();
       detailLocalPath = path;
       return;
     }
@@ -1245,6 +1483,21 @@ void BookOrbitCatalogBrowserActivity::downloadFile(const int fileIndex) {
   const BookOrbitOwnerId owner = BookOrbitStats::currentOwner();
   const std::string dest =
       BookOrbitLibrary::downloadPath(owner, detail.id, file.id, detail.title, bookOrbitFirmwareSha256());
+  {
+    BookOrbitLibrary::Entry existing;
+    if (!library->find(detail.id, existing) && library->full()) {
+      // Never evict another book to make room: say so instead.
+      detailError = tr(STR_BO_BULK_INDEX_FULL);
+      requestUpdate();
+      return;
+    }
+  }
+  // Finding #8: decided before any file moves. The original EPUB and its state stay as they are.
+  bool keepState = false;
+  if (readingStateBlocks(file, dest, keepState)) {
+    requestUpdate();
+    return;
+  }
 
   state = BrowserState::DOWNLOADING;
   statusMessage = detail.title;
@@ -1260,6 +1513,8 @@ void BookOrbitCatalogBrowserActivity::downloadFile(const int fileIndex) {
   int lastRenderedPercent = -1;
   unsigned long lastProgressUpdateMs = 0;
   BOClient::Error result = BOClient::OK;
+  SingleVerify verify;
+  verify.file = &file;
   {
     BOClient::Session session;
     session.setPrepareHeap(&BookOrbitCatalogBrowserActivity::prepareCatalogHeap, this);
@@ -1281,15 +1536,13 @@ void BookOrbitCatalogBrowserActivity::downloadFile(const int fileIndex) {
             requestUpdate(true);
           }
         },
-        &cancelDownload);
+        &cancelDownload, &verifySingleDownload, &verify);
   }
 
   if (result == BOClient::OK) {
-    clearBookCache(dest);
-    if (!file.fileHash.empty() && KOReaderDocumentId::calculate(dest) != file.fileHash) {
-      // Not fatal (the server may serve a converted variant), but never claim a verified identity.
-      LOG_ERR("BOCatalog", "Downloaded file does not match the server fileHash");
-    }
+    // No reading state is tied to `dest` here (checked above), so only rebuildable caches go; with
+    // keepState the verified bytes are the ones the state was made from, so the cache stays.
+    if (!keepState) clearBookCache(dest);
     BookOrbitLibrary::Entry entry;
     entry.bookId = detail.id;
     entry.fileId = file.id;
@@ -1299,8 +1552,13 @@ void BookOrbitCatalogBrowserActivity::downloadFile(const int fileIndex) {
     entry.authors = detail.authors;
     entry.sizeBytes = static_cast<uint32_t>(std::min<uint64_t>(file.sizeBytes, UINT32_MAX));
     entry.downloadedAt = nowEpochSeconds();
-    if (!library->upsert(entry)) LOG_ERR("BOCatalog", "Downloaded, but could not index the book");
+    entry.series = detail.seriesName;
+    entry.seriesIndex = detail.seriesIndex;
+    entry.contentVersion = file.contentVersion;
+    entry.hashVerified = verify.hashChecked;
+    if (library->upsert(entry) != BookOrbitLibrary::Upsert::Ok) LOG_ERR("BOCatalog", "Downloaded, but could not index the book");
     detailLocalPath = dest;
+    invalidateLocalOrder();  // the downloaded view re-sorts with this book
     buildDetailRows();
     detailSelectorIndex = 0;  // 開啟閱讀
   } else {
@@ -1312,10 +1570,27 @@ void BookOrbitCatalogBrowserActivity::downloadFile(const int fileIndex) {
       offline = true;
       buildDetailRows();
     }
-    consumeBack = cancelDownload;
+    if (cancelDownload) consumeBackIfHeld();
   }
   state = BrowserState::DETAIL;
   requestUpdate();
+}
+
+bool BookOrbitCatalogBrowserActivity::readingStateBlocks(const BOClient::BookFile& file, const std::string& dest,
+                                                         bool& keepState) {
+  keepState = false;
+  const auto probe = BookOrbitLocalState::probe(dest, APP_STATE.syncStateNamesPath(dest));
+  if (!probe.any()) return false;
+  // State whose file is gone may be inherited only by bytes proved identical to the indexed copy.
+  BookOrbitLibrary::Entry e;
+  if (!Storage.exists(dest.c_str()) && !file.fileHash.empty() && library && library->find(detail.id, e) &&
+      e.path == dest && e.fileHash == file.fileHash) {
+    keepState = true;
+    return false;
+  }
+  LOG_INF("BOCatalog", "Local reading state is tied to this path; not replacing the book");
+  detailError = tr(STR_BO_LOCAL_STATE_KEPT);
+  return true;
 }
 
 void BookOrbitCatalogBrowserActivity::openLocalBook(const std::string& path) {
@@ -1384,6 +1659,17 @@ void BookOrbitCatalogBrowserActivity::navigateBack() {
 void BookOrbitCatalogBrowserActivity::applyChoice() {
   if (state == BrowserState::READ_STATUS) { setReadStatus(choiceIndex); return; }
   if (state == BrowserState::RATING) { setRating(choiceIndex); return; }
+  if (listKind == ListKind::DOWNLOADED) {
+    if (choiceIndex >= 4) {
+      searchingLocal = true;
+      launchSearch();
+      return;
+    }
+    localSort = static_cast<BookOrbitLibrary::Sort>(choiceIndex);
+    reloadLocalOrder();
+    loadDownloaded(0);
+    return;
+  }
   if (choiceIndex == 10) { launchSearch(); return; }
   const auto previous = currentQuery;
   const int previousPage = currentPage, previousIndex = selectorIndex;
@@ -1402,6 +1688,15 @@ void BookOrbitCatalogBrowserActivity::applyChoice() {
 void BookOrbitCatalogBrowserActivity::returnFromDetail() {
   detailError.clear();
   localBookCount = library ? library->count() : 0;
+  if (listKind == ListKind::DOWNLOADED && localOrderStale) {
+    // The index changed while the detail was open: re-sort before any ordinal is read again.
+    const int savedIndex = selectorIndex;
+    loadDownloaded(currentPage);
+    selectorIndex = std::max(0, std::min(savedIndex, static_cast<int>(displayCount()) - 1));
+    detailChanged = false;
+    requestUpdate();
+    return;
+  }
   markDownloadedBooks();
   for (auto& book : books) if (book.id == detail.id) {
     book.readStatus = detail.readStatus;
@@ -1429,6 +1724,7 @@ void BookOrbitCatalogBrowserActivity::returnFromDetail() {
         }), books.end());
       }
       markDownloadedBooks();
+      resetLocalCovers(books.size());  // rows moved: per-row cover state no longer lines up
       selectorIndex = std::max(0, std::min(selectorIndex, static_cast<int>(displayCount()) - 1));
     }
   }
@@ -1473,12 +1769,22 @@ void BookOrbitCatalogBrowserActivity::launchSearch() {
     if (!result.isCancelled) {
       performSearch(std::get<KeyboardResult>(result.data).text);
     } else {
+      searchingLocal = false;
       requestUpdate();
     }
   });
 }
 
 void BookOrbitCatalogBrowserActivity::performSearch(const std::string& query) {
+  if (searchingLocal) {
+    // Offline search over every downloaded book (title, author, series), not just this page.
+    searchingLocal = false;
+    localSearch = query;
+    location = std::string(tr(STR_BO_LOCAL)) + (query.empty() ? "" : " / " + std::string(tr(STR_SEARCH)) + ": " + query);
+    reloadLocalOrder();
+    loadDownloaded(0);
+    return;
+  }
   navigationHistory.push({listKind, facetKind, currentQuery, currentPage, selectorIndex, location});
   if (listKind != ListKind::BOOKS) currentQuery = BOClient::BookQuery{};
   location += " / " + std::string(tr(STR_SEARCH)) + ": " + query;

@@ -5,9 +5,12 @@
 #include <Memory.h>
 #include <Serialization.h>
 
+#include <algorithm>
+
 #include "Epub/css/CssParser.h"
 #include "Page.h"
 #include "SectionMetadata.h"
+#include "VisibleText.h"
 #include "hyphenation/Hyphenator.h"
 #include "parsers/ChapterHtmlSlimParser.h"
 
@@ -22,6 +25,12 @@ namespace {
 //      (lazy extraction: images are header-probed at build time and extracted on
 //      first render).
 // v34: Long footnote hrefs and 1.6.0 paragraph/ruby/table layout fixes.
+// v35: visible-text offset LUT (uint32 per page) after the li LUT, for cross-layout sync anchors
+//      (sync lane), and, independently, paragraph indent in the layout key (reader lane).
+// v36: both of those together. Each lane shipped its own incompatible "35", so a 35 file (or its
+//      partial sentinel) of either kind is rebuilt like any older one. Rebuilding replaces only
+//      this layout cache; progress.bin, bookmarks, pending sync records and reading-event times
+//      are never rewritten because of it.
 constexpr uint8_t SECTION_FILE_VERSION = sectionmetadata::FILE_VERSION;
 // Written into the version field while a build is in progress; patched to
 // SECTION_FILE_VERSION only when the build is finalized. An abandoned /
@@ -39,7 +48,7 @@ constexpr uint8_t SECTION_FILE_INCOMPLETE_VERSION = 0;
 // format version, so a stale-format partial otherwise passes the header check and
 // only fails (noisily, via the block-decode error path) when a page is loaded.
 // Derived so the pairing can't be forgotten: 0xFE for v28, 0xFD for v29, ...
-constexpr uint8_t SECTION_FILE_PARTIAL_VERSION = 0xFE - (SECTION_FILE_VERSION - 28);
+constexpr uint8_t SECTION_FILE_PARTIAL_VERSION = sectionmetadata::PARTIAL_VERSION;
 constexpr uint32_t HEADER_SIZE = sectionmetadata::HEADER_SIZE;
 }  // namespace
 
@@ -87,7 +96,8 @@ void Section::writeSectionFileHeader(const ReaderRenderSpec& spec) {
                                    sizeof(spec.extraParagraphSpacing) + sizeof(spec.paragraphAlignment) +
                                    sizeof(spec.viewportWidth) + sizeof(spec.viewportHeight) + sizeof(pageCount) +
                                    sizeof(spec.hyphenationEnabled) + sizeof(spec.embeddedStyle) +
-                                   sizeof(spec.imageRendering) + sizeof(spec.focusReadingEnabled) + sizeof(uint32_t) +
+                                   sizeof(spec.imageRendering) + sizeof(spec.focusReadingEnabled) +
+                                   sizeof(spec.paragraphIndent) + sizeof(uint32_t) +
                                    sizeof(uint32_t) + sizeof(uint32_t) + sizeof(uint32_t),
                 "Header size mismatch");
   // Written as the incomplete sentinel; finalizeBuild() patches it to
@@ -103,6 +113,7 @@ void Section::writeSectionFileHeader(const ReaderRenderSpec& spec) {
   serialization::writePod(file, spec.embeddedStyle);
   serialization::writePod(file, spec.imageRendering);
   serialization::writePod(file, spec.focusReadingEnabled);
+  serialization::writePod(file, spec.paragraphIndent);
   serialization::writePod(file, pageCount);  // Placeholder for page count (will be initially 0, patched later)
   serialization::writePod(file, static_cast<uint32_t>(0));  // Placeholder for LUT offset (patched later)
   serialization::writePod(file, static_cast<uint32_t>(0));  // Placeholder for anchor map offset (patched later)
@@ -138,6 +149,7 @@ bool Section::loadSectionFile(const ReaderRenderSpec& spec) {
     bool fileEmbeddedStyle;
     uint8_t fileImageRendering;
     bool fileFocusReadingEnabled;
+    uint8_t fileParagraphIndent;
     serialization::readPod(file, fileFontId);
     serialization::readPod(file, fileLineCompression);
     serialization::readPod(file, fileExtraParagraphSpacing);
@@ -148,12 +160,14 @@ bool Section::loadSectionFile(const ReaderRenderSpec& spec) {
     serialization::readPod(file, fileEmbeddedStyle);
     serialization::readPod(file, fileImageRendering);
     serialization::readPod(file, fileFocusReadingEnabled);
+    serialization::readPod(file, fileParagraphIndent);
 
     if (spec.fontId != fileFontId || spec.lineCompression != fileLineCompression ||
         spec.extraParagraphSpacing != fileExtraParagraphSpacing || spec.paragraphAlignment != fileParagraphAlignment ||
         spec.viewportWidth != fileViewportWidth || spec.viewportHeight != fileViewportHeight ||
         spec.hyphenationEnabled != fileHyphenationEnabled || spec.embeddedStyle != fileEmbeddedStyle ||
-        spec.imageRendering != fileImageRendering || spec.focusReadingEnabled != fileFocusReadingEnabled) {
+        spec.imageRendering != fileImageRendering || spec.focusReadingEnabled != fileFocusReadingEnabled ||
+        spec.paragraphIndent != fileParagraphIndent) {
       file.close();
       LOG_ERR("SCT", "Deserialization failed: Parameters do not match");
       clearCache();
@@ -165,11 +179,12 @@ bool Section::loadSectionFile(const ReaderRenderSpec& spec) {
 
   if (filePartial) {
     // A partial's pageCount is the watermark of a suspended build. Read the watermark
-    // trailer (appended after the li LUT) so estimatedTotalPages can extrapolate.
+    // trailer (appended after the li and visible-text LUTs) so estimatedTotalPages can extrapolate.
     uint32_t liLutOffset = 0;
     file.seek(HEADER_SIZE - sizeof(uint32_t));
     serialization::readPod(file, liLutOffset);
-    const uint32_t trailerOffset = liLutOffset + static_cast<uint32_t>(pageCount) * sizeof(uint16_t);
+    const uint32_t trailerOffset =
+        liLutOffset + static_cast<uint32_t>(pageCount) * (sizeof(uint16_t) + sizeof(uint32_t));
     const bool trailerValid =
         pageCount > 0 && liLutOffset >= HEADER_SIZE && trailerOffset + 2 * sizeof(uint32_t) <= file.size();
     if (!trailerValid) {
@@ -382,10 +397,17 @@ bool Section::startBuild(const ReaderRenderSpec& spec, const std::function<void(
       spec.paragraphAlignment, spec.viewportWidth, spec.viewportHeight, spec.hyphenationEnabled,
       spec.focusReadingEnabled,
       [this, ctxPtr](std::unique_ptr<Page> page, const uint16_t paragraphIndex, const uint16_t listItemIndex) {
-        ctxPtr->lut.push_back({this->onPageComplete(std::move(page)), paragraphIndex, listItemIndex});
+        // Monotone by construction: a text-less page carries the previous start, flagged.
+        const uint32_t previous = ctxPtr->lut.empty() ? 0 : (ctxPtr->lut.back().visibleEntry & visibletext::OFFSET_MASK);
+        const uint32_t own = page->visibleTextOffset;
+        const uint32_t entry = own == visibletext::UNKNOWN_OFFSET
+                                   ? (previous | visibletext::NO_TEXT_FLAG)
+                                   : std::max(previous, own & visibletext::OFFSET_MASK);
+        ctxPtr->lut.push_back({this->onPageComplete(std::move(page)), paragraphIndex, listItemIndex, entry});
       },
       spec.embeddedStyle, ctxPtr->contentBase, ctxPtr->imageBasePath, spec.imageRendering, std::move(tocAnchors),
       popupFn, ctxPtr->cssParser);
+  if (ctx->parser) ctx->parser->setParagraphIndentMode(spec.paragraphIndent);
   if (!ctx->parser) {
     LOG_ERR("SCT", "OOM: ChapterHtmlSlimParser");
     if (ctx->cssParser) ctx->cssParser->clear();
@@ -555,8 +577,12 @@ bool Section::commitBuildFile(const uint8_t version, const uint32_t bytesConsume
     serialization::writePod(file, entry.listItemIndex);
   }
 
+  for (const auto& entry : build_->lut) {
+    serialization::writePod(file, entry.visibleEntry);
+  }
+
   if (asPartial) {
-    // Watermark trailer, located on load as liLutOffset + pageCount * sizeof(uint16_t).
+    // Watermark trailer, located on load as liLutOffset + pageCount * (sizeof(uint16_t) + sizeof(uint32_t)).
     serialization::writePod(file, bytesConsumed);
     serialization::writePod(file, totalBytes);
   }
@@ -725,6 +751,9 @@ std::unique_ptr<Page> Section::loadPage(const int page) {
   if (page < 0) {
     return nullptr;
   }
+  // Page::visibleTextOffset is not filled in here: nothing reads it from a loaded page, and the
+  // LUT lookup would cost an extra SD open and three seek/read pairs on every page turn (review
+  // 810e8e7 #4). Callers that need it ask getVisibleTextOffsetForPage() / getPageForVisibleTextOffset().
   if (build_ && page < static_cast<int>(build_->lut.size())) {
     return loadPageDuringBuild(page);
   }
@@ -893,4 +922,77 @@ std::optional<uint16_t> Section::getPageForListItemIndex(const uint16_t liIndex)
   }
 
   return resultPage;
+}
+
+std::optional<uint32_t> Section::visibleEntryForPage(const uint16_t page) const {
+  if (build_ && page < build_->lut.size()) return build_->lut[page].visibleEntry;
+  HalFile f;
+  if (!Storage.openFileForRead("SCT", filePath, f)) return std::nullopt;
+  return sectionmetadata::visibleTextEntryForPage(f, page);
+}
+
+std::optional<uint32_t> Section::getVisibleTextOffsetForPage(const uint16_t page) const {
+  const auto entry = visibleEntryForPage(page);
+  if (!entry) return std::nullopt;
+  return *entry & visibletext::OFFSET_MASK;
+}
+
+std::optional<bool> Section::pageHasText(const uint16_t page) const {
+  const auto entry = visibleEntryForPage(page);
+  if (!entry) return std::nullopt;
+  return (*entry & visibletext::NO_TEXT_FLAG) == 0;
+}
+
+std::optional<uint16_t> Section::getPageForVisibleTextOffset(const uint32_t offset) const {
+  // Entries are monotone; visibletext::PagePicker holds the rule (last page whose start <= offset;
+  // among equal starts, from text-less pages carrying the previous start, the first with text).
+  visibletext::PagePicker picker(offset);
+  const auto pick = [&picker](const uint32_t* entries, const size_t n, const size_t base) {
+    for (size_t i = 0; i < n; ++i) {
+      if (picker.feed(entries[i], static_cast<uint16_t>(base + i))) return true;  // past the target: done
+    }
+    return false;
+  };
+  const auto best = [&picker]() -> std::optional<uint16_t> {
+    return picker.found ? std::optional<uint16_t>(picker.best) : std::nullopt;
+  };
+  if (build_) {
+    constexpr size_t BATCH = 64;
+    uint32_t batch[BATCH];
+    const size_t total = build_->lut.size();
+    for (size_t base = 0; base < total; base += BATCH) {
+      const size_t n = std::min(BATCH, total - base);
+      for (size_t i = 0; i < n; ++i) batch[i] = build_->lut[base + i].visibleEntry;
+      if (pick(batch, n, base)) return best();
+    }
+    // Every built page starts at or before the target: the answer may still be ahead.
+    return buildComplete_ ? best() : std::nullopt;
+  }
+  HalFile f;
+  if (!Storage.openFileForRead("SCT", filePath, f)) return std::nullopt;
+  const auto first = sectionmetadata::visibleTextEntryForPage(f, 0);  // validates layout and bounds
+  const auto count = sectionmetadata::pageCount(f);
+  if (!first || !count || *count == 0) return std::nullopt;
+  uint32_t liLut = 0;
+  uint16_t lutCount = 0;
+  uint32_t paragraphLut = 0;
+  if (!f.seekSet(HEADER_SIZE - sizeof(uint32_t) * 2) || f.read(&paragraphLut, 4) != 4 || f.read(&liLut, 4) != 4 ||
+      !f.seekSet(paragraphLut) || f.read(&lutCount, 2) != 2) {
+    return std::nullopt;
+  }
+  const uint32_t lutStart = liLut + static_cast<uint32_t>(lutCount) * sizeof(uint16_t);
+  if (static_cast<uint64_t>(lutStart) + static_cast<uint64_t>(lutCount) * 4 > f.size()) return std::nullopt;
+  constexpr size_t BATCH = 64;
+  uint32_t batch[BATCH];
+  for (size_t base = 0; base < lutCount; base += BATCH) {
+    const size_t n = std::min<size_t>(BATCH, lutCount - base);
+    if (!f.seekSet(lutStart + static_cast<uint32_t>(base * 4)) ||
+        f.read(batch, n * sizeof(uint32_t)) != static_cast<int>(n * sizeof(uint32_t))) {
+      return std::nullopt;
+    }
+    if (pick(batch, n, base)) return best();
+  }
+  // A partial file covers only its watermark: a target past its last start may be further on.
+  if (partial_) return std::nullopt;
+  return best();
 }

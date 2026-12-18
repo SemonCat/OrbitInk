@@ -4,11 +4,14 @@
 #include <I18n.h>
 #include <Logging.h>
 
+#include <PositionDifferencePolicy.h>
+
 #include <cstring>
 
 #include "BookOrbitAuthActivity.h"
 #include "BookOrbitCredentialStore.h"
 #include "BookOrbitManualSyncActivity.h"
+#include "CrossPointSettings.h"
 #include "MappedInputManager.h"
 #include "activities/ActivityManager.h"
 #include "activities/browser/BookOrbitCatalogBrowserActivity.h"
@@ -17,14 +20,37 @@
 #include "fontIds.h"
 
 namespace {
-constexpr int MENU_ITEMS = 7;
+// The two "When positions differ" rows follow Sync Now; the rows before keep their positions and
+// "Set up in a web browser" stays last (Up from the first row wraps to it).
+constexpr int MENU_ITEMS = 9;
+constexpr int WHEN_AHEAD_INDEX = 6;
+constexpr int WHEN_BEHIND_INDEX = 7;
+constexpr int SETUP_WEB_INDEX = 8;
 const StrId menuNames[MENU_ITEMS] = {StrId::STR_USERNAME,
                                      StrId::STR_PASSWORD,
                                      StrId::STR_BOOKORBIT_SERVER_URL,
                                      StrId::STR_TEST_CONNECTION,
                                      StrId::STR_BOOKORBIT_BROWSE_CATALOG,
                                      StrId::STR_BOOKORBIT_SYNC_NOW,
+                                     StrId::STR_BOOKORBIT_WHEN_AHEAD,
+                                     StrId::STR_BOOKORBIT_WHEN_BEHIND,
                                      StrId::STR_BOOKORBIT_SETUP_WEB};
+
+PositionDifferencePolicy::Action storedAction(const uint8_t raw, const PositionDifferencePolicy::Action fallback) {
+  return PositionDifferencePolicy::fromStored(raw, true, fallback);
+}
+
+const char* actionLabel(const PositionDifferencePolicy::Action action) {
+  switch (action) {
+    case PositionDifferencePolicy::Action::Jump:
+      return tr(STR_POSITION_JUMP_SHORT);  // the list's value column; the question says it in full
+    case PositionDifferencePolicy::Action::Ask:
+      return tr(STR_POSITION_ASK);
+    case PositionDifferencePolicy::Action::Stay:
+      return tr(STR_POSITION_STAY);
+  }
+  return tr(STR_POSITION_STAY);
+}
 }  // namespace
 
 void BookOrbitSettingsActivity::onEnter() {
@@ -153,9 +179,26 @@ void BookOrbitSettingsActivity::handleSelection() {
     // gate before launching so their subtitle's "[Set credentials first]" hint stays accurate).
     startActivityForResult(std::make_unique<BookOrbitManualSyncActivity>(renderer, mappedInput),
                            [](const ActivityResult&) {});
-  } else if (selectedIndex == 6) {
+  } else if (static_cast<int>(selectedIndex) == SETUP_WEB_INDEX) {
     // Set up in a web browser -- needs no credentials; the web server's exit reboots the device.
     activityManager.goToBookOrbitWebSetup();
+  } else if (static_cast<int>(selectedIndex) == WHEN_AHEAD_INDEX ||
+             static_cast<int>(selectedIndex) == WHEN_BEHIND_INDEX) {
+    // Confirm steps Jump -> Ask -> Stay -> Jump; saved at once (no credentials needed).
+    const bool ahead = static_cast<int>(selectedIndex) == WHEN_AHEAD_INDEX;
+    uint8_t& value = ahead ? SETTINGS.bookOrbitWhenAhead : SETTINGS.bookOrbitWhenBehind;
+    const uint8_t prior = value;
+    const auto current = storedAction(value, ahead ? PositionDifferencePolicy::DEFAULT_AHEAD
+                                                   : PositionDifferencePolicy::DEFAULT_BEHIND);
+    value = static_cast<uint8_t>((static_cast<uint8_t>(current) + 1) % PositionDifferencePolicy::ACTION_COUNT);
+    showSaveError = !SETTINGS.saveToFile();
+    if (showSaveError) {
+      LOG_ERR("BOSettings", "Could not persist the positions-differ setting; reverting in memory");
+      value = prior;
+    } else {
+      LOG_INF("BOSettings", "When positions differ: BookOrbit further %s -> %u", ahead ? "ahead" : "behind", value);
+    }
+    requestUpdate();
   }
 }
 
@@ -185,8 +228,14 @@ void BookOrbitSettingsActivity::render(RenderLock&&) {
           return serverUrl.empty() ? std::string(tr(STR_NOT_SET)) : serverUrl;
         } else if (index == 3 || index == 4 || index == 5) {
           return BOOKORBIT_STORE.hasCredentials() ? "" : std::string("[") + tr(STR_SET_CREDENTIALS_FIRST) + "]";
-        } else if (index == 6) {
+        } else if (index == SETUP_WEB_INDEX) {
           return std::string();  // web setup needs no credentials
+        } else if (index == WHEN_AHEAD_INDEX) {
+          return std::string(
+              actionLabel(storedAction(SETTINGS.bookOrbitWhenAhead, PositionDifferencePolicy::DEFAULT_AHEAD)));
+        } else if (index == WHEN_BEHIND_INDEX) {
+          return std::string(
+              actionLabel(storedAction(SETTINGS.bookOrbitWhenBehind, PositionDifferencePolicy::DEFAULT_BEHIND)));
         }
         return std::string(tr(STR_NOT_SET));
       },

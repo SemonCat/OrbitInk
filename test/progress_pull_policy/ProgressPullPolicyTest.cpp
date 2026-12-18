@@ -1,5 +1,6 @@
 #include <gtest/gtest.h>
 
+#include <PositionDifferencePolicy.h>
 #include <ProgressPullPolicy.h>
 #include <ProgressRecord.h>
 #include <ReadingPositionPolicy.h>
@@ -31,6 +32,12 @@ TEST(ProgressPullPolicyTest, LatestRemoteWinsEvenWhenItMovedBackwards) {
   in.remoteState = RemoteState::Found;
   in.remoteTimestamp = T2;
   EXPECT_EQ(ProgressPullPolicy::decide(in), SyncAction::PullRemote);
+  // Freshness alone picks the reread; whether the reader moves back to it is the "further behind"
+  // setting's (PositionDifferencePolicy). A reread is applied when that is set to Jump.
+  using namespace PositionDifferencePolicy;
+  ASSERT_TRUE(applies(true, false, false, in.localTimestamp, in.remoteTimestamp));
+  EXPECT_EQ(decide(Direction::Behind, DEFAULT_AHEAD, Action::Jump, false), Step::Apply);
+  EXPECT_EQ(decide(Direction::Behind, DEFAULT_AHEAD, DEFAULT_BEHIND, false), Step::Keep) << "default: Stay";
 }
 
 TEST(ProgressPullPolicyTest, MissingRemotePushesOnlyKnownTimeLocal) {
@@ -68,6 +75,18 @@ TEST(ProgressPullPolicyTest, EqualTimestampUsesServerCanonicalPosition) {
   EXPECT_EQ(ProgressPullPolicy::decide(in), SyncAction::PullRemote);
   in.localSameAsRemote = true;
   EXPECT_EQ(ProgressPullPolicy::decide(in), SyncAction::AlreadySynced);
+}
+
+TEST(ProgressPullPolicyTest, NewerServerEchoOfTheSamePositionIsNotPulledOrRestamped) {
+  DecisionInput in;
+  in.hasLocal = true;
+  in.localTimestamp = T1;
+  in.remoteState = RemoteState::Found;
+  in.remoteTimestamp = T3;  // shared web record carries server time
+  in.localSameAsRemote = true;
+  EXPECT_EQ(ProgressPullPolicy::decide(in), SyncAction::AlreadySynced);
+  in.localSameAsRemote = false;  // a genuinely different newer position still wins
+  EXPECT_EQ(ProgressPullPolicy::decide(in), SyncAction::PullRemote);
 }
 
 TEST(ProgressPullPolicyTest, DeferredNewestLowerPositionSuppressesStaleUpload) {
@@ -196,6 +215,22 @@ TEST(ReadingPositionPolicyTest, OnlyActualReaderNavigationMintsAnEvent) {
                                                  /*navigationRequested=*/true,
                                                  /*inFootnote=*/false))
       << "forward/backward page turns and confirmed percent/chapter/bookmark seeks are events";
+}
+
+// Stock 3.11 S2 (fresh device B opens A's book with no page turn): the first render of a book with
+// no saved position is not a navigation, mints no event and is not persisted; a deliberate
+// navigation is, even onto the page already shown ("go to start" on a first open).
+TEST(ReadingPositionPolicyTest, AFirstOpenWithoutNavigationIsNeitherStampedNorPersisted) {
+  using ReadingPositionPolicy::mayPersist;
+  using ReadingPositionPolicy::shouldStamp;
+  EXPECT_FALSE(shouldStamp(/*changed=*/true, /*navigation=*/false, /*footnote=*/false, /*established=*/false))
+      << "the reader picking page 0 / the text reference by itself";
+  EXPECT_FALSE(mayPersist(/*established=*/false)) << "no progress.bin on exit, sleep, reflow or cache clear";
+  EXPECT_TRUE(shouldStamp(true, true, false, false)) << "a page turn on the first open";
+  EXPECT_TRUE(shouldStamp(false, true, false, false)) << "explicit go-to-start onto the page shown";
+  EXPECT_FALSE(shouldStamp(false, true, true, false)) << "footnotes are never reading events";
+  EXPECT_FALSE(shouldStamp(false, true, false, true)) << "with a position, a no-op seek stays a no-op";
+  EXPECT_TRUE(mayPersist(true));
 }
 
 TEST(ReadingPositionPolicyTest, EqualSecondIsValidButBackwardOrInvalidClockBecomesUnknown) {

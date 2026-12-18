@@ -1,0 +1,5 @@
+add_executable(ScreenChangeGateTest ScreenChangeGateTest.cpp)
+target_include_directories(ScreenChangeGateTest PRIVATE ${REPO_ROOT}/src)
+target_compile_definitions(ScreenChangeGateTest PRIVATE REPO_ROOT="${REPO_ROOT}")
+target_link_libraries(ScreenChangeGateTest PRIVATE crosspoint_test_common GTest::gtest_main)
+gtest_discover_tests(ScreenChangeGateTest)

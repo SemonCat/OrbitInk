@@ -64,6 +64,11 @@ struct Policy {
   const char* urlPrefix;  // e.g. "https://github.com/SemonCat/BookOrbit-X3/releases/download/"
   // Compiled image identity. Only an explicitly selected different known channel permits older builds.
   const char* runningChannel = nullptr;
+  // The target's two known channels (switching between exactly these two may install an older
+  // signed build). Default to the X3 pair; the X4C build passes its own pair. A channel of another
+  // target is never "known" here, and its manifest fails WRONG_TARGET regardless.
+  const char* stableChannel = "bookorbit-x3";
+  const char* nightlyChannel = "orbitink-x3-nightly";
 };
 
 // Parse + structural/charset validation only (no policy, no signature).

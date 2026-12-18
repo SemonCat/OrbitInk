@@ -67,14 +67,19 @@ class Ports160Test(unittest.TestCase):
         enum = re.search(r'enum LINE_COMPRESSION \{[^}]+\};', header).group()
         source = (ROOT / 'src/CrossPointSettings.cpp').read_text()
         method = source[source.index('float CrossPointSettings::getReaderLineCompression()'):source.index('unsigned long CrossPointSettings::getSleepTimeoutMs()')]
-        code = '#include <cassert>\n#include <cmath>\nclass CrossPointSettings { public: ' + enum + '\n enum {NOTOSERIF,NOTOSANS}; int fontFamily=NOTOSERIF; int lineSpacing=NORMAL; char sdFontFamilyName[2]={}; float getReaderLineCompression() const; };\n' + method
+        # Seven persisted steps (src/ReaderLineSpacing.h). Indexes 1..4 must keep the exact
+        # multipliers of the four options earlier releases stored as 0..3, so a migrated file lays
+        # out (and caches) exactly as before; fromLegacy() is that migration.
+        code = '#include <cassert>\n#include <cmath>\n#include "' + str(ROOT / 'src/ReaderLineSpacing.h') + '"\n'
+        code += 'class CrossPointSettings { public: ' + enum + '\n enum {NOTOSERIF,NOTOSANS}; int fontFamily=NOTOSERIF; int lineSpacing=NORMAL; char sdFontFamilyName[2]={}; float getReaderLineCompression() const; };\n' + method
         code += '''
 int main() {
- static_assert(CrossPointSettings::TIGHT==0 && CrossPointSettings::NORMAL==1 && CrossPointSettings::WIDE==2 && CrossPointSettings::EXTRA_WIDE==3 && CrossPointSettings::LINE_COMPRESSION_COUNT==4);
+ static_assert(CrossPointSettings::EXTRA_TIGHT==0 && CrossPointSettings::TIGHT==1 && CrossPointSettings::NORMAL==2 && CrossPointSettings::WIDE==3 && CrossPointSettings::EXTRA_WIDE==4 && CrossPointSettings::LINE_COMPRESSION_COUNT==7);
  CrossPointSettings s;
  const float serif[]={.95f,1.f,1.1f,1.2f}; const float sans[]={.90f,.95f,1.f,1.05f};
- for(int i=0;i<4;++i) { s.lineSpacing=i; s.fontFamily=s.NOTOSERIF; assert(s.getReaderLineCompression()==serif[i]); s.fontFamily=s.NOTOSANS; assert(s.getReaderLineCompression()==sans[i]); s.sdFontFamilyName[0]='X'; assert(s.getReaderLineCompression()==serif[i]); s.sdFontFamilyName[0]=0; }
+ for(int legacy=0;legacy<4;++legacy) { const int i=reader_line_spacing::fromLegacy(legacy); s.lineSpacing=i; s.fontFamily=s.NOTOSERIF; assert(s.getReaderLineCompression()==serif[legacy]); s.fontFamily=s.NOTOSANS; assert(s.getReaderLineCompression()==sans[legacy]); s.sdFontFamilyName[0]='X'; assert(s.getReaderLineCompression()==serif[legacy]); s.sdFontFamilyName[0]=0; assert(reader_line_spacing::toLegacy(i)==legacy); }
  s.lineSpacing=255; assert(s.getReaderLineCompression()==.95f);
+ s.lineSpacing=0; assert(s.getReaderLineCompression()==.85f); s.lineSpacing=6; assert(s.getReaderLineCompression()==1.25f);
 }
 '''
         with tempfile.TemporaryDirectory(dir=ROOT / '.cache') as tmp:
@@ -84,10 +89,15 @@ int main() {
             subprocess.run([str(path / 'spacing')], check=True)
         settings = (ROOT / 'src/SettingsList.h').read_text()
         options = re.search(r'&CrossPointSettings::lineSpacing,\s*\{([^}]+)\}', settings).group(1)
-        self.assertEqual(re.findall(r'StrId::(\w+)', options), ['STR_TIGHT', 'STR_NORMAL', 'STR_WIDE', 'STR_EXTRA_WIDE'])
+        self.assertEqual(re.findall(r'StrId::(\w+)', options),
+                         ['STR_LINE_SPACING_EXTRA_TIGHT', 'STR_TIGHT', 'STR_NORMAL', 'STR_WIDE', 'STR_EXTRA_WIDE',
+                          'STR_LINE_SPACING_VERY_WIDE', 'STR_LINE_SPACING_WIDEST'])
         # Persistence and web validation share this list; neither maintains a separate numeric cap.
         self.assertIn('info.enumValues.size()', source)
         self.assertIn('s.enumValues.size()', (ROOT / 'src/network/CrossPointWebServer.cpp').read_text())
+        # Old files are read from "lineSpacing" and the nearest old value is still written there.
+        self.assertIn('"readerLineSpacing"', settings)
+        self.assertIn('doc["lineSpacing"] = reader_line_spacing::toLegacy(lineSpacing);', source)
         self.assertIn('STR_EXTRA_WIDE: "特寬"', (ROOT / 'lib/I18n/translations/chinese-traditional.yaml').read_text())
 
 if __name__ == '__main__':

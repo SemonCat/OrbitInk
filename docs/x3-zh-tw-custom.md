@@ -144,6 +144,9 @@ card (`fonts/GuanKiapTsingKhai/*.cpfont`, see
 boot**. Missing or incomplete assets leave the UI in English and are retried
 at the next boot; no settings-file deletion is required. See
 `dist/x3-zh-tw/README-zh-TW.md` for the exact install steps.
+An opt-in local test variant embeds the font in the image instead, so a blank card
+works too; the SD files still win when present. See
+[zh-tw-embedded-font.md](zh-tw-embedded-font.md).
 The new OTA release package supplies firmware without optional SD font assets.
 Existing users must keep all seven installed font sizes; the update preserves
 them. Their unresolved redistribution provenance is not evidence of permission

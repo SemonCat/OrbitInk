@@ -136,8 +136,9 @@ bool urlUnderPrefix(const char* url, const char* prefix) {
 Result checkPolicy(const Manifest& m, const Policy& policy) {
   if (strcmp(m.channel, policy.channel) != 0) return Result::WRONG_CHANNEL;
   if (strcmp(m.target, policy.target) != 0) return Result::WRONG_TARGET;
-  const auto knownChannel = [](const char* c) {
-    return c && (strcmp(c, "bookorbit-x3") == 0 || strcmp(c, "orbitink-x3-nightly") == 0);
+  const auto knownChannel = [&policy](const char* c) {
+    return c && ((policy.stableChannel && strcmp(c, policy.stableChannel) == 0) ||
+                 (policy.nightlyChannel && strcmp(c, policy.nightlyChannel) == 0));
   };
   const bool switching = knownChannel(policy.runningChannel) && knownChannel(policy.channel) &&
                          strcmp(policy.runningChannel, policy.channel) != 0;

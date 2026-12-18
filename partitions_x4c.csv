@@ -1,0 +1,17 @@
+# Xteink X4 Classic (X4C) STOCK layout, 16 MB. Source: freeink-sdk 5e94fe7
+# docs/xteink-x4c-support.md "Partitions (16 MB, dual-OTA)", recovered from the OEM flash.
+# Differs from the generic partitions.csv (app1 @0x650000, 0x640000 slots): here each app
+# slot is 0x7E0000 and app1 starts at 0x7F0000.
+#
+# This file only describes the build target (link-time size bound). OrbitInk X4C is
+# delivered APP-ONLY: the device's RUNTIME partition table is authoritative, updates are
+# written into esp_ota_get_next_update_partition() and otadata only, and no firmware path
+# writes a partition table or bootloader. scripts/release_x4c_zh_tw.py additionally caps
+# the image at 0x640000 so it fits either layout. Guarded by scripts/test_release_x4c_target.py.
+# Name,   Type, SubType, Offset,  Size, Flags
+nvs,      data, nvs,     0x9000,  0x5000,
+otadata,  data, ota,     0xe000,  0x2000,
+app0,     app,  ota_0,   0x10000, 0x7E0000,
+app1,     app,  ota_1,   0x7F0000,0x7E0000,
+spiffs,   data, spiffs,  0xFD0000,0x14000,
+coredump, data, coredump,0xFE4000,0x1C000,

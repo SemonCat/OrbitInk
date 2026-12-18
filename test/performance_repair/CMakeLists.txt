@@ -75,6 +75,10 @@ target_link_libraries(PowerLifecycleTest PRIVATE crosspoint_test_common GTest::g
 gtest_discover_tests(PowerLifecycleTest)
 
 add_executable(SyncRepairTest SyncRepairTest.cpp sync_stubs/ProgressSyncReceiptStub.cpp
+  sync_stubs/BookOrbitSyncStateStoreStub.cpp
+  ${REPO_ROOT}/src/util/BookOrbitSyncStateStore.cpp
+  ${REPO_ROOT}/src/util/PageStartRecord.cpp
+  ${REPO_ROOT}/lib/KOReaderSync/BookOrbitSyncState.cpp
   sync_stubs/LowBatteryGuardStub.cpp
   ${REPO_ROOT}/src/util/ProgressSyncPosition.cpp
   ${REPO_ROOT}/src/util/ProgressSyncNetwork.cpp
@@ -88,7 +92,9 @@ target_include_directories(SyncRepairTest PRIVATE sync_stubs
   ${REPO_ROOT}/test/progress_mapper_chapter_safe/host_stubs
   ${REPO_ROOT}/test/epub_ports/host_stubs
   ${REPO_ROOT}/src/util ${REPO_ROOT}/lib/KOReaderSync ${REPO_ROOT}/lib/Epub
-  ${REPO_ROOT}/lib/Epub/Epub ${REPO_ROOT}/lib/FsHelpers ${REPO_ROOT}/lib/Utf8)
+  ${REPO_ROOT}/lib/Epub/Epub ${REPO_ROOT}/lib/FsHelpers ${REPO_ROOT}/lib/Utf8
+  # Last, after every stub: only for CalendarTime.h (BookOrbitSyncClient.h's readback rules).
+  ${REPO_ROOT}/lib/hal)
 target_compile_definitions(SyncRepairTest PRIVATE REPO_ROOT="${REPO_ROOT}")
 target_link_libraries(SyncRepairTest PRIVATE crosspoint_test_common GTest::gtest_main ArduinoJson)
 gtest_discover_tests(SyncRepairTest)

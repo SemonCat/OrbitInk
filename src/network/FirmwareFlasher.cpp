@@ -7,6 +7,7 @@
 #include <Memory.h>
 #include <esp_ota_ops.h>
 #include <esp_partition.h>
+#include <sdkconfig.h>
 #include <spi_flash_mmap.h>
 
 #include <algorithm>
@@ -42,6 +43,8 @@ Result fromImageStatus(const esp_image::Status s) {
       return Result::BAD_CHECKSUM;
     case esp_image::Status::BAD_SHA:
       return Result::BAD_SHA;
+    case esp_image::Status::BAD_BOARD:
+      return Result::BAD_BOARD;
   }
   return Result::BAD_SIZE;
 }
@@ -69,6 +72,8 @@ const char* resultName(Result r) {
       return "BAD_CHIP";
     case Result::BAD_SIZE:
       return "BAD_SIZE";
+    case Result::BAD_BOARD:
+      return "BAD_BOARD";
     case Result::NO_PARTITION:
       return "NO_PARTITION";
     case Result::OOM:
@@ -85,18 +90,35 @@ const char* resultName(Result r) {
   return "?";
 }
 
+#if CROSSFADE_CUSTOM_ZH_TW
+// Custom zh-TW builds pin the expected chip at compile time (see esp_image::expectedChip).
+#if defined(ORBITINK_TARGET_X4C) && ORBITINK_TARGET_X4C
+static_assert(CONFIG_IDF_FIRMWARE_CHIP_ID == esp_image::CHIP_ID_ESP32S3, "X4C image must be built for ESP32-S3");
+#else
+static_assert(CONFIG_IDF_FIRMWARE_CHIP_ID == esp_image::CHIP_ID_ESP32C3, "X3 image must be built for ESP32-C3");
+#endif
+constexpr bool STRICT_CHIP = true;
+#else
+constexpr bool STRICT_CHIP = false;
+#endif
+
 uint16_t runningPartitionChipId() {
   // esp_partition_read hits SPI flash; cache the running slot's chip_id so we
   // only pay that cost once per boot. The running image is immutable at
   // runtime, so a function-local static is safe here.
   static uint16_t cached = [] {
-    const esp_partition_t* run = esp_ota_get_running_partition();
-    if (!run) return static_cast<uint16_t>(0xFFFF);
     uint16_t id = 0xFFFF;
     // chip_id sits at offset 12 of esp_image_header_t. memcpy target is a
-    // uint16_t local, so RISC-V alignment is guaranteed.
-    if (esp_partition_read(run, 12, &id, sizeof(id)) != ESP_OK) return static_cast<uint16_t>(0xFFFF);
-    return id;
+    // uint16_t local, so alignment is guaranteed.
+    const esp_partition_t* run = esp_ota_get_running_partition();
+    if (!run || esp_partition_read(run, 12, &id, sizeof(id)) != ESP_OK) id = 0xFFFF;
+    // Custom builds never degrade a read error into "any chip" (ANY_CHIP == 0xFFFF).
+    const uint16_t expected = esp_image::expectedChip(id, CONFIG_IDF_FIRMWARE_CHIP_ID, STRICT_CHIP);
+    if (STRICT_CHIP && id != expected) {
+      LOG_ERR("FLASH", "running chip_id 0x%04x unreadable/unexpected; using build chip 0x%04x",
+              static_cast<unsigned>(id), static_cast<unsigned>(expected));
+    }
+    return expected;
   }();
   return cached;
 }

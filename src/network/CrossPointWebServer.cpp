@@ -33,6 +33,7 @@
 #include "html/js/jszip_minJs.generated.h"
 #include "util/BookCacheUtils.h"
 #include "util/TaskWatchdog.h"
+#include "util/DeviceTarget.h"
 
 namespace {
 // Folders/files to hide from the web interface file browser
@@ -462,7 +463,7 @@ void CrossPointWebServer::handleStatus() const {
   doc["rssi"] = apMode ? 0 : WiFi.RSSI();
   doc["freeHeap"] = ESP.getFreeHeap();
   doc["uptime"] = millis() / 1000;
-  doc["device"] = gpio.deviceIsX3() ? "X3" : "X4";
+  doc["device"] = device_target::name();
 
   char snBuf[33] = {0};
   bool valid = false;
@@ -1940,16 +1941,20 @@ void CrossPointWebServer::handleFontList() const {
   doc["maxFamilies"] = SdCardFontRegistry::MAX_SD_FAMILIES;
 
   for (const auto& family : families) {
+    // Only what is on the card: the embedded font has no files to manage or delete.
+    if (!family.hasRealFiles()) continue;
     JsonObject fObj = arr.add<JsonObject>();
     fObj["name"] = family.name;
 
     JsonArray sizes = fObj["sizes"].to<JsonArray>();
     for (uint8_t s : family.availableSizes()) {
-      sizes.add(s);
+      const auto* file = family.findFile(s);
+      if (file && !file->embedded) sizes.add(s);
     }
 
     JsonArray files = fObj["files"].to<JsonArray>();
     for (const auto& file : family.files) {
+      if (file.embedded) continue;
       JsonObject fileObj = files.add<JsonObject>();
       // Extract filename from full path
       const char* name = strrchr(file.path.c_str(), '/');

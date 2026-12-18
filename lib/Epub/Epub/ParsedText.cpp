@@ -1,5 +1,7 @@
 #include "ParsedText.h"
 
+#include "ParagraphIndent.h"
+
 #include <BidiUtils.h>
 #include <GfxRenderer.h>
 #include <Logging.h>
@@ -252,7 +254,7 @@ bool isWordCharacter(uint32_t cp) {
 }  // namespace
 
 void ParsedText::addWord(std::string word, const EpdFontFamily::Style fontStyle, const bool underline,
-                         const bool attachToPrevious) {
+                         const bool attachToPrevious, const uint32_t sourceOffset) {
   if (word.empty()) return;
 
   // The device fonts carry no combining-mark positioning, so EPUB text stored in NFD
@@ -270,8 +272,22 @@ void ParsedText::addWord(std::string word, const EpdFontFamily::Style fontStyle,
   const bool wordStartsRtl = !hasRtlWord && mayContainRtlBytes(word.c_str()) &&
                              BidiUtils::startsWithRtl(word.c_str(), RTL_PER_WORD_PROBE_DEPTH);
 
+  // Offset of the code point starting at byteStart. NFC composition above can merge combining
+  // marks, so offsets of later tokens inside one decomposed word may run a code point early;
+  // the word's own start (what pages record) is exact.
+  const auto offsetAtByte = [&](const size_t byteStart) -> uint32_t {
+    if (sourceOffset == UINT32_MAX) return UINT32_MAX;
+    uint32_t n = 0;
+    for (size_t i = 0; i < byteStart && i < word.size(); ++i) {
+      if ((static_cast<uint8_t>(word[i]) & 0xC0) != 0x80) n++;
+    }
+    return sourceOffset + n;
+  };
+  const auto pushOffset = [&](const size_t byteStart) { wordOffsets.push_back(offsetAtByte(byteStart)); };
+
   const auto pushToken = [&](std::string token, const bool continues, const bool noSpaceBefore,
-                             const bool isFocusSuffix) {
+                             const bool isFocusSuffix, const size_t byteStart) {
+    pushOffset(byteStart);
     words.push_back(std::move(token));
     wordStyles.push_back(baseStyle);
     wordContinues.push_back(continues);
@@ -305,6 +321,7 @@ void ParsedText::addWord(std::string word, const EpdFontFamily::Style fontStyle,
     wordContinues.reserve(newCapacity);
     wordNoSpaceBefore.reserve(newCapacity);
     wordIsFocusSuffix.reserve(newCapacity);
+    wordOffsets.reserve(newCapacity);
   };
 
   if (auto breakOffsets = cjkCharacterBreakByteOffsets(word); !breakOffsets.empty()) {
@@ -316,13 +333,13 @@ void ParsedText::addWord(std::string word, const EpdFontFamily::Style fontStyle,
     for (const size_t breakOffset : breakOffsets) {
       if (breakOffset <= tokenStart || breakOffset > word.size()) continue;
       pushToken(word.substr(tokenStart, breakOffset - tokenStart), firstToken ? effectiveAttachToPrevious : false,
-                firstToken ? effectiveNoSpaceBefore : true, false);
+                firstToken ? effectiveNoSpaceBefore : true, false, tokenStart);
       firstToken = false;
       tokenStart = breakOffset;
     }
     if (tokenStart < word.size()) {
       pushToken(word.substr(tokenStart), firstToken ? effectiveAttachToPrevious : false,
-                firstToken ? effectiveNoSpaceBefore : true, false);
+                firstToken ? effectiveNoSpaceBefore : true, false, tokenStart);
     }
     if (wordStartsRtl) {
       hasRtlWord = true;
@@ -331,7 +348,7 @@ void ParsedText::addWord(std::string word, const EpdFontFamily::Style fontStyle,
   }
 
   if (containsCjkBreakableCodepoint(word)) {
-    pushToken(std::move(word), effectiveAttachToPrevious, effectiveNoSpaceBefore, false);
+    pushToken(std::move(word), effectiveAttachToPrevious, effectiveNoSpaceBefore, false, 0);
     if (wordStartsRtl) {
       hasRtlWord = true;
     }
@@ -340,7 +357,7 @@ void ParsedText::addWord(std::string word, const EpdFontFamily::Style fontStyle,
 
   // Already-bold text should stay fully bold; focus splitting would make its suffix regular later.
   if (!this->focusReadingEnabled || (baseStyle & EpdFontFamily::BOLD) != 0) {
-    pushToken(std::move(word), effectiveAttachToPrevious, effectiveNoSpaceBefore, false);
+    pushToken(std::move(word), effectiveAttachToPrevious, effectiveNoSpaceBefore, false, 0);
     if (wordStartsRtl) {
       hasRtlWord = true;
     }
@@ -355,7 +372,9 @@ void ParsedText::addWord(std::string word, const EpdFontFamily::Style fontStyle,
   // Lambda helper to process and push individual sub-segments of the string
   // Use std::string_view to avoid heap allocations when slicing
   auto processSegment = [&](std::string_view segment, bool isWord, bool attach, bool noSpaceBefore) {
+    const size_t segmentByte = static_cast<size_t>(segment.data() - word.data());
     if (!isWord) {
+      pushOffset(segmentByte);
       // Punctuation and Numbers stay regular
       words.emplace_back(segment);
       wordStyles.push_back(baseStyle);
@@ -379,6 +398,7 @@ void ParsedText::addWord(std::string word, const EpdFontFamily::Style fontStyle,
 
       if (targetBoldChars >= charCount) {
         // Whole segment is bold - no suffix split needed
+        pushOffset(segmentByte);
         words.emplace_back(segment);
         wordStyles.push_back(static_cast<EpdFontFamily::Style>(baseStyle | EpdFontFamily::BOLD));
         wordContinues.push_back(attach);
@@ -392,6 +412,7 @@ void ParsedText::addWord(std::string word, const EpdFontFamily::Style fontStyle,
         size_t splitByteOffset = countPtr - reinterpret_cast<const unsigned char*>(segment.data());
 
         // Bold prefix
+        pushOffset(segmentByte);
         words.emplace_back(segment.substr(0, splitByteOffset));
         wordStyles.push_back(static_cast<EpdFontFamily::Style>(baseStyle | EpdFontFamily::BOLD));
         wordContinues.push_back(attach);
@@ -399,6 +420,7 @@ void ParsedText::addWord(std::string word, const EpdFontFamily::Style fontStyle,
         wordIsFocusSuffix.push_back(false);
 
         // Regular suffix - marked so extractLine can merge it back into single TextBlock entry
+        pushOffset(segmentByte + splitByteOffset);
         words.emplace_back(segment.substr(splitByteOffset));
         wordStyles.push_back(baseStyle);
         wordContinues.push_back(true);
@@ -450,20 +472,28 @@ void ParsedText::addWord(std::string word, const EpdFontFamily::Style fontStyle,
   }
 }
 
-int ParsedText::resolveFirstLineIndent(const bool isFirstLine, const GfxRenderer& renderer, const int fontId) const {
-  if (!isFirstLine || !isNaturalAlign) {
-    return 0;
-  }
-  if (blockStyle.textIndentDefined) {
-    if (blockStyle.textIndent < 0 || !extraParagraphSpacing) {
-      return blockStyle.textIndent;
+int ParsedText::resolveFirstLineIndent(const bool isFirstLine, const GfxRenderer& renderer, const int fontId) {
+  paragraph_indent::Inputs in;
+  in.mode = paragraphIndentMode;
+  in.firstLine = isFirstLine && !firstLineConsumed;
+  in.naturalAlign = isNaturalAlign;
+  in.suppressed = blockStyle.suppressParagraphIndent;
+  in.cssDefined = blockStyle.textIndentDefined;
+  in.cssIndent = blockStyle.textIndent;
+  in.extraParagraphSpacing = extraParagraphSpacing;
+  if (!in.firstLine || !in.naturalAlign) return 0;
+  in.spaceWidth = renderer.getSpaceWidth(fontId, EpdFontFamily::REGULAR);
+  if (paragraph_indent::needsEmWidth(paragraphIndentMode)) {
+    if (emWidthPx < 0) {
+      // U+3000 IDEOGRAPHIC SPACE: exactly one full-width character in CJK faces. Measured, never
+      // inserted -- the paragraph text and its character offsets stay as the book wrote them.
+      static constexpr const char* IDEOGRAPHIC_SPACE = "\xE3\x80\x80";
+      if (renderer.isSdCardFont(fontId)) renderer.ensureSdCardFontReady(fontId, IDEOGRAPHIC_SPACE, 0x01);
+      emWidthPx = renderer.getTextAdvanceX(fontId, IDEOGRAPHIC_SPACE, EpdFontFamily::REGULAR);
     }
-    return 0;
+    in.emWidth = emWidthPx;
   }
-  if (!extraParagraphSpacing) {
-    return renderer.getSpaceWidth(fontId, EpdFontFamily::REGULAR) * 3;
-  }
-  return 0;
+  return paragraph_indent::resolve(in);
 }
 // Consumes data to minimize memory usage
 void ParsedText::layoutAndExtractLines(const GfxRenderer& renderer, const int fontId, const uint16_t viewportWidth,
@@ -525,6 +555,11 @@ void ParsedText::layoutAndExtractLines(const GfxRenderer& renderer, const int fo
                 fontId);
   }
 
+  // A full pass consumed the paragraph: a reused block starts a new one. A streaming pass that
+  // emitted lines leaves the rest of the paragraph, whose first line is not the paragraph's.
+  firstLineConsumed = includeLastLine ? false : (firstLineConsumed || lineCount > 0);
+  emWidthPx = -1;
+
   // Remove consumed words so size() reflects only remaining words
   if (lineCount > 0) {
     const size_t consumed = lineBreakIndices[lineCount - 1];
@@ -533,7 +568,28 @@ void ParsedText::layoutAndExtractLines(const GfxRenderer& renderer, const int fo
     wordContinues.erase(wordContinues.begin(), wordContinues.begin() + consumed);
     wordNoSpaceBefore.erase(wordNoSpaceBefore.begin(), wordNoSpaceBefore.begin() + consumed);
     wordIsFocusSuffix.erase(wordIsFocusSuffix.begin(), wordIsFocusSuffix.begin() + consumed);
+    wordOffsets.erase(wordOffsets.begin(), wordOffsets.begin() + consumed);
   }
+}
+
+int ParsedText::measureNaturalWidth(const GfxRenderer& renderer, const int fontId) const {
+  if (words.empty()) return 0;
+  if (renderer.isSdCardFont(fontId)) {
+    uint8_t styleMask = 0;
+    for (auto s : wordStyles) styleMask |= static_cast<uint8_t>(1u << (static_cast<uint8_t>(s) & 0x03));
+    renderer.ensureSdCardFontReady(fontId, words, false, styleMask == 0 ? 0x01 : styleMask);
+  }
+  int width = 0;
+  for (size_t j = 0; j < words.size(); ++j) {
+    if (j > 0 && !wordNoSpaceBefore[j]) {
+      width += wordContinues[j]
+                   ? renderer.getKerning(fontId, lastCodepoint(words[j - 1]), firstCodepoint(words[j]), wordStyles[j - 1])
+                   : renderer.getSpaceAdvance(fontId, lastCodepoint(words[j - 1]), firstCodepoint(words[j]),
+                                              wordStyles[j - 1]);
+    }
+    width += measureWordWidth(renderer, fontId, words[j], wordStyles[j]);
+  }
+  return std::max(0, width);
 }
 
 std::vector<uint16_t> ParsedText::calculateWordWidths(const GfxRenderer& renderer, const int fontId) {
@@ -784,6 +840,12 @@ bool ParsedText::hyphenateWordAtIndex(const size_t wordIndex, const int availabl
 
   // Split the word at the selected breakpoint and append a hyphen if required.
   std::string remainder = word.substr(chosenOffset);
+  uint32_t remainderOffset = wordIndex < wordOffsets.size() ? wordOffsets[wordIndex] : UINT32_MAX;
+  if (remainderOffset != UINT32_MAX) {
+    for (size_t i = 0; i < chosenOffset; ++i) {
+      if ((static_cast<uint8_t>(word[i]) & 0xC0) != 0x80) remainderOffset++;
+    }
+  }
   words[wordIndex].resize(chosenOffset);
   if (chosenNeedsHyphen) {
     words[wordIndex].push_back('-');
@@ -794,6 +856,7 @@ bool ParsedText::hyphenateWordAtIndex(const size_t wordIndex, const int availabl
   wordStyles.insert(wordStyles.begin() + wordIndex + 1, style);
   // The hyphen remainder is not a focus suffix - it starts fresh on the next line.
   wordIsFocusSuffix.insert(wordIsFocusSuffix.begin() + wordIndex + 1, false);
+  wordOffsets.insert(wordOffsets.begin() + wordIndex + 1, remainderOffset);
 
   // Continuation flag handling after splitting a word into prefix + remainder.
   //
@@ -835,6 +898,10 @@ void ParsedText::extractLine(const size_t breakIndex, const int pageWidth, const
   const size_t lineWordCount = lineBreak - lastBreakAt;
 
   const int firstLineIndent = resolveFirstLineIndent(breakIndex == 0, renderer, fontId);
+  uint32_t lineSourceOffset = UINT32_MAX;
+  for (size_t i = 0; i < lineWordCount && lineSourceOffset == UINT32_MAX; ++i) {
+    if (lastBreakAt + i < wordOffsets.size()) lineSourceOffset = wordOffsets[lastBreakAt + i];
+  }
 
   // Build line data by moving from the original vectors using index range
   std::vector<std::string> lineWords;
@@ -1143,6 +1210,7 @@ void ParsedText::extractLine(const size_t breakIndex, const int pageWidth, const
       LOG_ERR("PTX", "Dropping line: TextBlock arena allocation failed");
       return;
     }
+    block->setSourceOffset(lineSourceOffset);
     processLine(std::move(block));
     return;
   }
@@ -1193,6 +1261,7 @@ void ParsedText::extractLine(const size_t breakIndex, const int pageWidth, const
     LOG_ERR("PTX", "Dropping line: TextBlock arena allocation failed");
     return;
   }
+  block->setSourceOffset(lineSourceOffset);
   processLine(std::move(block));
 }
 

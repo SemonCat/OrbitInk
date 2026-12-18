@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Generate, sign and verify the custom X3 OTA manifest (lib/FirmwareUpdate/OtaManifest.h).
+"""Generate, sign and verify the custom X3 / X4C OTA manifest (lib/FirmwareUpdate/OtaManifest.h).
 
     # one-time: create the release signing key (private key never leaves this path)
     make_ota_manifest.py generate-key ~/.config/crossfade-ota/ota-signing-key.pem
@@ -8,6 +8,8 @@
     # per release, after scripts/release_x3_zh_tw.py produced firmware.bin
     make_ota_manifest.py sign --firmware firmware.bin --key KEY.pem --tag x3-b2 --out manifest.json
     make_ota_manifest.py verify --firmware firmware.bin --manifest manifest.json
+    # X4C (target x4c-zh-TW): same key and payload format; target, channel and repo come from the image
+    make_ota_manifest.py sign --firmware x4c/firmware.bin --key KEY.pem --tag orbitink-x4c-b1100 --out manifest.json
 
 Canonical signed payload (bytes, UTF-8/ASCII, each line ends with "\\n"):
 
@@ -48,8 +50,21 @@ MAX_MANIFEST_BYTES = 2048
 MAX_URL_LEN = 256
 ESP_MAGIC = 0xE9
 ESP32C3_CHIP_ID = 0x0005
+ESP32S3_CHIP_ID = 0x0009
 MIN_IMAGE = 64 * 1024
-OTA_PARTITION = 0x640000  # partitions.csv app0/app1
+OTA_PARTITION = 0x640000  # partitions.csv app0/app1; also the X4C release cap (fits stock 0x7E0000 slots)
+# Per signed target: the chip the image must be built for, its two channels, the board tag the image
+# must carry (CrossPoint 2.0.0 scheme; the X4C device refuses images without it) and the only
+# release repository its firmware URL may name. The X4C shares the existing trusted public key; the
+# signed target/channel keep the two devices' manifests mutually unusable.
+TARGETS = {
+    "x3-zh-TW": {"chip": ESP32C3_CHIP_ID, "channels": ("bookorbit-x3", "orbitink-x3-nightly"),
+                 "board": None, "repo": None},
+    "x4c-zh-TW": {"chip": ESP32S3_CHIP_ID, "channels": ("orbitink-x4c", "orbitink-x4c-nightly"),
+                  "board": "x4c", "repo": "SemonCat/OrbitInk"},
+}
+DEFAULT_REPOS = {"x3-zh-TW": DEFAULT_REPO, "x4c-zh-TW": "SemonCat/OrbitInk"}
+BOARD_TAG_RE = re.compile(rb"CROSSPOINT-BOARD-V1:([\x21-\x3a\x3c-\x7e]{1,24});")
 # SubjectPublicKeyInfo DER prefix for id-ecPublicKey + prime256v1, followed by the 65-byte point.
 P256_SPKI_PREFIX = bytes.fromhex("3059301306072a8648ce3d020106082a8648ce3d030107034200")
 P256_N = 0xFFFFFFFF00000000FFFFFFFFFFFFFFFFBCE6FAADA7179E84F3B9CAC2FC632551
@@ -81,14 +96,21 @@ def read_identity(firmware: bytes) -> dict:
     if firmware[0] != ESP_MAGIC:
         raise ManifestError("firmware.bin is not an ESP app image (magic)")
     chip = int.from_bytes(firmware[12:14], "little")
-    if chip != ESP32C3_CHIP_ID:
-        raise ManifestError(f"firmware chip_id 0x{chip:04x} is not ESP32-C3")
+    if chip not in (ESP32C3_CHIP_ID, ESP32S3_CHIP_ID):
+        raise ManifestError(f"firmware chip_id 0x{chip:04x} is neither ESP32-C3 nor ESP32-S3")
     identities = set(IDENTITY_RE.findall(firmware))
     if len(identities) != 1:
         raise ManifestError(f"expected exactly one CrossFade-OTA identity literal, found {len(identities)}")
     channel, target, build = (x.decode("ascii") for x in identities.pop())
-    if channel not in ("bookorbit-x3", "orbitink-x3-nightly") or target != "x3-zh-TW":
-        raise ManifestError("firmware is not the custom BookOrbit X3 zh-TW channel")
+    spec = TARGETS.get(target)
+    if spec is None or channel not in spec["channels"]:
+        raise ManifestError("firmware is not a custom BookOrbit/OrbitInk zh-TW channel")
+    if chip != spec["chip"]:
+        raise ManifestError(f"firmware chip_id 0x{chip:04x} does not match target {target}")
+    if spec["board"] is not None:
+        tags = set(t.decode("ascii") for t in BOARD_TAG_RE.findall(firmware))
+        if tags != {spec["board"]}:
+            raise ManifestError(f"{target} firmware must carry exactly the board tag {spec['board']!r}, found {sorted(tags)}")
     versions = set(VERSION_RE.findall(firmware))
     if len(versions) != 1:
         raise ManifestError(f"expected exactly one CrossFade-ESP32 version literal, found {versions!r}")
@@ -212,6 +234,9 @@ def pubkey_header(point: bytes) -> str:
 
 def build_manifest(firmware: bytes, repo: str, tag: str) -> dict:
     ident = read_identity(firmware)
+    required = TARGETS[ident["target"]]["repo"]
+    if required is not None and repo != required:
+        raise ManifestError(f"{ident['target']} firmware URLs must stay under {required} (device URL policy)")
     return {
         "schema": 1,
         **ident,
@@ -287,7 +312,8 @@ def cmd_sign(args) -> None:
     committed = header_point(Path(args.pubkey_header).read_text())
     if point != committed:
         raise ManifestError("signing key does not match the public key compiled into the firmware")
-    manifest = build_manifest(firmware, args.repo, args.tag)
+    repo = args.repo or DEFAULT_REPOS[read_identity(firmware)["target"]]
+    manifest = build_manifest(firmware, repo, args.tag)
     with tempfile.TemporaryDirectory() as tmp:
         payload = Path(tmp) / "payload"
         payload.write_bytes(canonical_payload(manifest))
@@ -323,7 +349,7 @@ def main(argv=None) -> int:
     s.add_argument("--firmware", required=True)
     s.add_argument("--key", required=True)
     s.add_argument("--tag", required=True)
-    s.add_argument("--repo", default=DEFAULT_REPO)
+    s.add_argument("--repo", default=None, help="default: the target's release repository")
     s.add_argument("--out", required=True)
     s.add_argument("--pubkey-header", default=str(PUBKEY_HEADER))
     s.set_defaults(func=cmd_sign)

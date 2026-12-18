@@ -173,8 +173,15 @@ TEST(ProgressSyncRetry, TimerWakeRoutesBeforeDisplayAndButtonVerification) {
   const auto hal = source("/lib/hal/HalGPIO.cpp");
   EXPECT_NE(hal.find("wakeupCause == ESP_SLEEP_WAKEUP_TIMER"), std::string::npos);
   EXPECT_NE(hal.find("return WakeupReason::Timer;"), std::string::npos);
-  EXPECT_NE(hal.find("wakeupCause == ESP_SLEEP_WAKEUP_GPIO || wakeupCause == ESP_SLEEP_WAKEUP_EXT1"),
-            std::string::npos);
+  // The ESP-IDF cause mapping stays in HalGPIO; the decision lives in WakeupPolicy.h, whose
+  // behaviour (timer first, GPIO/EXT1 deep-sleep wakes are button wakes) test/wakeup_policy checks.
+  EXPECT_NE(hal.find("wakeupCause == ESP_SLEEP_WAKEUP_GPIO    ? Cause::Gpio"), std::string::npos);
+  EXPECT_NE(hal.find("wakeupCause == ESP_SLEEP_WAKEUP_EXT1    ? Cause::Ext1"), std::string::npos);
+  const auto policy = source("/lib/hal/WakeupPolicy.h");
+  const auto timer = policy.find("if (reset == Reset::DeepSleep && cause == Cause::Timer) return Reason::Timer;");
+  ASSERT_NE(timer, std::string::npos);
+  EXPECT_LT(timer, policy.find("usbConnected()"));
+  EXPECT_NE(policy.find("cause == Cause::Gpio || cause == Cause::Ext1"), std::string::npos);
 }
 
 TEST(ProgressSyncRetry, HeadlessTimerPathDoesNotRenderAndAlwaysTearsRadioDown) {
@@ -333,6 +340,30 @@ TEST(ProgressSyncRetry, DeferredRemoteRoundTripsAcrossOpenBookChangesAndRejectsC
   EXPECT_FALSE(app.deferredProgress.valid());
 }
 
+TEST(ProgressSyncRetry, DeferredBookOrbitOwnerRoundTripsAndLegacyLoadsUnowned) {
+  auto& app = APP_STATE;
+  DeferredProgress staged;
+  staged.provider = static_cast<uint8_t>(Provider::BookOrbit);
+  staged.path = "/book.epub";
+  staged.document = "0123456789abcdef0123456789abcdef";
+  staged.xpath = "/body/DocFragment[2]/body/p[3]/text()[1].4";
+  staged.percentage = 0.5f;
+  staged.timestamp = 1800000003ULL;
+  staged.owner = std::string(32, 'a');
+  ASSERT_TRUE(staged.valid());
+  app.deferredProgress = staged;
+  JsonDocument persisted;
+  app.toJson(persisted);
+  app.deferredProgress.clear();
+  ASSERT_TRUE(app.fromJson(persisted.as<JsonVariantConst>()));
+  EXPECT_EQ(app.deferredProgress.owner, std::string(32, 'a'));
+  persisted.remove("deferredProgressOwner");  // what 5c88962 wrote
+  ASSERT_TRUE(app.fromJson(persisted.as<JsonVariantConst>()));
+  EXPECT_TRUE(app.deferredProgress.valid());
+  EXPECT_TRUE(app.deferredProgress.owner.empty());
+  app.deferredProgress.clear();
+}
+
 TEST(ProgressSyncRetry, DeferredPlainBookOrbitAndLegacyEmptyStateRoundTripSafely) {
   auto& app = APP_STATE;
   JsonDocument legacy;
@@ -422,6 +453,43 @@ TEST(ProgressSyncRetry, DeferredStateKeepsNewestProviderPositionEvenWhenLower) {
   EXPECT_TRUE(state.consider(higher));
   EXPECT_EQ(state.provider, static_cast<uint8_t>(Provider::KOSync));
   EXPECT_FLOAT_EQ(state.percentage, 0.9f);
+}
+
+TEST(ProgressSyncRetry, ResetMarkerBelongsOnlyToTheAccountThatAppliedIt) {
+  const std::string a(32, 'a'), b(32, 'b');
+  EXPECT_TRUE(BookOrbitResetPolicy::markerBelongsTo(a, a, true));
+  EXPECT_TRUE(BookOrbitResetPolicy::markerBelongsTo(a, a, false));  // A's own reset, even if B read on
+  EXPECT_FALSE(BookOrbitResetPolicy::markerBelongsTo(a, b, true));  // never ACK/advance/clear A's under B
+  EXPECT_FALSE(BookOrbitResetPolicy::markerBelongsTo(a, "", true));
+  // Pre-1215 marker: adopted only with a local event that is this account's.
+  EXPECT_TRUE(BookOrbitResetPolicy::markerBelongsTo("", b, true));
+  EXPECT_FALSE(BookOrbitResetPolicy::markerBelongsTo("", b, false));
+}
+
+TEST(ProgressSyncRetry, ResetMarkerOwnerRoundTripsAndLegacyLoadsUnowned) {
+  auto& app = APP_STATE;
+  app.bookOrbitResetPath = "/book.epub";
+  app.bookOrbitResetDocument = "0123456789abcdef0123456789abcdef";
+  app.bookOrbitResetTimestamp = 1'800'000'001ULL;
+  app.bookOrbitResetAcknowledged = true;
+  app.bookOrbitResetOwner = std::string(32, 'a');
+  JsonDocument persisted;
+  app.toJson(persisted);
+  app.bookOrbitResetOwner.clear();
+  ASSERT_TRUE(app.fromJson(persisted.as<JsonVariantConst>()));
+  EXPECT_EQ(app.bookOrbitResetOwner, std::string(32, 'a'));
+  persisted.remove("bookOrbitResetOwner");  // what 5c88962 wrote
+  ASSERT_TRUE(app.fromJson(persisted.as<JsonVariantConst>()));
+  EXPECT_TRUE(app.bookOrbitResetOwner.empty());
+  EXPECT_EQ(app.bookOrbitResetPath, "/book.epub");
+  persisted["bookOrbitResetTimestamp"] = 0;  // invalid marker clears the owner with it
+  persisted["bookOrbitResetOwner"] = std::string(32, 'a');
+  ASSERT_TRUE(app.fromJson(persisted.as<JsonVariantConst>()));
+  EXPECT_TRUE(app.bookOrbitResetOwner.empty());
+  app.bookOrbitResetPath.clear();
+  app.bookOrbitResetDocument.clear();
+  app.bookOrbitResetTimestamp = 0;
+  app.bookOrbitResetAcknowledged = false;
 }
 
 TEST(ProgressSyncRetry, StandingBookOrbitResetAcknowledgesThenLetsARealAdvanceEscape) {

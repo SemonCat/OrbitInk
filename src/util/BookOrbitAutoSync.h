@@ -1,4 +1,6 @@
 #pragma once
+#include <BookOrbitSyncState.h>
+
 #include <string>
 
 class GfxRenderer;
@@ -45,9 +47,16 @@ enum class SyncNowResult {
   NO_WIFI,          // No saved WiFi network, or the connect attempt failed/timed out/was aborted.
   NETWORK_ERROR,    // Transport, auth, server, JSON, or heap failure -- see errorDetail.
   ALREADY_SYNCED,   // Remote and local already agree; nothing to pull or push.
-  PULLED,           // Remote was further ahead; local position was updated from it.
+  PULLED,           // BookOrbit's newer position was applied to this device (progress.bin changed).
   PUSHED,           // Local was further ahead; remote was updated from it.
   CHRONOLOGY_UNAVAILABLE,  // No safe timestamp comparison was possible; progress was preserved.
+  CONFLICT,         // Server kept a different position for this local event; both were preserved.
+  ACCOUNT_HELD,     // Local position was first synced under another BookOrbit account; not uploaded.
+  KEPT_LOCAL,       // BookOrbit is newer elsewhere in the book; "When positions differ" says Stay.
+  CHOICE_NEEDED,    // ... and says Ask: ProgressSyncDeferred::pendingChoice() awaits the answer.
+  PULL_PENDING,     // A newer BookOrbit position is staged but NOT applied: its chapter is not laid
+                    // out here; the reader applies or decides it (per the settings) when the book opens.
+  CHOICE_SAVE_FAILED,  // The answer to the question could not be saved; nothing was changed by it.
   LOCAL_LOAD_FAILED  // Could not load/build the EPUB cache needed to compare positions.
 };
 
@@ -58,5 +67,8 @@ enum class SyncNowResult {
 // which direction fired. On any failure returning NETWORK_ERROR, `errorDetail` (out-param) is set
 // to a human-readable string from BookOrbitSyncClient::errorString(); left empty otherwise.
 SyncNowResult syncNow(const std::string& epubPath, GfxRenderer& renderer, std::string& errorDetail);
+
+// Durable sync state of this book for the configured account (manual sync screen).
+BookOrbitSyncState::State bookState(const std::string& epubPath);
 
 }  // namespace BookOrbitAutoSync

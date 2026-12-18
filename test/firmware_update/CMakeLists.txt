@@ -29,6 +29,8 @@ add_executable(FirmwareUpdateTest
   FirmwareUploadSessionTest.cpp
   OtaManifestTest.cpp
   OtaHttpTest.cpp
+  BoardTagTest.cpp
+  ${REPO_ROOT}/lib/FirmwareUpdate/BoardTag.cpp
   ${REPO_ROOT}/lib/FirmwareUpdate/EspImageValidator.cpp
   ${REPO_ROOT}/lib/FirmwareUpdate/FirmwareUploadSession.cpp
   ${REPO_ROOT}/lib/FirmwareUpdate/OtaManifest.cpp
@@ -51,3 +53,38 @@ target_link_libraries(FirmwareUpdateTest PRIVATE
 target_compile_definitions(FirmwareUpdateTest PRIVATE OTA_TEST_DATA_DIR="${CMAKE_CURRENT_SOURCE_DIR}")
 
 gtest_discover_tests(FirmwareUpdateTest)
+
+# Same production sources, compiled with [env:x4c_zh_tw_custom]'s target/OTA defines (kept in sync
+# with platformio.ini by scripts/test_release_x4c_target.py). Proves the X4C build's defaults: isolated
+# signed identity and channels, and the board-tag requirement on every image-validation path.
+add_executable(FirmwareUpdateX4cTest
+  X4cTargetTest.cpp
+  RealImageTest.cpp
+  BoardTagTest.cpp
+  ${REPO_ROOT}/lib/FirmwareUpdate/BoardTag.cpp
+  ${REPO_ROOT}/lib/FirmwareUpdate/EspImageValidator.cpp
+  ${REPO_ROOT}/lib/FirmwareUpdate/FirmwareUploadSession.cpp
+  ${REPO_ROOT}/lib/FirmwareUpdate/OtaManifest.cpp
+)
+target_include_directories(FirmwareUpdateX4cTest PRIVATE
+  ${REPO_ROOT}/lib/FirmwareUpdate
+  ${REPO_ROOT}/lib/Memory
+)
+target_link_libraries(FirmwareUpdateX4cTest PRIVATE
+  crosspoint_test_common
+  ArduinoJson
+  MbedTLS::mbedcrypto
+  GTest::gtest_main
+)
+target_compile_definitions(FirmwareUpdateX4cTest PRIVATE
+  ORBITINK_TARGET_X4C=1
+  CROSSFADE_OTA_BUILD=1
+  CROSSFADE_OTA_CHANNEL="orbitink-x4c"
+  CROSSFADE_OTA_TARGET="x4c-zh-TW"
+  CROSSFADE_OTA_STABLE_CHANNEL="orbitink-x4c"
+  CROSSFADE_OTA_NIGHTLY_CHANNEL="orbitink-x4c-nightly"
+  CROSSFADE_OTA_MANIFEST_URL="https://github.com/SemonCat/OrbitInk/releases/download/x4c-stable/manifest.json"
+  CROSSFADE_OTA_NIGHTLY_MANIFEST_URL="https://github.com/SemonCat/OrbitInk/releases/download/x4c-nightly/manifest.json"
+  CROSSFADE_OTA_RELEASE_PREFIX="https://github.com/SemonCat/OrbitInk/releases/download/"
+)
+gtest_discover_tests(FirmwareUpdateX4cTest TEST_PREFIX "x4c.")

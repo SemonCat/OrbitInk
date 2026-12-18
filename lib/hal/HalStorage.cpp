@@ -35,9 +35,34 @@ class HalStorage::StorageLock {
   ~StorageLock() { xSemaphoreGiveRecursive(HalStorage::getInstance().storageMutex); }
 };
 
+#if defined(ORBITINK_TARGET_X4C) && ORBITINK_TARGET_X4C
+void HalStorage::prepareForDeepSleep() {
+  StorageLock lock;
+  SDCard.shutdown();
+}
+#endif
+
 #define HAL_STORAGE_WRAPPED_CALL(method, ...) \
   HalStorage::StorageLock lock;               \
   return SDCard.method(__VA_ARGS__);
+
+bool HalStorage::getSpace(uint64_t& totalBytes, uint64_t& freeBytes) {
+  totalBytes = 0;
+  freeBytes = 0;
+  uint64_t total = 0;
+  uint64_t used = 0;
+  {
+    StorageLock lock;
+    total = SDCard.sdTotalBytes();
+    used = SDCard.sdUsedBytes();
+  }
+  // sdUsedBytes() reports 0 both for an empty card and for an unknown cluster count. An empty card
+  // still holds this firmware's own files, so 0 is read as unknown.
+  if (total == 0 || used == 0 || used > total) return false;
+  totalBytes = total;
+  freeBytes = total - used;
+  return true;
+}
 
 std::vector<String> HalStorage::listFiles(const char* path, int maxFiles) {
   HAL_STORAGE_WRAPPED_CALL(listFiles, path, maxFiles);

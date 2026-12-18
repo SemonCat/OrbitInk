@@ -35,6 +35,8 @@ void CrossPointState::toJson(JsonDocument& doc) const {
     doc["deferredProgressPercentage"] = deferredProgress.percentage;
     doc["deferredProgressTimestamp"] = deferredProgress.timestamp;
     doc["deferredProgressBookOrbitReset"] = deferredProgress.bookOrbitReset;
+    if (!deferredProgress.owner.empty()) doc["deferredProgressOwner"] = deferredProgress.owner;
+    if (deferredProgress.userChoseJump) doc["deferredProgressChosen"] = true;
     doc["deferredProgressHasRich"] = deferredProgress.hasRichPosition;
     if (deferredProgress.hasRichPosition) {
       doc["deferredProgressRichPctQ"] = deferredProgress.richPctQ;
@@ -53,6 +55,7 @@ void CrossPointState::toJson(JsonDocument& doc) const {
     doc["bookOrbitResetDocument"] = bookOrbitResetDocument;
     doc["bookOrbitResetTimestamp"] = bookOrbitResetTimestamp;
     doc["bookOrbitResetAcknowledged"] = bookOrbitResetAcknowledged;
+    if (!bookOrbitResetOwner.empty()) doc["bookOrbitResetOwner"] = bookOrbitResetOwner;
   }
   JsonArray recentArr = doc["recentSleepImages"].to<JsonArray>();
   for (int i = 0; i < SLEEP_RECENT_COUNT; i++) recentArr.add(recentSleepImages[i]);
@@ -97,6 +100,8 @@ bool CrossPointState::fromJson(JsonVariantConst doc) {
     deferredProgress.percentage = static_cast<float>(deferredPercentage);
     deferredProgress.timestamp = deferredTimestamp;
     deferredProgress.bookOrbitReset = doc["deferredProgressBookOrbitReset"] | false;
+    deferredProgress.owner = doc["deferredProgressOwner"] | "";
+    deferredProgress.userChoseJump = doc["deferredProgressChosen"] | false;
     deferredProgress.hasRichPosition = doc["deferredProgressHasRich"] | false;
     deferredProgress.richPctQ = static_cast<uint32_t>(richPctQ);
     deferredProgress.richSpineIndex = static_cast<uint16_t>(richSpine);
@@ -110,12 +115,14 @@ bool CrossPointState::fromJson(JsonVariantConst doc) {
   bookOrbitResetDocument = doc["bookOrbitResetDocument"] | "";
   bookOrbitResetTimestamp = doc["bookOrbitResetTimestamp"] | static_cast<uint64_t>(0);
   bookOrbitResetAcknowledged = doc["bookOrbitResetAcknowledged"] | false;
+  bookOrbitResetOwner = doc["bookOrbitResetOwner"] | "";
   if (bookOrbitResetPath.empty() || bookOrbitResetDocument.size() != 32 ||
       !ProgressTimestamp::valid(bookOrbitResetTimestamp)) {
     bookOrbitResetPath.clear();
     bookOrbitResetDocument.clear();
     bookOrbitResetTimestamp = 0;
     bookOrbitResetAcknowledged = false;
+    bookOrbitResetOwner.clear();
   }
   memset(recentSleepImages, 0, sizeof(recentSleepImages));
   JsonArrayConst recentArr = doc["recentSleepImages"];

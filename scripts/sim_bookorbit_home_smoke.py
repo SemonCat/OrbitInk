@@ -270,7 +270,12 @@ def main() -> int:
     need(failures, len(downloads) == 1 and downloads[0].read_bytes() == (fx / "dune.epub").read_bytes(),
          "A: downloaded file missing or not byte-identical to the served file")
     need(failures, not list((wa / "fs_" / "BookOrbit").glob("*.tmp")), "A: a download temp file was left behind")
-    need(failures, list((wa / "fs_" / ".crosspoint" / "bookorbit").glob("lib_*/index.bin")), "A: download not indexed")
+    # Library 87fa0ad: the version 2 index (index2.bin, one ids/ sidecar per book); a new download
+    # never writes the legacy index.bin.
+    lib_dirs = list((wa / "fs_" / ".crosspoint" / "bookorbit").glob("lib_*"))
+    need(failures, any((d / "index2.bin").exists() and list((d / "ids").glob("*.id")) for d in lib_dirs),
+         "A: download not indexed")
+    need(failures, not any((d / "index.bin").exists() for d in lib_dirs), "A: a new download wrote the legacy index")
     need(failures, "Entering activity: EpubReader" in log_a, "A: 開啟閱讀 did not open the reader")
     need(failures, not opened_before_reader(log_a), "A: Home/library parsed an EPUB before the reader opened")
 

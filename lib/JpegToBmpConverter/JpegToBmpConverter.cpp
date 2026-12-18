@@ -1,5 +1,7 @@
 #include "JpegToBmpConverter.h"
 
+#include "JpegSourceLimits.h"
+
 #include <HalDisplay.h>
 #include <HalStorage.h>
 #include <JPEGDEC.h>
@@ -549,12 +551,10 @@ bool JpegToBmpConverter::jpegFileToBmpStreamInternal(HalFile& jpegFile, Print& b
     LOG_DBG("JPG", "Progressive JPEG decode uses 1/8 source: %dx%d", decodedSrcWidth, decodedSrcHeight);
   }
 
-  constexpr int MAX_IMAGE_WIDTH = 2048;
-  constexpr int MAX_IMAGE_HEIGHT = 3072;
-
-  if (srcWidth <= 0 || srcHeight <= 0 || srcWidth > MAX_IMAGE_WIDTH || srcHeight > MAX_IMAGE_HEIGHT) {
-    LOG_DBG("JPG", "Image too large or invalid (%dx%d), max supported: %dx%d", srcWidth, srcHeight, MAX_IMAGE_WIDTH,
-            MAX_IMAGE_HEIGHT);
+  const bool scaledOutput = targetWidth > 0 && targetHeight > 0;
+  if (!jpeg_limits::sourceSupported(srcWidth, srcHeight, progressiveDecode, scaledOutput)) {
+    LOG_DBG("JPG", "Image too large or invalid (%dx%d, progressive=%d), max supported: %dx%d", srcWidth, srcHeight,
+            progressiveDecode, jpeg_limits::MAX_IMAGE_WIDTH, jpeg_limits::MAX_IMAGE_HEIGHT);
     return false;
   }
 

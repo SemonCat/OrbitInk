@@ -92,6 +92,9 @@ class BookMetadataCache {
   uint16_t spineHrefIndexCount = 0;
 
   static constexpr uint16_t LARGE_SPINE_THRESHOLD = 400;
+  // Size-lookup chunk: 1,024 targets = 16 KB + 4 KB sizes, five directory scans for 5,000 items.
+  static constexpr uint16_t SIZE_BATCH = 1024;
+  static constexpr uint16_t MIN_SIZE_BATCH = 64;
 
   // FNV-1a 64-bit hash function
   static uint64_t fnvHash64(const std::string& s) {

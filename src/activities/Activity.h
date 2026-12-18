@@ -44,6 +44,11 @@ class Activity {
   virtual bool skipLoopDelay() { return false; }
   virtual bool preventAutoSleep() { return false; }
   virtual bool isReaderActivity() const { return false; }
+  // Bluetooth page turner (BlePageTurnerHost): a reader reports whether its page is on screen and
+  // whether it is still building a section, so the radio starts only once the page is up and
+  // never beside a section build.
+  virtual bool remotePageShown() const { return true; }
+  virtual bool remoteBuildingLayout() const { return false; }
   // X3 low battery: persist what onExit() would (reading position) without
   // leaving the activity. Main loop with no RenderLock held, also for stacked
   // activities; an override takes RenderLock itself when render() shares the

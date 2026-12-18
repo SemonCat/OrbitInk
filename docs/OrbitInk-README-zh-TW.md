@@ -5,6 +5,8 @@ BookOrbit firmware for Xteink X3。
 這是 CrossFade／CrossPoint 衍生韌體，也整合 CrossInk v1.6.1 基底；
 保留各上游作者的 LICENSE、NOTICE 及元件授權。本版本僅供 Xteink X3，
 請勿安裝到 X4 或其他機型。
+Xteink X4 Classic（X4C）另有獨立的建置與簽章身分（尚未實機驗證），
+X3 與 X4C 的映像彼此不能安裝，見 `docs/x4c-zh-tw-custom.md`。
 
 設定 → 系統 → 更新頻道可選「穩定版」或「每夜版（實驗性）」，
 預設穩定版，選項會儲存在 SD 設定。選擇頻道不會自動下載或刷寫；

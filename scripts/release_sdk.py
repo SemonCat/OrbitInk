@@ -14,10 +14,15 @@ import re
 import shutil
 import subprocess
 import sys
+import time
 from pathlib import Path
 
 ENV = "x3_zh_tw_custom"
 SCHEMA = 1
+# A rewrite inside one coarse timestamp tick (Linux coarse clock, 1 s HFS+, 2 s FAT)
+# can leave the full stat tuple identical. Only digests measured once both timestamps
+# were older than this window may be reused. Future timestamps never qualify.
+SETTLED_NS = 5_000_000_000
 
 
 def sha(path):
@@ -26,9 +31,10 @@ def sha(path):
 
 
 class DigestCache:
-    """Accidental-corruption model: reuse SHA only for an unchanged full stat tuple."""
-    def __init__(self, path):
-        self.path = Path(path)
+    """Accidental-corruption model: reuse SHA only for an unchanged full stat tuple
+    that was measured after its timestamps had settled."""
+    def __init__(self, path, clock=time.time_ns):
+        self.path, self.clock = Path(path), clock
         try:
             data = json.loads(self.path.read_text())
             if not isinstance(data, dict):
@@ -48,17 +54,22 @@ class DigestCache:
 
     def hash(self, path):
         path = Path(path).absolute()
-        key, before = str(path), self.signature(path)
+        key = str(path)
+        now = self.clock()  # Read before stat so the measured age is never overstated.
+        before = self.signature(path)
         self.used.add(key)
         cached = self.entries.get(key)
-        if (isinstance(cached, dict) and cached.get("stat") == before
+        # Fresh and legacy entries (no explicit settled=True) are always rehashed.
+        if (isinstance(cached, dict) and cached.get("settled") is True
+                and cached.get("stat") == before
                 and isinstance(cached.get("sha256"), str)
                 and re.fullmatch(r"[0-9a-f]{64}", cached["sha256"])):
             return cached["sha256"]
         value = sha(path)
         if self.signature(path) != before:
             raise RuntimeError(f"File changed while computing SDK digest: {path}")
-        self.entries[key] = {"stat": before, "sha256": value}
+        settled = now - max(before[3], before[4]) > SETTLED_NS
+        self.entries[key] = {"stat": before, "sha256": value, "settled": settled}
         return value
 
     def save(self):

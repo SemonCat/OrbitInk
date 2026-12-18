@@ -428,18 +428,18 @@ BookOrbitSyncClient::Error BookOrbitSyncClient::Session::updateProgress(const Bo
 }
 
 BookOrbitSyncClient::Error BookOrbitSyncClient::Session::updateProgressAndVerify(
-    const BookOrbitProgress& progress, const AbortCallback& shouldAbort) {
+    const BookOrbitProgress& progress, const AbortCallback& shouldAbort, BookOrbitProgress* selectedOut) {
   const Error put = updateProgress(progress, shouldAbort);
   if (put != OK) return put;
 
   BookOrbitProgress selected;
   const Error get = getProgress(progress.document, selected, shouldAbort);
   if (get != OK && get != NOT_FOUND) return get;
-  // The deployed PUT returns a receipt, not the selected reading position. A reset hold
-  // or a concurrent reader can leave GET different despite 2xx. Never write again here.
-  const bool matches = get == OK && selected.progress == progress.progress &&
-                       std::fabs(selected.percentage - progress.percentage) <= 0.000001f &&
-                       selected.timestamp == progress.timestamp;
+  if (selectedOut) *selectedOut = get == OK ? selected : BookOrbitProgress{};
+  // The deployed PUT returns a receipt, not the selected reading position: a 200 echoing our
+  // timestamp is no proof (3.11 drops a late push that is not further). A reset hold or a
+  // concurrent reader can leave GET different despite 2xx. Never write again here.
+  const bool matches = get == OK && readbackConfirms(progress, selected);
   LOG_INF("BookOrbit", "Push readback: match=%u sent=%.6f@%lld selected=%.6f@%lld http=%d",
           static_cast<unsigned>(matches), progress.percentage, static_cast<long long>(progress.timestamp),
           selected.percentage, static_cast<long long>(selected.timestamp), lastHttpCode_);

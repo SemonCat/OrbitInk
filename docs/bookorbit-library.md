@@ -189,3 +189,88 @@ The final independent-review remediation also records requested pages separately
 visible pages (including Retry after a facet drill-in and Wi-Fi reconnection), and transactionally
 replaces ignored legacy provider handoffs before comparing BookOrbit timestamps. Detail titles
 use bounded UTF-8 wrapping for unspaced CJK text; the shared Latin word wrapper remains unchanged.
+
+## Phase 2: offline library, bulk download and dashboard (2026-12-15)
+
+Acceptance goal: `plan.md` phase 2 (離線書庫和整套下載), BookOrbit 3.11.0 wire shapes read from
+`packages/types/src/koreader.ts`, `dto/koreader-catalog-query.dto.ts` and
+`koreader-catalog.controller.ts` (protocol only, no server code). Highlights and annotations are out
+of scope: the dashboard's `highlightOfTheDay` is dropped unread while streaming and no annotation
+endpoint is requested.
+
+**Downloaded index v2** (`src/util/BookOrbitLibraryStore`). `index2.bin` holds fixed 512-byte,
+sector-aligned records (book/file id, KOReader partial MD5, `contentVersion`, path, title, authors,
+series, size, verification flags). A new book is an append; a replacement rewrites the file under a
+new generation. Capacity is 4,096 books and a full index refuses a new book instead of evicting one.
+Each book also has an identity sidecar (`ids/<hash>.id`, owner + record) written atomically before
+the index changes. A missing, foreign or corrupt index is rebuilt from the sidecars, then the old
+`index.bin` (v1, at most 512, read in place and never modified or deleted). Rebuild never infers
+identity from file names. `keys.bin` (bookId/path hashes) and `view_<sort>.bin` (ordinal
+permutations, CrossPoint 2.0.0-style 14-byte sort keys with a fallible allocation and index-order
+fallback) are derived and keyed by generation and count. Home opens the store with `setNoRepair`,
+so migration and rebuild run only in the library.
+
+**Offline browse.** 已下載 sorts by download date, title, author or series (numeric position) and
+searches title/author/series across every downloaded book. Rows whose file was renamed or removed
+say 檔案不在記憶卡. An optional catalog snapshot (`BookOrbitCatalogSnapshot`, tools → 更新書目快照)
+enumerates the manifest into `snapshot.part`, checkpoints its cursor after every page, and is
+promoted only when the server reports the last page. A stopped refresh keeps the previous snapshot
+and resumes; a run past 4,096 books is labeled incomplete, never complete. Offline, the unfiltered
+title list reads the snapshot: rows are 已下載 or 僅有書目, and the footer shows the snapshot date.
+Authentication or permission failures are reported as such, never as offline success.
+
+**Bulk download** (`BookOrbitBulkDownload`). Scopes: selected books (選取多本, at most 200),
+or the current series, collection, smart scope, library, author or search (下載此清單全部). Planning
+pages the manifest (`format=epub`, device id) into `bulk/job.bin` with the cursor in
+`bulk/plan.cursor`; a rejected cursor or `restartRequired` restarts once without duplicating books.
+The preflight screen shows books, already-local count, known bytes, unknown sizes, free space and
+the 16 MiB sync reserve, and refuses to start without room. Each book downloads to a temp file that
+is checked against the manifest size and hash before anything at the destination moves. A file at
+the destination is replaced only when it is this account's indexed copy of an older server version
+and the new file has a hash; a matching file is linked without a transfer; anything else is left
+alone as 需處理. Every finished book appends a checkpoint to `bulk/progress.log`, so Back, power
+loss, a dropped link or the X3 low-battery guard pause the job and 繼續下載 resumes at the first
+unfinished book. 403/404 mark that book; 401 stops the run. No EPUB is ever deleted.
+
+**Dashboard** (`BookOrbitDashboardCache`, `activities/home/BookOrbitHomeShelf.h`). Once per online
+library session (after 1.5 s idle, aborted by any key) the library fetches the widgets
+(`dashboard?section=up-next-in-series`, goal/streak/continue-reading only) and the
+up-next/recently-added/want-to-read rows one at a time into `dashboard.bin`. The Journal Home reads
+only that file: local recent books first, then 其他裝置閱讀中, 系列下一本, 想讀 and 最近新增 fill
+free slots without duplicates; the date strip shows goal, streak and local reading time. A
+suggestion that is already downloaded opens the local file; otherwise the library opens its detail.
+Tools → 閱讀動態 lists the same data and opens any book.
+
+Limits: no PIO/firmware build or device run in this lane; free space comes from the SDK's 20-second
+cached cluster count; sort order for CJK is code point order; the snapshot stores the first EPUB file
+only; dashboard rows are capped at six books.
+
+### Review fixes (2026-12-15)
+
+- **Local reading state is never replaced implicitly.** `BookOrbitLocalState::probe` reports
+  state tied to an EPUB path: `progress.bin`, `stats.bin`, `sync_position.json` and any `bosync_*`
+  entry in the reader cache (with their `.tmp`/`.bak` sidecars), the bookmarks file, and a pending
+  progress upload. Any probe failure, or a cache directory with more than 512 entries, counts as
+  state. Bulk and single downloads decide before any file moves. An older copy with state is kept
+  with its state and reported (需處理); a path whose file is gone but whose state remains may be
+  filled only by bytes proved identical by hash, and then the cache is not cleared.
+- **No loops after I/O failures.** Every checkpoint write is checked; a failed one pauses the run.
+  Index lookups report I/O errors instead of "not found", so an upsert never appends a duplicate.
+  Planning and snapshot refreshes stop at a page cap and on a repeated cursor. A server error moves
+  the book behind the others (at most 3 attempts) instead of stopping the run.
+- **Bounded memory.** Per-book job state uses fallible fixed-capacity arrays (6 KiB at 1,024 books),
+  the planning seen-set is dropped once planning completes, index rebuild finds duplicates through
+  the sidecars on the card, the snapshot drops re-fetched pages with a 256-id window, and ordinal
+  lists are allocated without exceptions. The library frees the job, ordinal lists and dashboard
+  rows when they are idle.
+- **No silent loss of an unfinished batch.** Starting a new batch while one has work asks 取代未完成的
+  下載？ first. Jobs live in two generation slots (`bulk/a/`, `bulk/b/`); a new job is written whole
+  into the slot the commit marker `bulk/active` does not name, and only then is the marker replaced
+  through AtomicFileReplace. That replacement is the single commit point, so a failure or power
+  loss at any step leaves the old or the new job complete, never neither and never a mix. An
+  unreadable marker blocks replacement until the batch is discarded explicitly. The flat layout of
+  earlier builds (files directly in `bulk/`, no marker) still loads, and a switch that the earlier
+  in-place scheme left half done (old cursor removed, `*.new` partly renamed) is finished on boot.
+- **Responsiveness.** A legacy migration or sidecar rebuild shows 正在更新本機書庫索引 (with a count)
+  before it runs. Free space is read once per run while the margin lasts. A dashboard refresh
+  aborted by a key press is retried on the next idle, up to 3 times per session.

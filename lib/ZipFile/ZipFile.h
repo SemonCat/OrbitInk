@@ -1,7 +1,6 @@
 #pragma once
 #include <HalStorage.h>
 
-#include <deque>
 #include <string>
 #include <string_view>
 #include <unordered_map>
@@ -47,6 +46,21 @@ class ZipFile {
   // Cursor for sequential central-dir scanning optimization
   uint32_t lastCentralDirPos = 0;
   bool lastCentralDirPosValid = false;
+  // Last matched entry, so an extract right after a size query for the same name does not scan
+  // the central directory again (CrossPoint #3955). Dropped on close().
+  std::string lastLookupName;
+  FileStatSlim lastLookup = {};
+  bool lastLookupValid = false;
+
+  // One 46-byte central-directory header in a single read (CrossPoint #3955): fills the slim stat
+  // and the variable-length sizes; false on a short read or a non-header signature.
+  struct CentralHeader {
+    FileStatSlim stat;
+    uint16_t nameLen;
+    uint16_t extraLen;
+    uint16_t commentLen;
+  };
+  bool readCentralHeader(CentralHeader& out);
 
   bool loadFileStatSlim(const char* filename, FileStatSlim* fileStat);
   long getDataOffset(const FileStatSlim& fileStat);
@@ -63,9 +77,10 @@ class ZipFile {
   bool loadAllFileStatSlims();
   bool getInflatedFileSize(const char* filename, size_t* size);
   // Batch lookup: scan ZIP central dir once and fill sizes for matching targets.
-  // targets must be sorted by (hash, len). sizes[target.index] receives uncompressedSize.
-  // Returns number of targets matched.
-  int fillUncompressedSizes(std::deque<SizeTarget>& targets, std::deque<uint32_t>& sizes);
+  // targets[0..count) must be sorted by (hash, len); sizes[target.index] receives uncompressedSize
+  // (index < sizeCount). Caller-owned fixed arrays, so a huge spine is looked up in bounded chunks
+  // (CrossPoint #3733) instead of one target per spine item. Returns number of targets matched.
+  int fillUncompressedSizes(const SizeTarget* targets, size_t count, uint32_t* sizes, size_t sizeCount);
   // Due to the memory required to run each of these, it is recommended to not preopen the zip file for multiple
   // These functions will open and close the zip as needed
   uint8_t* readFileToMemory(const char* filename, size_t* size = nullptr, bool trailingNullByte = false);

@@ -190,6 +190,10 @@ class SdCardFont {
     uint32_t* bmpCoverageData = nullptr;
     uint16_t bmpCoveragePageCount = 0;
     bool intervalsAreBmpCoverage = false;
+    // Slot in the process-wide shared lookup-table registry (SdCardFont.cpp), or -1 when this
+    // style owns its table privately. Styles of one file and sizes of one family almost always
+    // cover the same codepoints; on a CJK family each copy is several KB to tens of KB.
+    int8_t sharedTableSlot = -1;
 
     // Persistent kern-class + ligature tables (lazy-loaded on first prewarm).
     // The full kern MATRIX is NOT resident — on Literata-class fonts a single
@@ -324,6 +328,17 @@ class SdCardFont {
   // or sustained underuse.
   void resetStyleMiniData(PerStyle& s);
   void freeStyleAll(PerStyle& s);
+  // Drops this style's reference to its lookup table (fullIntervals/bmpIntervals/bmpCoverageData);
+  // the last reference frees it.
+  static void releaseLookupTable(PerStyle& s);
+
+ public:
+  // Lookup tables currently shared through the registry, and their total references (tests and
+  // heap diagnostics).
+  static uint8_t sharedLookupTableCount();
+  static uint16_t sharedLookupTableReferences();
+
+ private:
   void freeStyleKernLigatureData(PerStyle& s);
   void freeStyleMiniKern(PerStyle& s);
   bool loadStyleKernLigatureData(PerStyle& s);

@@ -16,6 +16,33 @@
 #define SMALL_FONT_ID (-764225639)
 #define MASTHEAD_FONT_ID (-1061439221)
 
+// ORBITINK_EMBEDDED_ZH_TW_FONT images (scripts/embedded_font_build.py) do not link the built-in
+// Noto Serif/Sans italic and bold-italic styles (they resolve to regular/bold). The ids hash the
+// linked styles only -- regular + bold -- so a section cache laid out with real italics is never
+// reused by such an image, nor the other way round.
+#if defined(ORBITINK_EMBEDDED_ZH_TW_FONT) && ORBITINK_EMBEDDED_ZH_TW_FONT
+#undef NOTOSERIF_10_FONT_ID
+#define NOTOSERIF_10_FONT_ID (-1465490535)
+#undef NOTOSERIF_12_FONT_ID
+#define NOTOSERIF_12_FONT_ID (596128144)
+#undef NOTOSERIF_14_FONT_ID
+#define NOTOSERIF_14_FONT_ID (-1378707576)
+#undef NOTOSERIF_16_FONT_ID
+#define NOTOSERIF_16_FONT_ID (394569116)
+#undef NOTOSERIF_18_FONT_ID
+#define NOTOSERIF_18_FONT_ID (-1808018262)
+#undef NOTOSANS_10_FONT_ID
+#define NOTOSANS_10_FONT_ID (1846113861)
+#undef NOTOSANS_12_FONT_ID
+#define NOTOSANS_12_FONT_ID (-921708425)
+#undef NOTOSANS_14_FONT_ID
+#define NOTOSANS_14_FONT_ID (-1762599091)
+#undef NOTOSANS_16_FONT_ID
+#define NOTOSANS_16_FONT_ID (1009518924)
+#undef NOTOSANS_18_FONT_ID
+#define NOTOSANS_18_FONT_ID (29318789)
+#endif
+
 // Font ID 0 is reserved as the "not found" sentinel.
 // Guard against any hash accidentally producing 0.
 static_assert(NOTOSERIF_10_FONT_ID != 0, "Font ID collision with sentinel");

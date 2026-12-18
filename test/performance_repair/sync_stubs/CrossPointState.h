@@ -6,6 +6,7 @@ struct HostState {
   std::string bookOrbitResetPath, bookOrbitResetDocument;
   uint64_t bookOrbitResetTimestamp = 0;
   bool bookOrbitResetAcknowledged = false;
+  std::string bookOrbitResetOwner;
   bool saveWorks = true;
   bool saveToFile() { return saveWorks; }
 };

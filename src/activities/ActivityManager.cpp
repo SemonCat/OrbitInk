@@ -1,5 +1,8 @@
 #include "ActivityManager.h"
 
+#include "ScreenChangeGate.h"
+#include "BlePageTurnerHost.h"
+
 #include <FontCacheManager.h>
 #include <HalPowerManager.h>
 #include <I18n.h>
@@ -79,7 +82,9 @@ void ActivityManager::renderTaskLoop() {
 }
 
 void ActivityManager::loop() {
-  if (currentActivity) {
+  // A change already scheduled (waiting for the radio, ScreenChangeGate.h) is not overtaken by the
+  // outgoing screen: it has released its book and must not act on it (CrossPoint #4533).
+  if (currentActivity && pendingAction == PendingAction::None) {
     if (!currentActivity->isHomeActivity() && mappedInput.wasHomeGesture()) {
       if (currentActivity->handleHomeGesture()) {
         return;
@@ -93,6 +98,34 @@ void ActivityManager::loop() {
   }
 
   while (pendingAction != PendingAction::None) {
+    // A change that will start Wi-Fi for a sync waits, bounded, for the page turner's radio to stop
+    // instead of letting that sync give up. The stop is requested once (non-blocking, Wi-Fi hold
+    // set); pageturner::tick() finishes it on the following passes.
+    if (pendingAction == PendingAction::Replace || pendingAction == PendingAction::Push) {
+      screenchange::Inputs gate;
+      // Only a sync that would actually start Wi-Fi (saved network, account, battery) is waited for.
+      gate.carriesSync = ((pendingAction == PendingAction::Replace && syncOnReaderExit) || !pendingReaderSyncPath.empty()) &&
+                         ProgressSyncNetwork::available();
+      gate.forSleep = pendingForSleep;
+      gate.radioBusy = pageturner::holdsCpu();
+      gate.waiting = screenChangeWaiting;
+      gate.waitedMs = screenChangeWaiting ? static_cast<uint32_t>(millis() - screenChangeWaitSinceMs) : 0;
+      if (screenchange::decide(gate) == screenchange::Step::Wait) {
+        if (!screenChangeWaiting) {
+          screenChangeWaiting = true;
+          screenChangeWaitSinceMs = millis();
+          pageturner::prepareForWifiAsync();
+          LOG_DBG("ACT", "Screen change waits for the page turner radio to stop");
+        }
+        break;  // keep the change pending; renders requested this pass still go out below
+      }
+    }
+    if (screenChangeWaiting) {
+      LOG_DBG("ACT", "Screen change resumes after %lu ms", static_cast<unsigned long>(millis() - screenChangeWaitSinceMs));
+    }
+    screenChangeWaiting = false;
+    const bool changeForSleep = pendingForSleep;
+    pendingForSleep = false;
     if (pendingAction == PendingAction::Pop) {
       RenderLock lock;
 
@@ -142,7 +175,8 @@ void ActivityManager::loop() {
     } else if (pendingActivity) {
       // Current activity has requested a new activity to be launched
       RenderLock lock;
-      const bool runCloseSync = pendingAction == PendingAction::Replace && syncOnReaderExit;
+      // A sleep that overtook a waiting close never runs that close sync here: sleep has its own.
+      const bool runCloseSync = pendingAction == PendingAction::Replace && syncOnReaderExit && !changeForSleep;
       syncOnReaderExit = false;
 
       if (pendingAction == PendingAction::Replace) {
@@ -302,8 +336,15 @@ void ActivityManager::goToReader(std::string path, const bool allowFastInitialRe
                                                    skipInitialRender && !appliedDeferred));
 }
 
+void ActivityManager::syncBeforeEnteringReader(const std::string& path) {
+  if (path.empty() || !pendingActivity || !pendingActivity->isReaderActivity()) return;
+  pendingReaderSyncPath = path;  // consumed in loop() after the old activity's onExit()
+}
+
 void ActivityManager::goToSleep(const SleepScreenPolicy& policy) {
+  pendingForSleep = true;
   replaceActivity(std::make_unique<SleepActivity>(renderer, mappedInput, policy));
+  if (pendingAction == PendingAction::None) pendingForSleep = false;  // launched at once
   loop();  // Important: sleep screen must be rendered immediately, the caller will go to sleep right after this returns
 }
 
@@ -314,6 +355,14 @@ void ActivityManager::goToFullScreenMessage(std::string message, EpdFontFamily::
 }
 
 void ActivityManager::goHome(HomeMenuItem initialMenuItem) {
+#if defined(ORBITINK_TARGET_X4C) && ORBITINK_TARGET_X4C
+  if (recoveryLocked) {
+    LOG_INF("ACT", "Recovery: no Home, restarting");
+    delay(50);
+    ESP.restart();
+    return;
+  }
+#endif
   syncOnReaderExit = isReaderActivity();
   if (initialMenuItem == HomeMenuItem::NONE && currentActivity) {
     const auto& activityName = currentActivity->name;
@@ -339,11 +388,12 @@ void ActivityManager::goHome(HomeMenuItem initialMenuItem) {
   replaceActivity(std::make_unique<HomeActivity>(renderer, mappedInput, initialMenuItem));
 }
 
-void ActivityManager::goToBookOrbitLibrary(const bool search) {
+void ActivityManager::goToBookOrbitLibrary(const bool search, const std::string& bookId) {
   replaceActivity(
       std::make_unique<BookOrbitCatalogBrowserActivity>(renderer, mappedInput,
                                                         search ? BookOrbitCatalogBrowserActivity::EntryMode::HomeSearch
-                                                               : BookOrbitCatalogBrowserActivity::EntryMode::Home));
+                                                               : BookOrbitCatalogBrowserActivity::EntryMode::Home,
+                                                        bookId));
 }
 void ActivityManager::goToCrashReport() { replaceActivity(std::make_unique<CrashActivity>(renderer, mappedInput)); }
 
@@ -397,6 +447,23 @@ bool ActivityManager::isReaderActivity() const {
   return std::any_of(stackActivities.begin(), stackActivities.end(),
                      [](const auto& activity) { return activity->isReaderActivity(); }) ||
          (currentActivity && currentActivity->isReaderActivity());
+}
+
+bool ActivityManager::isForegroundReader() const { return currentActivity && currentActivity->isReaderActivity(); }
+
+uint32_t ActivityManager::readerVisit() {
+  const Activity* front = isForegroundReader() ? currentActivity.get() : nullptr;
+  if (front != lastVisitActivity) {
+    lastVisitActivity = front;
+    if (front) ++readerVisitCounter;
+  }
+  return readerVisitCounter;
+}
+
+bool ActivityManager::readerPageShown() const { return isForegroundReader() && currentActivity->remotePageShown(); }
+
+bool ActivityManager::readerBuildingLayout() const {
+  return isForegroundReader() && currentActivity->remoteBuildingLayout();
 }
 
 bool ActivityManager::handleForcedRefresh() { return currentActivity && currentActivity->handleForcedRefresh(); }

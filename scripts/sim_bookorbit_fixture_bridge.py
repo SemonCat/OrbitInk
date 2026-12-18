@@ -39,6 +39,28 @@ State "faults" (set by the smoke script between runs):
   {"offline_requests": 3}    the next 3 requests (any route) fail at the transport, then the
                              fault clears itself -- a network outage spanning several sync windows
   {"delay_ms": 1500}         every answer is delayed (loading screens become observable)
+  {"manifest_status": 404}   GET /plugin/catalog/manifest answers this status (an older server)
+  {"dashboard_status": 503}  GET /plugin/catalog/dashboard answers this status
+  {"section_status": 503}    GET /plugin/catalog/dashboard/sections/<type> answers this status
+
+Phase 2 routes (nonproduction models of BookOrbit 3.11 packages/types/src/koreader.ts, the
+KoreaderCatalogManifestPage / KoreaderCatalogDashboardResponse / ...DashboardSectionResponse
+shapes; no server code is copied):
+  /plugin/catalog/manifest   keyset pages by ascending book id, EPUB files only, an opaque cursor
+                             bound to the filter ("fixture-m1:<filter digest>:<last id>"); a cursor
+                             of another contract answers restartRequired=true from the start.
+                             catalog.json "contentVersions": {"<fileId>": "..."} overrides a file's
+                             contentVersion (default "2026-01-01T00:00:00.000Z"), and
+                             "manifestVersion" overrides the snapshot version.
+  /plugin/catalog/dashboard  continueReading (reading/on_hold books), totalBooks, readingGoal and
+                             readingStreak from catalog.json "dashboard" (defaults below); every
+                             other 3.11 key is present with an empty value (highlightOfTheDay null).
+  /plugin/catalog/dashboard/sections/<type>
+                             up-next-in-series, recently-added, want-to-read, random; any other
+                             type is a 400 like the server's enum pipe.
+catalog.json "capabilities": the /plugin/version capability list (default: none). The manifest
+answers only with "catalogBulkManifest" and the dashboard routes only with
+"catalogDashboardSections"; without them both are 404, like a server predating them.
 
 Page-stats responses follow BookOrbit's contract (results[{hash, accepted, duplicates}],
 unmatched[]); dedup key (deviceId, hash, page, startTime) mirrors the server's documented
@@ -54,6 +76,7 @@ from pathlib import Path
 from urllib.parse import urlsplit, parse_qs, unquote
 
 PREFIX = "/api/v1/koreader"
+SECTION_TYPES = ("random", "recently-added", "want-to-read", "up-next-in-series")
 
 
 def partial_md5(path: Path) -> str:
@@ -179,10 +202,135 @@ def main() -> int:
             return None, False
         return (int(raw), False) if raw.isdigit() and int(raw) > 0 else (None, True)
 
+    effective_status = lambda b: state.get("statuses", {}).get(str(b["id"])) or b.get("readStatus")
+
+    def manifest_page():
+        size_raw = (query.get("size") or ["20"])[0]
+        if not size_raw.isdigit() or not 1 <= int(size_raw) <= 200:
+            return bad_request("size must not be greater than 200")
+        size = int(size_raw)
+        filt = {k: (query.get(k) or [""])[0] for k in
+                ("format", "ids", "q", "readStatus", "author", "seriesId", "libraryId", "collectionId")}
+        digest = hashlib.sha256(json.dumps(filt, sort_keys=True).encode()).hexdigest()[:12]
+        cursor = (query.get("cursor") or [""])[0]
+        after, restart = 0, False
+        if cursor:
+            parts = cursor.split(":")
+            if len(parts) == 3 and parts[0] == "fixture-m1" and parts[1] == digest and parts[2].isdigit():
+                after = int(parts[2])
+            else:
+                restart = True  # minted under another contract or filter: start again
+        selected = [b for b in catalog.get("books", []) if any(f.get("format", "epub") == "epub" for f in b.get("files", []))]
+        if filt["ids"]:
+            wanted = {i for i in filt["ids"].split(",") if i}
+            selected = [b for b in selected if str(b["id"]) in wanted]
+        if filt["q"]:
+            q = filt["q"].strip().lower()
+            selected = [b for b in selected if q in b["title"].lower() or q in (b.get("seriesName") or "").lower()
+                        or any(q in a.lower() for a in b.get("authors", []))]
+        if filt["author"]:
+            selected = [b for b in selected if filt["author"] in b.get("authors", [])]
+        for key in ("seriesId", "libraryId"):
+            if filt[key]:
+                selected = [b for b in selected if str(b.get(key)) == filt[key]]
+        if filt["collectionId"]:
+            selected = [b for b in selected if int(filt["collectionId"]) in b.get("collectionIds", [])]
+        if filt["readStatus"] == "unread":
+            selected = [b for b in selected if effective_status(b) not in reading_bucket + finished_bucket]
+        elif filt["readStatus"] == "reading":
+            selected = [b for b in selected if effective_status(b) in reading_bucket]
+        elif filt["readStatus"] == "finished":
+            selected = [b for b in selected if effective_status(b) in finished_bucket]
+        selected.sort(key=lambda b: int(b["id"]))
+        rest = [b for b in selected if int(b["id"]) > after]
+        chunk, has_next = rest[:size], len(rest) > size
+        versions = catalog.get("contentVersions", {})
+        items = []
+        for b in chunk:
+            files = []
+            for f in b.get("files", []):
+                if f.get("format", "epub") != "epub":
+                    continue
+                e = file_entry(f)
+                e.update({"contentVersion": versions.get(str(f["id"]), "2026-01-01T00:00:00.000Z"),
+                          "requestedVariant": "original", "sourceMediaOverlayAvailable": False,
+                          "narrationPlaybackAvailable": False, "delivery": None,
+                          "devicePath": f"BookOrbit/{b['title']}.epub"})
+                e.pop("role", None)
+                e.pop("durationSeconds", None)
+                files.append(e)
+            items.append({"id": b["id"], "title": b["title"], "authors": b.get("authors", []),
+                          "seriesName": b.get("seriesName"), "seriesIndex": b.get("seriesIndex"),
+                          "formats": ["epub"], "files": files})
+        next_cursor = f"fixture-m1:{digest}:{chunk[-1]['id']}" if has_next and chunk else None
+        entry["manifest"] = {"items": len(items), "after": after, "restart": restart}
+        return finish(200, {"items": items, "hasNext": has_next, "nextCursor": next_cursor,
+                            "manifestVersion": catalog.get("manifestVersion", "fixture-snapshot-1"),
+                            "restartRequired": restart})
+
+    def section_books(kind):
+        all_books = catalog.get("books", [])
+        if kind == "recently-added":
+            picked = sorted(all_books, key=lambda b: b.get("addedAt", ""), reverse=True)
+        elif kind == "want-to-read":
+            picked = [b for b in all_books if effective_status(b) == "want_to_read"]
+        elif kind == "up-next-in-series":
+            picked = []
+            for sid in sorted({b["seriesId"] for b in all_books if b.get("seriesId")}):
+                members = sorted([b for b in all_books if b.get("seriesId") == sid], key=lambda b: b.get("seriesIndex") or 0)
+                started = [i for i, b in enumerate(members) if effective_status(b) in reading_bucket + finished_bucket]
+                if started and started[-1] + 1 < len(members):
+                    picked.append(members[started[-1] + 1])
+        else:  # random: deterministic for screenshots
+            picked = sorted(all_books, key=lambda b: hashlib.sha256(str(b["id"]).encode()).hexdigest())
+        return [list_item(b) for b in picked[:12]]
+
+    def dashboard():
+        board = catalog.get("dashboard", {})
+        reading = [b for b in catalog.get("books", []) if effective_status(b) in ("reading", "on_hold")]
+        kind = (query.get("section") or [""])[0]
+        out = {"generatedAt": "2026-12-15T08:00:00.000Z", "username": "fixture", "displayName": "Fixture",
+               "totalBooks": len(catalog.get("books", [])),
+               "browseCounts": {"inProgress": len(reading), "libraries": len(catalog.get("libraries", [])),
+                                "authors": 0, "series": 0, "collections": 0, "smartScopes": 0},
+               "sections": catalog.get("root", []),
+               "continueReading": [list_item(b) for b in reading[:12]],
+               "discover": [] if kind else [list_item(b) for b in catalog.get("books", [])[:4]],
+               "readingGoal": board.get("readingGoal", {"goalBooks": 24, "completedBooks": 7, "year": 2026}),
+               "readingStreak": board.get("readingStreak", {"currentStreak": 5, "longestStreak": 12,
+                                                            "lastSevenDays": [True, False, True, True, True, True, True]}),
+               "highlightOfTheDay": None, "readingYear": {"startDate": "2026-01-01", "minutes": [0] * 7},
+               "yearAgo": None, "finishedThisYear": [], "achievements": None}
+        if kind in SECTION_TYPES:
+            out["section"] = {"type": kind, "smartScopeId": None, "books": section_books(kind)}
+        return finish(200, out)
+
     if method == "GET" and route == "/users/auth":
         return finish(200, {"authorized": "OK"})
     if method == "GET" and route == "/plugin/version":
-        return finish(200, {"pluginVersion": "fixture", "serverVersion": "fixture", "capabilities": []})
+        return finish(200, {"pluginVersion": "fixture", "serverVersion": "fixture",
+                            "capabilities": catalog.get("capabilities", [])})
+    caps = catalog.get("capabilities", [])
+    # An older server (no capability declared) has none of these routes: 404, as before.
+    if route.startswith("/plugin/catalog/manifest") and "catalogBulkManifest" not in caps:
+        return finish(404, {"message": "Cannot GET", "error": "Not Found", "statusCode": 404})
+    if route.startswith("/plugin/catalog/dashboard") and "catalogDashboardSections" not in caps:
+        return finish(404, {"message": "Cannot GET", "error": "Not Found", "statusCode": 404})
+    if method == "GET" and route == "/plugin/catalog/manifest":
+        if faults.get("manifest_status"):
+            return finish(int(faults["manifest_status"]), {"error": "fixture manifest fault"})
+        return manifest_page()
+    if method == "GET" and route == "/plugin/catalog/dashboard":
+        if faults.get("dashboard_status"):
+            return finish(int(faults["dashboard_status"]), {"error": "fixture dashboard fault"})
+        return dashboard()
+    if method == "GET" and route.startswith("/plugin/catalog/dashboard/sections/"):
+        if faults.get("section_status"):
+            return finish(int(faults["section_status"]), {"error": "fixture section fault"})
+        kind = route.rsplit("/", 1)[1]
+        if kind not in SECTION_TYPES:
+            return bad_request("Validation failed (enum string is expected)")
+        return finish(200, {"section": {"type": kind, "smartScopeId": None, "books": section_books(kind)}})
     if method == "GET" and route == "/plugin/catalog/root":
         return finish(200, {"sections": catalog.get("root", [])})
     if method == "GET" and route.startswith("/plugin/catalog/books/") and route.endswith("/thumbnail"):

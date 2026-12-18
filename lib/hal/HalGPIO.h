@@ -55,9 +55,17 @@ class HalGPIO {
  public:
   HalGPIO() = default;
 
-  // Inline device type helpers for cleaner downstream checks
+  // Inline device type helpers for cleaner downstream checks.
+  // X4C build: the X3 is not a possible runtime device, so every X3-only path (BQ27220 gauge
+  // reads/writes, low-battery guard, capacity loader, timer re-arm) folds away at compile time.
+#if defined(ORBITINK_TARGET_X4C) && ORBITINK_TARGET_X4C
+  static constexpr bool deviceIsX3() { return false; }
+  static constexpr bool deviceIsX4() { return false; }
+#else
   inline bool deviceIsX3() const { return _deviceType == DeviceType::X3; }
   inline bool deviceIsX4() const { return _deviceType == DeviceType::X4; }
+#endif
+  // App code uses src/util/DeviceTarget.h (the simulator's HalGPIO has none of the X4C members).
   bool isXteinkDevice() const;
 
   // Start button GPIO and setup SPI for screen and SD card

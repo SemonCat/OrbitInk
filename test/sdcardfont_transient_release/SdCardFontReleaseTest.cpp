@@ -45,6 +45,8 @@
 // Fail only the tiny fixture's bitmap sizes; all other real allocations run normally.
 static size_t rejectBitmapAtLeast = 0;
 static size_t largestNothrowArray = 0;
+// Every nothrow array allocation request, counted to prove a shared lookup table is not copied.
+static size_t nothrowArrayAllocations = 0;
 // Fail every nothrow array allocation of exactly this size (0 = off).
 static size_t rejectNothrowExactly = 0;
 
@@ -76,6 +78,7 @@ void* operator new[](std::size_t size, const std::nothrow_t&) noexcept {
   if (rejectNothrowExactly && size == rejectNothrowExactly) return nullptr;
   if (trackNothrow && size == watchNothrowSize && liveBytesAtWatch == SIZE_MAX) liveBytesAtWatch = trackedLiveBytes;
   largestNothrowArray = std::max(largestNothrowArray, size);
+  nothrowArrayAllocations++;
   void* ptr = nullptr;
   try {
     ptr = ::operator new[](size);
@@ -1433,4 +1436,99 @@ TEST(SdCardFontLoad, IntervalChunkAllocationFailureFallsBackToRecordReads) {
       ASSERT_EQ(font.measureAdvance(cp, 0), expectedSparseAdvance(cps, cp)) << "cp=0x" << std::hex << cp;
     }
   }
+}
+
+
+// --- Shared lookup tables (CrossPoint #4145 adapted to the three resident forms) ---------------
+
+namespace {
+std::vector<uint32_t> sparseCjk(const uint32_t first, const uint32_t count) {
+  // Every other codepoint: one interval each, so the compact table (6 B each) passes the 4 KiB
+  // limit and the font takes the BMP coverage index form, as the packaged zh-TW fonts do.
+  std::vector<uint32_t> cps;
+  for (uint32_t i = 0; i < count; ++i) cps.push_back(first + i * 2);
+  return cps;
+}
+size_t allocationsForLoad(SdCardFont& font, const char* path) {
+  const size_t before = nothrowArrayAllocations;
+  EXPECT_TRUE(font.load(path));
+  return nothrowArrayAllocations - before;
+}
+}  // namespace
+
+TEST(SdCardFontSharedTables, IdenticalCoverageSharesOneCompactTableAcrossFonts) {
+  HalStorage::resetTestFiles();
+  HalStorage::registerTestFile("/a.cpfont", buildCpfont({0x4E00, 0x4E01, 0x4E03, 0x4E05}));
+  HalStorage::registerTestFile("/b.cpfont", buildCpfont({0x4E00, 0x4E01, 0x4E03, 0x4E05}));
+  const uint8_t tablesBefore = SdCardFont::sharedLookupTableCount();
+  auto first = std::make_unique<SdCardFont>();
+  const size_t firstLoad = allocationsForLoad(*first, "/a.cpfont");
+  SdCardFont second;
+  const size_t secondLoad = allocationsForLoad(second, "/b.cpfont");
+  // Neither the table nor the chunk buffer of the pass that would read it again is allocated.
+  EXPECT_EQ(firstLoad - 2, secondLoad);
+  EXPECT_EQ(SdCardFont::sharedLookupTableCount(), tablesBefore + 1);
+
+  // The table outlives the font that read it while another font still uses it.
+  first.reset();
+  EXPECT_EQ(SdCardFont::sharedLookupTableCount(), tablesBefore + 1);
+  EXPECT_TRUE(second.getEpdFont()->hasCodepoint(0x4E03));
+  EXPECT_TRUE(second.getEpdFont()->hasCodepoint(0xFFFD));
+  EXPECT_FALSE(second.getEpdFont()->hasCodepoint(0x4E02));
+}
+
+TEST(SdCardFontSharedTables, CoverageIndexFormIsSharedAndFreedWithTheLastFont) {
+  HalStorage::resetTestFiles();
+  HalStorage::registerTestFile("/r.cpfont", buildCpfont(sparseCjk(0x4E00, 800)));
+  HalStorage::registerTestFile("/u.cpfont", buildCpfont(sparseCjk(0x4E00, 800)));
+  const uint8_t tablesBefore = SdCardFont::sharedLookupTableCount();
+  const uint16_t refsBefore = SdCardFont::sharedLookupTableReferences();
+  {
+    SdCardFont reader;
+    SdCardFont ui;
+    const size_t readerLoad = allocationsForLoad(reader, "/r.cpfont");
+    const size_t uiLoad = allocationsForLoad(ui, "/u.cpfont");
+    EXPECT_EQ(readerLoad - 2, uiLoad);  // the coverage index and its build pass's chunk buffer
+    EXPECT_EQ(SdCardFont::sharedLookupTableCount(), tablesBefore + 1);
+    EXPECT_EQ(SdCardFont::sharedLookupTableReferences(), refsBefore + 2);
+    for (uint32_t i = 0; i < 800; i += 97) {
+      EXPECT_TRUE(ui.getEpdFont()->hasCodepoint(0x4E00 + i * 2));
+      EXPECT_FALSE(ui.getEpdFont()->hasCodepoint(0x4E01 + i * 2));
+    }
+  }
+  EXPECT_EQ(SdCardFont::sharedLookupTableCount(), tablesBefore);
+  EXPECT_EQ(SdCardFont::sharedLookupTableReferences(), refsBefore);
+}
+
+TEST(SdCardFontSharedTables, DifferentCoverageIsNeverAliased) {
+  HalStorage::resetTestFiles();
+  // Same interval and glyph counts, one codepoint moved: only the digest tells them apart.
+  HalStorage::registerTestFile("/x.cpfont", buildCpfont({0x4E00, 0x4E02, 0x4E04}));
+  HalStorage::registerTestFile("/y.cpfont", buildCpfont({0x4E00, 0x4E02, 0x4E06}));
+  SdCardFont x;
+  SdCardFont y;
+  const size_t xLoad = allocationsForLoad(x, "/x.cpfont");
+  const size_t yLoad = allocationsForLoad(y, "/y.cpfont");
+  EXPECT_EQ(xLoad, yLoad);
+  EXPECT_TRUE(x.getEpdFont()->hasCodepoint(0x4E04));
+  EXPECT_FALSE(x.getEpdFont()->hasCodepoint(0x4E06));
+  EXPECT_TRUE(y.getEpdFont()->hasCodepoint(0x4E06));
+  EXPECT_FALSE(y.getEpdFont()->hasCodepoint(0x4E04));
+}
+
+TEST(SdCardFontSharedTables, AFullRegistryKeepsNewTablesPrivateAndCorrect) {
+  HalStorage::resetTestFiles();
+  std::vector<std::unique_ptr<SdCardFont>> fonts;
+  for (uint32_t i = 0; i < 20; ++i) {
+    const std::string path = "/f" + std::to_string(i) + ".cpfont";
+    HalStorage::registerTestFile(path, buildCpfont({0x5000 + i * 4, 0x5001 + i * 4}));
+    fonts.push_back(std::make_unique<SdCardFont>());
+    ASSERT_TRUE(fonts.back()->load(path.c_str()));
+  }
+  EXPECT_LE(SdCardFont::sharedLookupTableCount(), 8);
+  for (uint32_t i = 0; i < 20; ++i) {
+    EXPECT_TRUE(fonts[i]->getEpdFont()->hasCodepoint(0x5001 + i * 4));
+    EXPECT_FALSE(fonts[i]->getEpdFont()->hasCodepoint(0x5002 + i * 4));
+  }
+  fonts.clear();
 }

@@ -102,6 +102,10 @@ class WifiSelectionActivity final : public Activity {
   void renderConnectionFailed(const Rect* screen, const ThemeMetrics* metrics) const;
   void renderForgetPrompt(const Rect* screen, const ThemeMetrics* metrics) const;
 
+  // Bluetooth radio did not stop: Wi-Fi stays off, shown as a failure the user dismisses.
+
+  void refuseWifiWhileBluetoothStops();
+
   void startWifiScan(bool autoScan = false);
   void processWifiScanResults();
   void appendHiddenNetworkEntry();

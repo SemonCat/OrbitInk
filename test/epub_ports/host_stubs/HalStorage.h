@@ -23,19 +23,36 @@ constexpr oflag_t O_WRITE = 0x02;
 constexpr oflag_t O_CREAT = 0x04;
 constexpr oflag_t O_TRUNC = 0x08;
 
+// Production lib/hal/HalStorage.cpp: a HalFile holds an Impl only once HalStorage handed one out
+// (open(), openFileForRead/Write() -- also when that open FAILED -- and openNextFile()); a
+// default-constructed or moved-from HalFile has none, and every method except isOpen()/operator
+// bool asserts impl != nullptr. hasImpl_ mirrors that, and each call the device would assert on is
+// counted (HalStorage::unopenedHandleCalls()) instead of aborting the whole suite.
 class HalFile : public Print {
  public:
   HalFile() = default;
-  HalFile(HalFile&&) noexcept = default;
-  HalFile& operator=(HalFile&&) noexcept = default;
+  HalFile(HalFile&& other) noexcept { *this = std::move(other); }
+  HalFile& operator=(HalFile&& other) noexcept {
+    if (this != &other) {
+      backing_ = std::move(other.backing_);
+      position_ = std::exchange(other.position_, 0);
+      writable_ = std::exchange(other.writable_, false);
+      child_ = std::exchange(other.child_, 0);
+      hasImpl_ = std::exchange(other.hasImpl_, false);
+    }
+    return *this;
+  }
   HalFile(const HalFile&) = delete;
   HalFile& operator=(const HalFile&) = delete;
+
+  static inline size_t unopenedCalls_ = 0;
 
   explicit operator bool() const { return backing_ != nullptr; }
   bool isDirectory() const { return backing_ && backing_->directory; }
   void rewindDirectory() { child_ = 0; }
   HalFile openNextFile() {
-    if (!backing_ || child_ >= backing_->children.size()) return {};
+    countUnopened();
+    if (!backing_ || child_ >= backing_->children.size()) return HalFile(nullptr, false);  // Impl, not open
     return HalFile(backing_->children[child_++], false);
   }
   bool getName(char* out, size_t size) const {
@@ -48,22 +65,24 @@ class HalFile : public Print {
   }
   bool getModifyTime(uint16_t& date, uint16_t& time) const { date = time = 0; return false; }
 
-  size_t fileSize() const { return backing_ ? backing_->bytes.size() : 0; }
+  size_t fileSize() const { countUnopened(); return bytes(); }
   size_t size() const { return fileSize(); }
   bool isOpen() const { return backing_ != nullptr; }
-  int available() const { return size() - position_; }
-  bool flush() { return true; }
+  int available() const { countUnopened(); return bytes() - position_; }
+  bool flush() { countUnopened(); return true; }
   bool seekCur(int offset) { return seekSet(position_ + offset); }
-  size_t position() const { return position_; }
+  size_t position() const { countUnopened(); return position_; }
 
   bool seek(size_t offset) { return seekSet(offset); }
   bool seekSet(size_t offset) {
+    countUnopened();
     if (!backing_ || backing_->failSeek || offset > backing_->bytes.size()) return false;
     position_ = offset;
     return true;
   }
 
   int read(void* destination, size_t count) {
+    countUnopened();
     if (!backing_) return -1;
     if (position_ >= backing_->failReadAt) return -1;
     const size_t available = backing_->bytes.size() > position_ ? backing_->bytes.size() - position_ : 0;
@@ -76,6 +95,7 @@ class HalFile : public Print {
   }
 
   int read() {
+    countUnopened();
     if (!backing_) return -1;
     if (position_ >= backing_->failReadAt || position_ >= backing_->bytes.size()) return -1;
     const int value = backing_->bytes[position_++];
@@ -84,6 +104,7 @@ class HalFile : public Print {
   }
 
   size_t write(const void* source, size_t count) {
+    countUnopened();
     if (!backing_ || !writable_) return 0;
     if (position_ >= backing_->failWriteAt) return 0;
     size_t amount = count;
@@ -98,6 +119,7 @@ class HalFile : public Print {
   size_t write(uint8_t byte) override { return write(&byte, sizeof(byte)); }
 
   bool close() {
+    countUnopened();
     const bool ok = !backing_ || !backing_->failClose;
     backing_.reset();
     position_ = 0;
@@ -120,13 +142,20 @@ class HalFile : public Print {
 
   friend class HalStorage;
 
+  // Every HalFile HalStorage hands out has an Impl, open or not (a null backing = a failed open).
   explicit HalFile(std::shared_ptr<Backing> backing, bool writable)
-      : backing_(std::move(backing)), writable_(writable) {}
+      : backing_(std::move(backing)), writable_(writable), hasImpl_(true) {}
+
+  size_t bytes() const { return backing_ ? backing_->bytes.size() : 0; }
+  void countUnopened() const {
+    if (!hasImpl_) ++unopenedCalls_;
+  }
 
   std::shared_ptr<Backing> backing_;
   size_t position_ = 0;
   bool writable_ = false;
   size_t child_ = 0;
+  bool hasImpl_ = false;
 };
 
 class HalStorage {
@@ -153,7 +182,10 @@ class HalStorage {
     const std::string key = path ? path : "";
     readOpenAttempts_[key]++;
     const auto it = files_.find(key);
-    if (it == files_.end()) return false;
+    if (it == files_.end()) {
+      file = HalFile(nullptr, false);  // production replaces the handle even when the open fails
+      return false;
+    }
     file = HalFile(it->second, false);
     return true;
   }
@@ -165,7 +197,10 @@ class HalStorage {
   bool openFileForWrite(const char* /*moduleName*/, const char* path, HalFile& file) {
     const std::string key = path ? path : "";
     writeOpenAttempts_[key]++;
-    if (writeOpenFailures_.find(key) != writeOpenFailures_.end()) return false;
+    if (writeOpenFailures_.find(key) != writeOpenFailures_.end()) {
+      file = HalFile(nullptr, false);  // production replaces the handle even when the open fails
+      return false;
+    }
     auto backing = std::make_shared<HalFile::Backing>();
     if (const auto it = writeFailureOffsets_.find(key); it != writeFailureOffsets_.end()) {
       backing->failWriteAt = it->second;
@@ -212,7 +247,12 @@ class HalStorage {
     storage.writeFailureOffsets_.clear();
     storage.closeFailures_.clear();
     storage.mkdirCalls_ = storage.removeDirCalls_ = 0;
+    HalFile::unopenedCalls_ = 0;
   }
+
+  // Calls on a HalFile that never received an Impl -- each one an assert(impl != nullptr) abort on
+  // the device (lib/hal/HalStorage.cpp).
+  static size_t unopenedHandleCalls() { return HalFile::unopenedCalls_; }
 
   static void registerTestFile(const std::string& path, std::vector<uint8_t> bytes) {
     auto& storage = getInstance();

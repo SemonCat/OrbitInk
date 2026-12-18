@@ -14,6 +14,8 @@
 // The built-in Noto Serif / Noto Sans families are compiled in at exactly these
 // point sizes (see the global font objects in main.cpp).
 inline constexpr uint8_t BUILTIN_READER_POINT_SIZES[] = {10, 12, 14, 16, 18};
+// Sizes a vector (TTF/OTF/TTC) family offers on the X4C; 28 is the zh-TW profile's reader size.
+inline constexpr uint8_t VECTOR_READER_POINT_SIZES[] = {10, 12, 14, 16, 18, 20, 22, 24, 26, 28, 30, 32, 36};
 
 #if CROSSFADE_CUSTOM_ZH_TW
 // The custom package keeps a 14pt file for the CJK UI fallback, but that

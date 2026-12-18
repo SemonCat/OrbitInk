@@ -15,9 +15,18 @@
 // Caller is responsible for ensuring (outX, outY) are within screen bounds.
 // ImageBlock::render() already validates this before entering the pixel loop,
 // and the JPEG/PNG callbacks pre-clamp destination ranges to screen bounds.
+// True when a 2-bit image pixel (0 black .. 3 white) inks black in the 1-bit dither at (x, y).
+inline bool bwDitherInk(const uint8_t pixelValue, const int x, const int y) {
+  static constexpr uint8_t BAYER[4] = {0, 2, 3, 1};
+  const uint8_t threshold = BAYER[((y & 1) << 1) | (x & 1)];
+  return pixelValue == 0 || (pixelValue == 1 && threshold < 3) || (pixelValue == 2 && threshold < 1);
+}
+
 struct DirectPixelWriter {
   uint8_t* fb;
   GfxRenderer::RenderMode mode;
+  // Images on a B/W-only page (IMAGES_DISPLAY_BW): ordered dither in BW, nothing in the gray planes.
+  bool ditherBw = false;
   uint16_t displayWidthBytes;  // Runtime framebuffer stride (X4: 100, X3: 99)
   // Active write target: for tiled grayscale, fb is the band scratch, originY is
   // the band's top physical row, and clipRows is the band height. Off-band
@@ -35,12 +44,14 @@ struct DirectPixelWriter {
 
   // Row-precomputed: the Y-dependent portion of the physical coords
   int rowPhyXBase, rowPhyYBase;
+  int rowLogicalY = 0;
 
   void init(GfxRenderer& renderer) {
     fb = renderer.getWriteTarget();
     originY = renderer.getWriteOriginY();
     clipRows = renderer.getWriteRows();
     mode = renderer.getRenderMode();
+    ditherBw = renderer.imagesDitheredInBw();
     displayWidthBytes = renderer.getDisplayWidthBytes();
 
     const int phyW = renderer.getDisplayWidth();
@@ -98,6 +109,7 @@ struct DirectPixelWriter {
   // Call once per row before the column loop.
   // Pre-computes the Y-dependent portion so writePixel() only needs the X part.
   inline void beginRow(int logicalY) {
+    rowLogicalY = logicalY;
     rowPhyXBase = phyXBase + logicalY * phyXStepY;
     rowPhyYBase = phyYBase + logicalY * phyYStepY;
   }
@@ -168,14 +180,22 @@ struct DirectPixelWriter {
     bool state;
     switch (mode) {
       case GfxRenderer::BW:
-        draw = writeWhiteInBw || pixelValue < 3;
-        state = pixelValue < 3;
+        if (ditherBw) {
+          // 2x2 ordered (Bayer 0 2 / 3 1) cell over the 2-bit value: dark gray inks 3 of 4
+          // pixels, light gray 1 of 4, so tone survives without a grayscale waveform.
+          state = bwDitherInk(pixelValue, logicalX, rowLogicalY);
+        } else {
+          state = pixelValue < 3;
+        }
+        draw = writeWhiteInBw || state;
         break;
       case GfxRenderer::GRAYSCALE_MSB:
+        if (ditherBw) return;  // a text-AA gray pass must leave the dithered image as drawn
         draw = (pixelValue == 1 || pixelValue == 2);
         state = false;
         break;
       case GfxRenderer::GRAYSCALE_LSB:
+        if (ditherBw) return;
         draw = (pixelValue == 1);
         state = false;
         break;

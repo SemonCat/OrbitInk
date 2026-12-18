@@ -436,6 +436,31 @@ def require_clean_release_tree(repo_root: Path) -> None:
         )
 
 
+# Submodules no X3 input can reach: [env:x3_zh_tw_custom] and the private SDK cache link only
+# freeink-sdk (see SdkCache.prepare_cold), and scripts/test_release_x4c_target.py asserts the X3 env
+# never names freeink-sdk-x4c. An X3-only checkout may leave this one (and anything nested in it)
+# uninitialized; when it IS checked out it must still match its recorded gitlink exactly.
+X3_UNUSED_SUBMODULES = ("freeink-sdk-x4c",)
+
+
+def submodule_blockers(status_text, unused=X3_UNUSED_SUBMODULES):
+    """Lines of `git submodule status --recursive` that block an X3 release. Pure; unit-tested.
+
+    '+' (checkout differs from the recorded commit) and 'U' (conflict) always block; '-'
+    (uninitialized) blocks unless the path is, or is nested in, an unused submodule.
+    """
+    blockers = []
+    for line in status_text.splitlines():
+        if not line or line[0] not in "+-U":
+            continue
+        fields = line[1:].split()
+        path = fields[1] if len(fields) > 1 else ""
+        exempt = line[0] == "-" and any(path == u or path.startswith(u + "/") for u in unused)
+        if not exempt:
+            blockers.append(line)
+    return blockers
+
+
 def release_snapshot(root):
     require_clean_release_tree(root)
     head = run_git(["rev-parse", "HEAD"], root)
@@ -448,8 +473,9 @@ def release_snapshot(root):
         raise ReleaseError("freeink-sdk checkout differs from recorded pointer")
     require_clean_release_tree(root / "freeink-sdk")
     submodules = run_git(["submodule", "status", "--recursive"], root)
-    if any(line.startswith(("+", "-", "U")) for line in submodules.splitlines()):
-        raise ReleaseError("Submodule checkout mismatch or uninitialized submodule")
+    blockers = submodule_blockers(submodules)
+    if blockers:
+        raise ReleaseError("Submodule checkout mismatch or uninitialized submodule: " + "; ".join(blockers))
     config_paths = set(root.glob("platformio*.ini")) | set(root.glob("sdkconfig*"))
     configs = {str(p.relative_to(root)): sha(p) for p in config_paths if p.is_file()}
     return dict(head=head, describe=describe, pointer=pointer, checkout=checkout,

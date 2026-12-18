@@ -24,9 +24,11 @@ constexpr StrId TAB_NAME_IDS[] = {StrId::STR_FONT, StrId::STR_SIZE, StrId::STR_L
 
 int findCurrentFontIndex(const SdCardFontRegistry* registry, const char* sdFontFamilyName, uint8_t fontFamily) {
   if (sdFontFamilyName[0] != '\0' && registry) {
+    // A legacy zh-TW name whose files are gone is read through the embedded family: show that.
+    const auto* rendered = registry->findFamilyOrEmbedded(sdFontFamilyName);
     const auto& families = registry->getFamilies();
     for (int i = 0; i < static_cast<int>(families.size()); i++) {
-      if (families[i].name == sdFontFamilyName) {
+      if (rendered && families[i].name == rendered->name) {
         return CrossPointSettings::BUILTIN_FONT_COUNT + i;
       }
     }
@@ -35,7 +37,17 @@ int findCurrentFontIndex(const SdCardFontRegistry* registry, const char* sdFontF
   return fontFamily < CrossPointSettings::BUILTIN_FONT_COUNT ? fontFamily : 0;
 }
 
-constexpr StrId LINE_SPACING_IDS[] = {StrId::STR_TIGHT, StrId::STR_NORMAL, StrId::STR_WIDE, StrId::STR_EXTRA_WIDE};
+// Index order is the persisted CrossPointSettings::LINE_COMPRESSION order.
+constexpr StrId LINE_SPACING_IDS[] = {StrId::STR_LINE_SPACING_EXTRA_TIGHT, StrId::STR_TIGHT,
+                                      StrId::STR_NORMAL,
+                                      StrId::STR_WIDE,
+                                      StrId::STR_EXTRA_WIDE,
+                                      StrId::STR_LINE_SPACING_VERY_WIDE,
+                                      StrId::STR_LINE_SPACING_WIDEST};
+static_assert(std::size(LINE_SPACING_IDS) == CrossPointSettings::LINE_COMPRESSION_COUNT);
+// Index order is paragraph_indent::Mode.
+constexpr StrId PARAGRAPH_INDENT_IDS[] = {StrId::STR_INDENT_BOOK, StrId::STR_INDENT_NONE, StrId::STR_INDENT_ONE_CHAR,
+                                          StrId::STR_INDENT_TWO_CHARS};
 constexpr StrId ALIGNMENT_IDS[] = {StrId::STR_JUSTIFY, StrId::STR_ALIGN_LEFT, StrId::STR_CENTER, StrId::STR_ALIGN_RIGHT,
                                    StrId::STR_BOOK_S_STYLE};
 constexpr int MARGIN_MIN = CrossPointSettings::SCREEN_MARGIN_MIN;
@@ -63,7 +75,7 @@ void TextSettingsActivity::onEnter() {
   if (registry_) {
     const auto& families = registry_->getFamilies();
     for (int i = 0; i < static_cast<int>(families.size()); i++) {
-      fonts_.push_back({families[i].name, false, static_cast<uint8_t>(CrossPointSettings::BUILTIN_FONT_COUNT + i)});
+      fonts_.push_back({families[i].label(), false, static_cast<uint8_t>(CrossPointSettings::BUILTIN_FONT_COUNT + i)});
     }
   }
 
@@ -262,7 +274,8 @@ void TextSettingsActivity::render(RenderLock&&) {
     case Tab::Layout: {
       constexpr int LAYOUT_ROWS = static_cast<int>(LayoutRow::Count);
       static constexpr StrId ROW_NAME_IDS[LAYOUT_ROWS] = {StrId::STR_LINE_SPACING, StrId::STR_EXTRA_SPACING,
-                                                          StrId::STR_ALIGNMENT, StrId::STR_SCREEN_MARGIN};
+                                                          StrId::STR_PARAGRAPH_INDENT, StrId::STR_ALIGNMENT,
+                                                          StrId::STR_SCREEN_MARGIN};
       GUI.drawList(
           renderer, listRect, LAYOUT_ROWS, selectedItem,
           [](int index) { return std::string(I18N.get(ROW_NAME_IDS[index])); }, nullptr, nullptr,
@@ -345,9 +358,15 @@ void TextSettingsActivity::activateRow(int row) {
         // gesture/key or a sleep. Saved here, not inside applyFamily, so the
         // SD write happens outside its RenderLock.
         if (currentFamilyIndex_ == row) {
+          SETTINGS.zhTwEmbeddedFontAuto = 0;  // the user's family; see SettingsList.h
           SETTINGS.saveToFile();
         }
         requestUpdate();
+      } else if (SETTINGS.zhTwEmbeddedFontAuto != 0) {
+        // Confirming the family the zh-TW profile picked makes it the user's choice, so a
+        // complete SD package found later no longer replaces it.
+        SETTINGS.zhTwEmbeddedFontAuto = 0;
+        SETTINGS.saveToFile();
       }
       break;
     case Tab::Size:
@@ -393,6 +412,14 @@ void TextSettingsActivity::confirmLayoutRow(int row) {
                         });
       requestUpdate();
       break;
+    case LayoutRow::ParaIndent:
+      optionPopup_.show(StrId::STR_PARAGRAPH_INDENT, PARAGRAPH_INDENT_IDS,
+                        static_cast<int>(std::size(PARAGRAPH_INDENT_IDS)), SETTINGS.paragraphIndent, [](int idx) {
+                          SETTINGS.paragraphIndent = static_cast<uint8_t>(idx);
+                          SETTINGS.saveToFile();
+                        });
+      requestUpdate();
+      break;
     case LayoutRow::Alignment:
       optionPopup_.show(StrId::STR_ALIGNMENT, ALIGNMENT_IDS, static_cast<int>(std::size(ALIGNMENT_IDS)),
                         SETTINGS.paragraphAlignment, [](int idx) {
@@ -427,6 +454,10 @@ std::string TextSettingsActivity::layoutValueText(int row) const {
     }
     case LayoutRow::ParaSpacing:
       return SETTINGS.extraParagraphSpacing ? tr(STR_STATE_ON) : tr(STR_STATE_OFF);
+    case LayoutRow::ParaIndent: {
+      const uint8_t v = SETTINGS.paragraphIndent;
+      return I18N.get(PARAGRAPH_INDENT_IDS[v < std::size(PARAGRAPH_INDENT_IDS) ? v : 0]);
+    }
     case LayoutRow::Alignment: {
       const uint8_t v = SETTINGS.paragraphAlignment;
       return v < std::size(ALIGNMENT_IDS) ? I18N.get(ALIGNMENT_IDS[v]) : I18N.get(StrId::STR_JUSTIFY);

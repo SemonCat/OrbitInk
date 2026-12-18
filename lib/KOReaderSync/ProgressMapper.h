@@ -22,6 +22,10 @@ struct CrossPointPosition {
   uint16_t liIndex = 0;            // Running <li> count at the matched XPath element
   bool hasLiIndex = false;         // True when target element is <li> and liIndex was resolved
   char xpathAnchorId[64] = {};     // First <a id> captured inside the matched XPath element
+  // Raw visible-text offset (Epub/VisibleText.h) of the page start, from the section LUT. The
+  // most precise anchor in both directions; absent for text-less pages and pre-v35 caches.
+  uint32_t visibleTextOffset = 0;
+  bool hasVisibleTextOffset = false;
 };
 
 /**

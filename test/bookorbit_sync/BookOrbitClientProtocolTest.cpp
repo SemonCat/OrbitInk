@@ -23,6 +23,7 @@
 #include "BookOrbitCredentialStore.h"
 #include "BookOrbitStats.h"
 #include "BookOrbitSyncClient.h"
+#include "BookOrbitSyncState.h"
 #include "KOSyncTransport.h"
 #include "Logging.h"
 
@@ -461,7 +462,10 @@ TEST_F(BookOrbitClientProtocolTest, VerifiedPushRejectsReceiptOnlyAckWithDiffere
   // a concurrent newer reader; rejecting it must never force another PUT.
   Rig rig({{200, R"({"document":"0123456789abcdef0123456789abcdef","timestamp":1791072000})"},
            {200, R"({"progress":"/body/DocFragment[3]/body","percentage":0.3024,"timestamp":1791072001})"}});
-  EXPECT_EQ(rig.session.updateProgressAndVerify(local), BookOrbitSyncClient::PROGRESS_NOT_CONFIRMED);
+  BookOrbitProgress selected;
+  EXPECT_EQ(rig.session.updateProgressAndVerify(local, nullptr, &selected), BookOrbitSyncClient::PROGRESS_NOT_CONFIRMED);
+  EXPECT_EQ(selected.progress, "/body/DocFragment[3]/body");  // the fresh remote state, for classification
+  EXPECT_EQ(selected.timestamp, 1791072001);
   ASSERT_EQ(rig.fake->requests.size(), 2u);
   EXPECT_EQ(rig.fake->requests[0].method, "PUT");
   EXPECT_EQ(rig.fake->requests[1].method, "GET");
@@ -480,6 +484,10 @@ TEST_F(BookOrbitClientProtocolTest, VerifiedPushRequiresPositionPercentageAndOri
       {R"({"progress":"/body/DocFragment[2]/body/p[3]","percentage":0.25,"timestamp":1791071999})", BookOrbitSyncClient::PROGRESS_NOT_CONFIRMED},
       {R"({"progress":"/body/DocFragment[1]/body","percentage":0,"timestamp":1791072001,"device":"web","device_id":"bookorbit-web"})", BookOrbitSyncClient::PROGRESS_NOT_CONFIRMED},
       {"{}", BookOrbitSyncClient::PROGRESS_NOT_CONFIRMED},
+      // 3.11 can answer the first readback from the shared web record at server time.
+      {R"({"progress":"/body/DocFragment[2]/body/p[3]","percentage":0.25,"timestamp":1791072090,"device":"web","device_id":"bookorbit-web"})", BookOrbitSyncClient::OK},
+      {R"({"progress":"/body/DocFragment[2]/body/p[3]","percentage":0.25,"timestamp":1791071990,"device":"web","device_id":"bookorbit-web"})", BookOrbitSyncClient::PROGRESS_NOT_CONFIRMED},
+      {R"({"progress":"/body/DocFragment[2]/body/p[3]","percentage":0.25,"timestamp":1791072090,"device":"X4C","device_id":"other"})", BookOrbitSyncClient::PROGRESS_NOT_CONFIRMED},
   };
   for (const auto& [body, expected] : cases) {
     Rig rig({{200, "{}"}, {200, body}});
@@ -1245,4 +1253,177 @@ TEST_F(BookOrbitClientProtocolTest, MalformedUrlIsPermanentWithoutSendingAReques
   BookOrbitSyncClient::Capabilities caps;
   EXPECT_EQ(session.probeCapabilities(caps), BookOrbitSyncClient::BAD_REQUEST);
   EXPECT_TRUE(fake->requests.empty());
+}
+
+// ---- Stock BookOrbit 3.11 readback behaviour (observed on a local stock server) -----------------
+// The PUT answers 200 with our timestamp whether or not the shared position moved; only the
+// readback tells. These pin how each observed case is classified for the sync state indicator.
+namespace {
+constexpr int64_t kNow = 1791072000;
+BookOrbitProgress pushOf(const std::string& xpath, float pct, int64_t ts) {
+  BookOrbitProgress p;
+  p.document = DOC_HASH;
+  p.progress = xpath;
+  p.percentage = pct;
+  p.deviceId = DEVICE_ID;
+  p.timestamp = ts;
+  return p;
+}
+BookOrbitSyncState::Record classify(const BookOrbitProgress& sent, BookOrbitSyncClient::Error e,
+                                    const BookOrbitProgress& selected) {
+  BookOrbitSyncState::LocalSnapshot local;
+  local.has = true;
+  local.timestamp = static_cast<uint64_t>(sent.timestamp);
+  local.xpath = sent.progress;
+  const auto result = e == BookOrbitSyncClient::OK ? BookOrbitSyncState::PushResult::Confirmed
+                      : e == BookOrbitSyncClient::PROGRESS_NOT_CONFIRMED ? BookOrbitSyncState::PushResult::NotConfirmed
+                                                                        : BookOrbitSyncState::PushResult::Failed;
+  return BookOrbitSyncState::afterPush(std::string(32, 'a'), DOC_HASH, local, result, selected.progress,
+                                       selected.percentage, static_cast<uint64_t>(selected.timestamp));
+}
+}  // namespace
+
+TEST_F(BookOrbitClientProtocolTest, StockDropOfAStaleBehindPushIsNeverShownAsVerified) {
+  // Device B, 600 s old and behind: 200 + echoed timestamp, but GET still selects the newer record.
+  const auto sent = pushOf("/body/DocFragment[2]/body/p[1]/text()[1].0", 0.10f, kNow - 600);
+  Rig rig({{200, R"({"document":"0123456789abcdef0123456789abcdef","timestamp":1791071400})"},
+           {200, R"({"progress":"/body/DocFragment[2]/body/p[4]/text()[1].0","percentage":0.4,"timestamp":1791072000})"}});
+  BookOrbitProgress selected;
+  const auto e = rig.session.updateProgressAndVerify(sent, nullptr, &selected);
+  EXPECT_EQ(e, BookOrbitSyncClient::PROGRESS_NOT_CONFIRMED);
+  const auto r = classify(sent, e, selected);
+  EXPECT_EQ(r.state, BookOrbitSyncState::State::Pending);  // the remote is newer: pull it next
+  EXPECT_EQ(r.reason, BookOrbitSyncState::Reason::RemoteNewerStaged);
+  EXPECT_EQ(rig.fake->requests.size(), 2u);  // no second write
+}
+
+TEST_F(BookOrbitClientProtocolTest, StockOlderButFurtherRecordKeptOverADeliberateRereadIsAConflict) {
+  // Another device's 300 s old but further push was accepted; our newer reread is then dropped.
+  const auto sent = pushOf("/body/DocFragment[2]/body/p[2]/text()[1].0", 0.20f, kNow);
+  Rig rig({{200, R"({"timestamp":1791072000})"},
+           {200, R"({"progress":"/body/DocFragment[2]/body/p[9]/text()[1].0","percentage":0.6,"timestamp":1791071700})"}});
+  BookOrbitProgress selected;
+  const auto e = rig.session.updateProgressAndVerify(sent, nullptr, &selected);
+  const auto r = classify(sent, e, selected);
+  EXPECT_EQ(r.state, BookOrbitSyncState::State::Conflict);
+  EXPECT_EQ(r.remoteXpath, "/body/DocFragment[2]/body/p[9]/text()[1].0");  // recoverable
+  EXPECT_EQ(r.remoteTimestamp, 1791071700u);
+  EXPECT_EQ(r.local.timestamp, static_cast<uint64_t>(kNow));  // never restamped
+}
+
+TEST_F(BookOrbitClientProtocolTest, StockAcceptedRereadWithLaterXPathButLowerPercentageVerifies) {
+  // Same device, 30 s later origin, p[2].3 after p[2].0 even though the percentage is lower.
+  const auto sent = pushOf("/body/DocFragment[2]/body/p[2]/text()[1].3", 0.19f, kNow - 30);
+  Rig rig({{200, R"({"timestamp":1791071970})"},
+           {200, R"({"progress":"/body/DocFragment[2]/body/p[2]/text()[1].3","percentage":0.19,"timestamp":1791071970})"}});
+  BookOrbitProgress selected;
+  const auto e = rig.session.updateProgressAndVerify(sent, nullptr, &selected);
+  EXPECT_EQ(e, BookOrbitSyncClient::OK);
+  EXPECT_EQ(classify(sent, e, selected).state, BookOrbitSyncState::State::Verified);
+}
+
+TEST_F(BookOrbitClientProtocolTest, StockFirstReadbackFromTheWebRecordWithServerTimeVerifies) {
+  const auto sent = pushOf("/body/DocFragment[3]/body/div[1]/text()[1].12", 0.31f, kNow);
+  Rig rig({{200, R"({"timestamp":1791072000})"},
+           {200, R"({"progress":"/body/DocFragment[3]/body/div[1]/text()[1].12","percentage":0.31,"timestamp":1791072042,"device":"web","device_id":"bookorbit-web"})"}});
+  BookOrbitProgress selected;
+  const auto e = rig.session.updateProgressAndVerify(sent, nullptr, &selected);
+  EXPECT_EQ(e, BookOrbitSyncClient::OK);
+  EXPECT_EQ(classify(sent, e, selected).state, BookOrbitSyncState::State::Verified);
+}
+
+// Real stock 3.11 negative control: a first push of 0.068966 was read back from the shared web
+// record as 0.069 (and 0.011905 as 0.0119) at the same exact XPath. 3.11 stores the percentage at
+// two decimals of a percent; only that validated shared echo may differ by its rounding.
+TEST_F(BookOrbitClientProtocolTest, StockFourDecimalRoundingOfTheSharedWebEchoVerifies) {
+  struct Case {
+    float sent;
+    const char* served;
+  };
+  for (const Case c : {Case{0.068966f, "0.069"}, Case{0.011905f, "0.0119"}, Case{0.5f, "0.5"},
+                       Case{0.123456f, "0.1235"}}) {
+    const auto sent = pushOf("/body/DocFragment[3]/body/p[7]/text()[1].40", c.sent, kNow);
+    const std::string body = std::string(R"({"progress":"/body/DocFragment[3]/body/p[7]/text()[1].40","percentage":)") +
+                             c.served + R"(,"timestamp":1791072042,"device":"web","device_id":"bookorbit-web"})";
+    Rig rig({{200, R"({"timestamp":1791072000})"}, {200, body}});
+    BookOrbitProgress selected;
+    EXPECT_EQ(rig.session.updateProgressAndVerify(sent, nullptr, &selected), BookOrbitSyncClient::OK) << body;
+    EXPECT_EQ(rig.fake->requests.size(), 2u);  // one PUT, one readback GET, never a second write
+    EXPECT_EQ(rig.fake->requests[0].method, "PUT");
+    EXPECT_EQ(classify(sent, BookOrbitSyncClient::OK, selected).state, BookOrbitSyncState::State::Verified);
+  }
+}
+
+TEST_F(BookOrbitClientProtocolTest, RoundingToleranceNeverConfirmsAnotherOrStaleRecord) {
+  const auto sent = pushOf("/body/DocFragment[3]/body/p[7]/text()[1].40", 0.068966f, kNow);
+  const std::string path = "/body/DocFragment[3]/body/p[7]/text()[1].40";
+  const auto web = [](const std::string& progress, const char* pct, long long ts) {
+    return R"({"progress":")" + progress + R"(","percentage":)" + pct + R"(,"timestamp":)" + std::to_string(ts) +
+           R"(,"device":"web","device_id":"bookorbit-web"})";
+  };
+  const std::vector<std::string> unconfirmed = {
+      web("/body/DocFragment[3]/body/p[8]/text()[1].40", "0.069", 1791072042),  // wrong path
+      web("/body/DocFragment[3]/body/p[7]/text()[1].41", "0.069", 1791072042),  // wrong offset
+      web(path, "0.069", 1791071999),                                           // stale: before our push
+      web(path, "0.0691", 1791072042),                                          // out of rounding tolerance
+      web(path, "0.0689", 1791072042),
+      web(path, "0.06896", 1791072042),  // not 3.11's four-decimal grid
+      // A silent drop: the server kept an older position (3.11 drops a late push that is not further).
+      web("/body/DocFragment[2]/body/p[1]/text()[1].0", "0.05", 1791072042),
+      // Ordinary device rows keep the strict rule: exact time and percentage, no rounding.
+      R"({"progress":")" + path + R"(","percentage":0.069,"timestamp":1791072000,"device":"X4C","device_id":"other"})",
+      R"({"progress":")" + path + R"(","percentage":0.069,"timestamp":1791072000})",
+      R"({"progress":")" + path + R"(","percentage":0.068966,"timestamp":1791072001})",
+      // Another document echoed back.
+      R"({"document":"fedcba9876543210fedcba9876543210","progress":")" + path +
+          R"(","percentage":0.069,"timestamp":1791072042,"device":"web","device_id":"bookorbit-web"})",
+  };
+  for (const auto& body : unconfirmed) {
+    Rig rig({{200, R"({"timestamp":1791072000})"}, {200, body}});
+    const auto e = rig.session.updateProgressAndVerify(sent);
+    EXPECT_NE(e, BookOrbitSyncClient::OK) << body;
+    EXPECT_EQ(rig.fake->requests.size(), 2u) << body;
+  }
+  // The ordinary client path still verifies its own exact echo.
+  Rig exact({{200, R"({"timestamp":1791072000})"},
+             {200, R"({"progress":")" + path + R"(","percentage":0.068966,"timestamp":1791072000})"}});
+  EXPECT_EQ(exact.session.updateProgressAndVerify(sent), BookOrbitSyncClient::OK);
+}
+
+// Review 4ed173d #3: 3.11's shared web echo of the paragraph-start push 5c88962 made for the same
+// event is recognised only with every piece of evidence; a reread or another record is not.
+TEST_F(BookOrbitClientProtocolTest, OnlyTheSharedEchoOfTheOldPushIsRecognised) {
+  const std::string oldAnchor = "/body/DocFragment[3]/body/p[7]";
+  const uint64_t event = 1791072000;
+  BookOrbitProgress echo;
+  echo.document = DOC_HASH;
+  echo.progress = oldAnchor;
+  echo.percentage = 0.069f;  // 0.068966 after 3.11's four-decimal storage
+  echo.device = "web";
+  echo.deviceId = "bookorbit-web";
+  echo.timestamp = 1791075000;  // reading_progress time, after the event
+  EXPECT_TRUE(sharedEchoOfOldPush(DOC_HASH, oldAnchor, 0.068966f, event, echo));
+
+  auto other = echo;
+  other.progress = "/body/DocFragment[3]/body/p[2]";  // the web reader went back to another paragraph
+  EXPECT_FALSE(sharedEchoOfOldPush(DOC_HASH, oldAnchor, 0.068966f, event, other));
+  other = echo;
+  other.percentage = 0.0521f;  // a deliberate reread to the same paragraph start, other percentage
+  EXPECT_FALSE(sharedEchoOfOldPush(DOC_HASH, oldAnchor, 0.068966f, event, other));
+  other = echo;
+  other.timestamp = static_cast<int64_t>(event) - 1;  // older than the event: not its echo
+  EXPECT_FALSE(sharedEchoOfOldPush(DOC_HASH, oldAnchor, 0.068966f, event, other));
+  other = echo;
+  other.device = "X4C";
+  other.deviceId = "another-device";  // a device row, not the shared record
+  EXPECT_FALSE(sharedEchoOfOldPush(DOC_HASH, oldAnchor, 0.068966f, event, other));
+  other = echo;
+  other.progress = "/body/DocFragment[1]/body";
+  other.percentage = 0.0f;  // an explicit web reset
+  EXPECT_FALSE(sharedEchoOfOldPush(DOC_HASH, other.progress, 0.0f, event, other));
+  EXPECT_FALSE(sharedEchoOfOldPush(DOC_HASH, "", 0.068966f, event, echo))
+      << "no reproducible old anchor (layout changed, no paragraph): no evidence";
+  other = echo;
+  other.document = "fedcba9876543210fedcba9876543210";
+  EXPECT_FALSE(sharedEchoOfOldPush(DOC_HASH, oldAnchor, 0.068966f, event, other));
 }

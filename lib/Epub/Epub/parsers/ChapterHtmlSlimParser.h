@@ -12,6 +12,7 @@
 
 #include "Epub/FootnoteEntry.h"
 #include "Epub/ParsedText.h"
+#include "Epub/VisibleText.h"
 #include "Epub/blocks/ImageBlock.h"
 #include "Epub/blocks/TextBlock.h"
 #include "Epub/css/CssParser.h"
@@ -45,6 +46,8 @@ class ChapterHtmlSlimParser {
   int fontId;
   float lineCompression;
   bool extraParagraphSpacing;
+  // paragraph_indent::Mode; set by setParagraphIndentMode() before beginParse().
+  uint8_t paragraphIndentMode = 0;
   uint8_t paragraphAlignment;
   uint16_t viewportWidth;
   uint16_t viewportHeight;
@@ -94,6 +97,9 @@ class ChapterHtmlSlimParser {
   size_t tableCellTextBytes = 0;
   std::vector<std::unique_ptr<ParsedText>> tableRowCells;
   std::array<std::vector<std::shared_ptr<TextBlock>>, MAX_GRID_TABLE_COLUMNS> tableCellLines;
+  // Column widths fixed by the table's first grid row (TableColumnPlan.h); 0 columns = not planned.
+  std::array<uint16_t, MAX_GRID_TABLE_COLUMNS> tableColumnWidths{};
+  uint8_t tableColumnPlanCount = 0;
   bool listItemBulletOnly = false;  // true when currentTextBlock has only the <li> bullet
 
   // Anchor-to-page mapping: tracks which page each HTML id attribute lands on
@@ -103,6 +109,11 @@ class ChapterHtmlSlimParser {
   std::vector<std::string> tocAnchors;  // the list of anchors that are TOC chapter boundaries
   uint16_t xpathParagraphIndex = 0;
   uint16_t xpathListItemIndex = 0;
+  // Visible-text offset (Epub/VisibleText.h) shared with sync: counted for every Expat event,
+  // before any skip/table/footnote decision, so it never depends on layout settings.
+  visibletext::Tracker visibleTracker_;
+  uint32_t visibleTextOffset_ = 0;
+  uint32_t partWordStartOffset_ = UINT32_MAX;
 
   // Footnote link tracking
   bool insideFootnoteLink = false;
@@ -196,7 +207,10 @@ class ChapterHtmlSlimParser {
   void abortParse();   // tear down without flushing (error / abandon)
 
   void addLineToPage(std::shared_ptr<TextBlock> line);
+  void setParagraphIndentMode(const uint8_t mode) { paragraphIndentMode = mode; }
   const std::vector<std::pair<std::string, uint16_t>>& getAnchors() const { return anchorData; }
+  // Visible code points seen so far (the offset of the next one).
+  uint32_t visibleTextOffset() const { return visibleTextOffset_; }
 
   // Byte progress of the in-flight parse, used to estimate a still-building section's total page
   // count (a giant single-spine book never fully lays out, so its real count is unknown). Valid

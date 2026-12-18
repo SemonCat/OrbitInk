@@ -1,4 +1,6 @@
 #pragma once
+#include <BookOrbitSyncState.h>
+#include <ProgressRecord.h>
 #include <BookOrbitSessionClock.h>
 #include <BookOrbitStatsQueue.h>
 #include <Epub.h>
@@ -34,6 +36,17 @@ class EpubReaderActivity final : public Activity {
   // How many consecutive maintenance boundaries in a row were satisfied by the no-flash substitute
   // instead of a real flash -- see ReaderUtils::displayWithRefreshCycle / mustForceRealMaintenance.
   int consecutiveNoFlashMaintenance = 0;
+  // X4C: both grayscale planes, kept in PSRAM for the reader's lifetime so a text-AA page renders
+  // each plane in one pass instead of one per 80-row band (CrossPoint 2.1.0 #4601). Allocated on
+  // the first page that needs it; when PSRAM cannot provide it the banded paths run as before and
+  // it is not retried for this book.
+  struct PsramFree {
+    void operator()(uint8_t* p) const;
+  };
+  std::unique_ptr<uint8_t, PsramFree> psramGrayPlanes;
+  size_t psramGrayPlaneBytes = 0;
+  bool psramGrayPlanesFailed = false;
+  uint8_t* psramGrayPlanePair(size_t planeBytes);
   // Image pages use a dedicated double-FAST refresh path, so retain a manual
   // refresh request until renderContents can issue its clean base pass.
   bool forcedRefreshPending = false;
@@ -44,6 +57,9 @@ class EpubReaderActivity final : public Activity {
   bool imageResidueCleanupPending = false;
   int cachedSpineIndex = 0;
   int cachedChapterTotalPageCount = 0;
+  // Page-start visible-text offset captured before a reflow (settings/orientation), so the new
+  // layout reopens on the page showing the same text. Repositioning never stamps a new reading time.
+  std::optional<uint32_t> reflowVisibleOffset;
   unsigned long lastPageTurnTime = 0UL;
   unsigned long pageTurnDuration = 0UL;
   // Reading-stats timing: entirely no-op when !SETTINGS.shouldTrackReadingStats() -- see
@@ -183,6 +199,13 @@ class EpubReaderActivity final : public Activity {
   bool remoteApplyAttempted = false;
   bool remoteBuildFailed = false;
   std::optional<uint32_t> remoteBuildHeapPausedSince;
+  // "When positions differ" set to Ask: BookOrbit's newer position elsewhere awaits an answer
+  // (ProgressSyncDeferred::pendingChoice). Asked once per open, after this device's own page has
+  // been drawn (pageRenders past positionChoiceArmedAt); Back leaves it unanswered until the next open.
+  bool positionChoicePending = false;
+  bool positionChoiceShown = false;
+  uint32_t positionChoiceArmedAt = 0;
+  uint32_t pageRenders = 0;
 
   // Position observed by the last render() tick, regardless of whether it was actually written --
   // detects a genuine page/spine change so a no-op re-render (menu/bookmark/screenshot) doesn't
@@ -200,7 +223,20 @@ class EpubReaderActivity final : public Activity {
   // time deliberately sets it to unknown (0) rather than making the old position look newest.
   uint64_t progressEventTimestamp = 0;
   bool progressIsLegacy = false;
+  // BookOrbit account the current reading event belongs to; re-saves of the same event keep it.
+  ProgressRecord::Owner progressEventOwner;
   bool readingNavigationPending = false;
+  // This book has a position on this device: loaded from progress.bin, applied from a remote, or
+  // set by a deliberate navigation this session (ReadingPositionPolicy::mayPersist).
+  bool positionEstablished = false;
+  // The event progress.bin holds now (as loaded or last saved). A save of another account's new
+  // event over it holds it first (BookOrbitSyncStateStore::prepareReaderReplace); same-account
+  // saves compare owners in memory only.
+  BookOrbitSyncState::LocalSnapshot persistedEvent;
+  std::string holdDocument;  // binary partial MD5, computed only when a hold is needed
+  void notePersisted(int spineIndex, int currentPage, int pageCount);
+  void recordPageStart(int spineIndex, int currentPage, int pageCount,
+                       std::optional<uint32_t> knownStart = std::nullopt);
 
   void renderContents(std::unique_ptr<Page> page, int orientedMarginTop, int orientedMarginRight,
                       int orientedMarginBottom, int orientedMarginLeft, const RenderLock& lock);
@@ -309,10 +345,30 @@ class EpubReaderActivity final : public Activity {
   void onReaderMenuConfirm(EpubReaderMenuActivity::MenuAction action);
   // Opens the reader menu for the current position (short-press Confirm)
   void openReaderMenu();
+  void armPositionChoice();
+  void openPositionChoice();
   void openDictionaryWordSelect();
   void applyOrientation(uint8_t orientation);
   void toggleAutoPageTurn(uint8_t selectedPageTurnOption);
-  void pageTurn(bool isForwardTurn);
+  // One turn; true when the position changed. lockHeld: the caller holds the render lock (a
+  // chapter crossing otherwise takes it).
+  bool pageTurn(bool isForwardTurn, bool lockHeld = false);
+  // Page-turn presses that arrived while the panel or the previous turn was busy (QueuedTurns.h,
+  // CrossPoint 2.1.0 #4428): up to four either way, applied together once it is free.
+  int8_t pendingManualTurn = 0;
+  int8_t applyQueuedTurns(int8_t pending);
+  bool isAtEndOfBook() const;
+  // X4C vector (TTF/OTF) reader fonts: rasterize the next page's glyphs into the font's PSRAM cache
+  // while the reader is idle, a few milliseconds per loop, so the next turn draws without FreeType
+  // work (after CrossPoint 2.1.0's idle-prewarmed TTF glyphs). Not the scan-mode prewarm above,
+  // which the zh-TW builds keep off because it blocks input for a whole page.
+  void vectorGlyphPrefetchTick();
+  int vectorPrefetchSpine = -1;
+  int vectorPrefetchPage = -1;
+  std::shared_ptr<Page> vectorPrefetchPageData;
+  size_t vectorPrefetchElement = 0;
+  uint16_t vectorPrefetchWord = 0;
+  bool vectorPrefetchDone = false;
   void loadCachedBookmarks();
   void addBookmark();
   void updateBookmarkFlag();
@@ -357,6 +413,8 @@ class EpubReaderActivity final : public Activity {
   // stopped doing work. Partials and heap catch-up keep their old behavior.
   bool skipLoopDelay() override { return section && !buildHeapPaused && hasBuildWorkInWindow(); }
   bool isReaderActivity() const override { return true; }
+  bool remotePageShown() const override { return lastRenderCompleteMs != 0; }
+  bool remoteBuildingLayout() const override { return section && section->isBuilding(); }
   // render() also flushes progressDebounce on the render task: lock as loop() does.
   bool persistForPowerLoss() override {
     RenderLock lock(true);

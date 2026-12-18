@@ -18,6 +18,18 @@
 #include "esp_private/esp_system_attr.h"
 #include "esp_private/panic_internal.h"
 #include "sdkconfig.h"
+// Xtensa panic capture is compiled only into the X4C target; other Xtensa envs (Sticky) keep the
+// pre-X4C passthrough to the IDF backtrace printer.
+#if __XTENSA__ && defined(ORBITINK_TARGET_X4C) && ORBITINK_TARGET_X4C
+#define ORBITINK_XTENSA_PANIC_CAPTURE 1
+#else
+#define ORBITINK_XTENSA_PANIC_CAPTURE 0
+#endif
+#if ORBITINK_XTENSA_PANIC_CAPTURE
+#include "esp_cpu_utils.h"
+#include "xtensa/corebits.h"
+#include "xtensa_context.h"
+#endif
 #if CONFIG_ESP_COREDUMP_ENABLE_TO_FLASH && CONFIG_ESP_COREDUMP_DATA_FORMAT_ELF
 #include "esp_core_dump.h"
 #define ORBITINK_COREDUMP_EXPORT 1
@@ -34,6 +46,11 @@ RTC_NOINIT_ATTR HalSystem::StackFrame panicStack[MAX_PANIC_STACK_DEPTH];
 RTC_NOINIT_ATTR uint32_t panicTrapMagic;
 RTC_NOINIT_ATTR crash_report::Trap panicTrap;
 constexpr uint32_t PANIC_TRAP_MAGIC = 0x50415254;  // 'TRAP'
+// Xtensa only (windowed ABI): the raw stack words alone cannot be unwound by hand, so the hook also
+// records the PC:SP chain the IDF panic printer would show. Valid under the same panicTrapMagic.
+#if ORBITINK_XTENSA_PANIC_CAPTURE
+RTC_NOINIT_ATTR crash_report::Backtrace panicBacktrace;
+#endif
 
 // Plain DRAM (.bss), zeroed every boot: true only when this boot's panic went through
 // panic_abort(). Lets the backtrace hook drop a message left behind in RTC memory by an earlier,
@@ -74,7 +91,49 @@ void IRAM_ATTR __wrap_panic_print_backtrace(const void* frame, int core) {
     return;
   }
 
-#if !__riscv
+#if ORBITINK_XTENSA_PANIC_CAPTURE
+  // ESP32-S3 (X4C). Same evidence as the RISC-V path below, from the Xtensa exception frame:
+  // PC / EXCCAUSE / EXCVADDR / A0 / A1(SP), the unwound PC:SP chain, and the raw stack words.
+  if (!panicAbortRecorded) {
+    panicMessage[0] = '\0';
+  }
+  const XtExcFrame* xt = static_cast<const XtExcFrame*>(frame);
+  // Invalidate first: no field written below can pair with an older, unreported panic's record.
+  panicTrapMagic = 0;
+  panicBacktrace.depth = 0;
+  panicBacktrace.corrupted = false;
+  panicTrap.mepc = xt->pc;
+  panicTrap.mcause = xt->exccause;
+  panicTrap.mtval = xt->excvaddr;
+  panicTrap.ra = xt->a0;
+  panicTrap.sp = xt->a1;
+  panicTrap.arch = crash_report::Arch::Xtensa;
+  panicTrapMagic = PANIC_TRAP_MAGIC;
+
+  // Walk exactly as components/esp_system/port/arch/xtensa/panic_arch.c does.
+  esp_backtrace_frame_t bt = {.pc = xt->pc, .sp = xt->a1, .next_pc = xt->a0, .exc_frame = xt};
+  panicBacktrace.pc[0] = esp_cpu_process_stack_pc(bt.pc);
+  panicBacktrace.sp[0] = bt.sp;
+  panicBacktrace.depth = 1;
+  bool corrupted = !(esp_stack_ptr_is_sane(bt.sp) &&
+                     (esp_ptr_executable(reinterpret_cast<void*>(esp_cpu_process_stack_pc(bt.pc))) ||
+                      // Ignore the first corrupted PC in case of InstrFetchProhibited
+                      xt->exccause == EXCCAUSE_INSTR_PROHIBITED));
+  while (!corrupted && bt.next_pc != 0 && panicBacktrace.depth < crash_report::MAX_BACKTRACE) {
+    if (!esp_backtrace_get_next_frame(&bt)) {
+      corrupted = true;
+      break;
+    }
+    panicBacktrace.pc[panicBacktrace.depth] = esp_cpu_process_stack_pc(bt.pc);
+    panicBacktrace.sp[panicBacktrace.depth] = bt.sp;
+    panicBacktrace.depth++;
+  }
+  panicBacktrace.corrupted = corrupted;
+  for (size_t i = 0; i < MAX_PANIC_STACK_DEPTH; i++) {
+    panicStack[i].sp = 0;
+  }
+  const uint32_t sp = xt->a1;
+#elif !__riscv
   __real_panic_print_backtrace(frame, core);
   return;
 #else
@@ -82,11 +141,13 @@ void IRAM_ATTR __wrap_panic_print_backtrace(const void* frame, int core) {
     panicMessage[0] = '\0';
   }
   const RvExcFrame* exc = static_cast<const RvExcFrame*>(frame);
+  panicTrapMagic = 0;
   panicTrap.mepc = exc->mepc;
   panicTrap.mcause = exc->mcause;
   panicTrap.mtval = exc->mtval;
   panicTrap.ra = exc->ra;
   panicTrap.sp = exc->sp;
+  panicTrap.arch = crash_report::Arch::RiscV;  // RTC_NOINIT: never inherit a stray value
   panicTrapMagic = PANIC_TRAP_MAGIC;
 
   for (size_t i = 0; i < MAX_PANIC_STACK_DEPTH; i++) {
@@ -95,6 +156,8 @@ void IRAM_ATTR __wrap_panic_print_backtrace(const void* frame, int core) {
 
   // Copied from components/esp_system/port/arch/riscv/panic_arch.c
   uint32_t sp = (uint32_t)((RvExcFrame*)frame)->sp;
+#endif
+#if ORBITINK_XTENSA_PANIC_CAPTURE || __riscv
   // A corrupt SP (stack overflow, wild pointer) must not fault again inside the panic handler.
   // The trap registers above, including SP itself, are still reported. Ported from CrossPoint
   // 9d2f234 (#3377).
@@ -132,7 +195,16 @@ void IRAM_ATTR __wrap_panic_print_backtrace(const void* frame, int core) {
 namespace HalSystem {
 
 namespace {
-const crash_report::Trap* recordedTrap() { return panicTrapMagic == PANIC_TRAP_MAGIC ? &panicTrap : nullptr; }
+#if __XTENSA__
+constexpr crash_report::Arch BUILD_ARCH = crash_report::Arch::Xtensa;
+#else
+constexpr crash_report::Arch BUILD_ARCH = crash_report::Arch::RiscV;
+#endif
+// A record only counts when it carries the magic AND this build's architecture (the arch byte lives
+// in RTC_NOINIT memory too). The backtrace is likewise reported only for Xtensa records.
+const crash_report::Trap* recordedTrap() {
+  return panicTrapMagic == PANIC_TRAP_MAGIC && panicTrap.arch == BUILD_ARCH ? &panicTrap : nullptr;
+}
 
 #if ORBITINK_COREDUMP_EXPORT
 // The flash core dump (64 KiB partition) holds the faulting task, PC and backtrace that the RTC
@@ -146,9 +218,29 @@ void exportCoreDump() {
 
   std::unique_ptr<esp_core_dump_summary_t> summary(new (std::nothrow) esp_core_dump_summary_t());
   if (summary && esp_core_dump_get_summary(summary.get()) == ESP_OK) {
+#if __XTENSA__
+    char text[768];  // carries the backtrace line too
+#else
     char text[384];
+#endif
     const int shaLen = static_cast<int>(strnlen(reinterpret_cast<const char*>(summary->app_elf_sha256),
                                                 sizeof(summary->app_elf_sha256)));
+#if __XTENSA__
+    // Xtensa summary: EXCCAUSE / EXCVADDR / A0 / A1 and the dump's own unwound backtrace.
+    crash_report::Backtrace bt;
+    bt.depth = static_cast<uint8_t>(std::min<uint32_t>(summary->exc_bt_info.depth, crash_report::MAX_BACKTRACE));
+    bt.corrupted = summary->exc_bt_info.corrupted;
+    for (size_t i = 0; i < bt.depth; i++) bt.pc[i] = summary->exc_bt_info.bt[i];
+    const std::string btLine = crash_report::backtraceLine(bt, /*withSp=*/false);  // the dump keeps PCs only
+    snprintf(text, sizeof(text),
+             "Core dump task: %.16s\nPC: 0x%08X\nApp ELF SHA256 prefix: %.*s\nEXCCAUSE: %u (%s)\nEXCVADDR: 0x%08X\n"
+             "A0: 0x%08X\nSP: 0x%08X\n%s\nCore dump: /crash_core.elf (%u bytes)\n",
+             summary->exc_task, static_cast<unsigned>(summary->exc_pc), shaLen,
+             reinterpret_cast<const char*>(summary->app_elf_sha256), static_cast<unsigned>(summary->ex_info.exc_cause),
+             crash_report::xtensaCauseText(summary->ex_info.exc_cause).c_str(),
+             static_cast<unsigned>(summary->ex_info.exc_vaddr), static_cast<unsigned>(summary->ex_info.exc_a[0]),
+             static_cast<unsigned>(summary->ex_info.exc_a[1]), btLine.c_str(), static_cast<unsigned>(size));
+#else
     snprintf(text, sizeof(text),
              "Core dump task: %.16s\nPC: 0x%08X\nApp ELF SHA256 prefix: %.*s\nMCAUSE: %u (%s)\nMTVAL: 0x%08X\n"
              "RA: 0x%08X\nSP: 0x%08X\nCore dump: /crash_core.elf (%u bytes)\n",
@@ -157,6 +249,7 @@ void exportCoreDump() {
              crash_report::trapCause(summary->ex_info.mcause), static_cast<unsigned>(summary->ex_info.mtval),
              static_cast<unsigned>(summary->ex_info.ra), static_cast<unsigned>(summary->ex_info.sp),
              static_cast<unsigned>(size));
+#endif
     Storage.writeFile("/crash_core.txt", String(text));
   }
   summary.reset();
@@ -239,6 +332,9 @@ void checkPanic() {
 void clearPanic() {
   panicMessage[0] = '\0';
   panicTrapMagic = 0;
+#if ORBITINK_XTENSA_PANIC_CAPTURE
+  panicBacktrace.depth = 0;
+#endif
   for (size_t i = 0; i < MAX_PANIC_STACK_DEPTH; i++) {
     panicStack[i].sp = 0;
   }
@@ -266,6 +362,9 @@ std::string getPanicInfo(bool full) {
     info += "\n\nPanic reason: " + std::string(panicMessage);
     if (const auto* trap = recordedTrap()) {
       info += "\n" + crash_report::trapLines(*trap);
+#if ORBITINK_XTENSA_PANIC_CAPTURE
+      if (panicBacktrace.depth > 0) info += "\n" + crash_report::backtraceLine(panicBacktrace);
+#endif
     }
     info += "\n\nLast logs (may include the previous boot; the reboot starts at the low timestamps):\n" +
             getLastLogs();

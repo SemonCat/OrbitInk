@@ -43,6 +43,9 @@ class ActivityManager {
   MappedInputManager& mappedInput;
   std::vector<std::unique_ptr<Activity>> stackActivities;
   std::unique_ptr<Activity> currentActivity;
+  // Page-turner visit tracking (readerVisit()); main loop only.
+  const Activity* lastVisitActivity = nullptr;
+  uint32_t readerVisitCounter = 0;
 
   void exitActivity(const RenderLock& lock);
 
@@ -50,6 +53,12 @@ class ActivityManager {
   std::unique_ptr<Activity> pendingActivity;
   enum class PendingAction { None, Push, Pop, Replace };
   PendingAction pendingAction = PendingAction::None;
+  // A sync-carrying change waiting for the page turner's radio to stop (ScreenChangeGate.h).
+  // While set the outgoing screen does not run. Main loop only.
+  bool screenChangeWaiting = false;
+  uint32_t screenChangeWaitSinceMs = 0;
+  // goToSleep(): the sleep screen is never held back.
+  bool pendingForSleep = false;
 
   // Task to render and display the activity
   TaskHandle_t renderTaskHandle = nullptr;
@@ -87,6 +96,11 @@ class ActivityManager {
   // main.cpp's loop() on the same task -- no cross-task access, so a plain bool is enough.
   bool idleTimerResetRequested = false;
 
+#if defined(ORBITINK_TARGET_X4C) && ORBITINK_TARGET_X4C
+  // See lockToRecovery().
+  bool recoveryLocked = false;
+#endif
+
  public:
   explicit ActivityManager(GfxRenderer& renderer, MappedInputManager& mappedInput)
       : renderer(renderer), mappedInput(mappedInput), renderingMutex(xSemaphoreCreateMutex()) {
@@ -97,6 +111,13 @@ class ActivityManager {
 
   void begin();
   void loop();
+
+#if defined(ORBITINK_TARGET_X4C) && ORBITINK_TARGET_X4C
+  // X4C early SD recovery (main.cpp runX4cRecovery()): Home and everything behind it (stores,
+  // covers, sync) never load. An emptied stack or a Home gesture -- the only routes there -- restarts
+  // the device instead. Never cleared: recovery only ends in a restart.
+  void lockToRecovery() { recoveryLocked = true; }
+#endif
 
   // Will replace currentActivity and drop all activities on stack
   void replaceActivity(std::unique_ptr<Activity>&& newActivity);
@@ -121,7 +142,8 @@ class ActivityManager {
   void goToBrowser();
   // BookOrbit library (BookOrbitCatalogBrowserActivity) entered from the BookOrbit Home; `search`
   // opens straight into search once the library root is available.
-  void goToBookOrbitLibrary(bool search = false);
+  // `bookId`: open that book's detail once the library is ready (Home's dashboard shelf).
+  void goToBookOrbitLibrary(bool search = false, const std::string& bookId = std::string());
   // Picker shown when OPDS servers are configured (File Transfer + OPDS Browser). When none are
   // configured, HomeActivity's Transfer & Sync row calls goToFileTransfer() directly instead --
   // see HomeActivity::onTransferAndSyncOpen.
@@ -133,6 +155,11 @@ class ActivityManager {
   // path is bidirectional.
   // skipInitialRender: X3 Quick Resume only -- see EpubReaderActivity::onEnter(). Passed through
   // to EpubReaderActivity; ignored for TXT/XTC/BMP.
+  // The open sync (deferred apply + BookOrbitAutoSync::syncOnOpen, all battery/Wi-Fi/BLE guards
+  // inside) runs before the pending reader enters. For a reader+sync silent restart that RETURNED
+  // instead of rebooting (the simulator; on a device ESP.restart() never returns and boot runs the
+  // same open sync): exactly the sync the reboot would have run, once.
+  void syncBeforeEnteringReader(const std::string& path);
   void goToReader(std::string path, bool allowFastInitialRefresh = false, bool checkRemoteProgress = false,
                   bool skipInitialRender = false);
   void goToSleep(const SleepScreenPolicy& policy);
@@ -150,6 +177,12 @@ class ActivityManager {
 
   bool preventAutoSleep() const;
   bool isReaderActivity() const;
+  // The current (front) activity is a reader -- not a menu or dialog stacked over one.
+  bool isForegroundReader() const;
+  // Changes whenever a reader comes to the front again (a new visit for the page turner).
+  uint32_t readerVisit();
+  bool readerPageShown() const;
+  bool readerBuildingLayout() const;
   // X3 low battery, main loop only: every activity's persistForPowerLoss() (the
   // reader's debounced position), then the boot routing a sleep would save
   // (resume the reader, no stale Quick Resume frame, load counter cleared).

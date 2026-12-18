@@ -18,6 +18,17 @@ class HalStorage {
   HalStorage();
   bool begin();
   bool ready() const;
+  // Card capacity and free bytes, the same signature the simulator's HalStorage already declares.
+  // False when the card is not mounted or the FAT free-cluster count is unknown; callers must then
+  // treat free space as unknown rather than as zero or unlimited. The SDK caches the used-space scan
+  // for 20 seconds, so a caller writing many files subtracts what it wrote since the last query.
+  bool getSpace(uint64_t& totalBytes, uint64_t& freeBytes);
+#if defined(ORBITINK_TARGET_X4C) && ORBITINK_TARGET_X4C
+  // X4C (native SDMMC): unmount and release the card right before deep sleep -- flushes SdFat's
+  // cached sectors and floats the bus pads so they cannot back-feed the powered-off card (as
+  // CrossPoint 2.0.0 does). Storage is unusable afterwards; only the sleep path calls it.
+  void prepareForDeepSleep();
+#endif
   std::vector<String> listFiles(const char* path = "/", int maxFiles = 200);
   // Read the entire file at `path` into a String. Returns empty string on failure.
   String readFile(const char* path);

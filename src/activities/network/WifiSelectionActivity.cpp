@@ -1,5 +1,7 @@
 #include "WifiSelectionActivity.h"
 
+#include "BlePageTurnerHost.h"
+
 #include <GfxRenderer.h>
 #include <HalClock.h>
 #include <I18n.h>
@@ -91,6 +93,16 @@ void WifiSelectionActivity::onExit() {
   LOG_DBG("WIFI", "Free heap at onExit end: %d bytes", ESP.getFreeHeap());
 }
 
+void WifiSelectionActivity::refuseWifiWhileBluetoothStops() {
+  LOG_ERR("BLE", "Radio did not stop; Wi-Fi not started");
+  // Not a network failure: never offer to forget the saved network for it.
+  autoConnecting = false;
+  usedSavedPassword = false;
+  connectionError = tr(STR_BLE_STILL_STOPPING);
+  state = WifiSelectionState::CONNECTION_FAILED;
+  requestUpdate();
+}
+
 void WifiSelectionActivity::startWifiScan(const bool autoScan) {
   autoConnecting = autoScan;
   manualNetworkListRequested = false;
@@ -99,6 +111,13 @@ void WifiSelectionActivity::startWifiScan(const bool autoScan) {
   requestUpdate();
 
   // Set WiFi mode to station
+  // Bluetooth page turner off first: the radio and Wi-Fi never run together. A radio that has
+  // not stopped in time keeps Wi-Fi off; the failure screen leads back to the list, where a new
+  // scan tries again.
+  if (!pageturner::prepareForWifi()) {
+    refuseWifiWhileBluetoothStops();
+    return;
+  }
   WiFi.mode(WIFI_STA);
   WiFi.disconnect();
   delay(100);
@@ -351,6 +370,11 @@ void WifiSelectionActivity::attemptConnection() {
   requestUpdate();
 
   WiFi.persistent(false);  // Credentials are managed by WifiCredentialStore; suppress SDK NVS auto-connect
+  // Bluetooth page turner off first: the radio and Wi-Fi never run together (see startWifiScan).
+  if (!pageturner::prepareForWifi()) {
+    refuseWifiWhileBluetoothStops();
+    return;
+  }
   WiFi.mode(WIFI_STA);
   WiFi.disconnect(true, true);  // Abort any in-progress SDK auto-connect and clear NVS-saved SSID
   delay(100);

@@ -25,6 +25,7 @@ enum class Result {
   BAD_SHA,       // SHA256 trailer mismatch (hash_appended images)
   BAD_CHIP,      // image chip_id doesn't match the running MCU family
   BAD_SIZE,      // body+pad+sha length doesn't match file size
+  BAD_BOARD,     // image built for another board (board tag missing/conflicting; X4C build only)
   NO_PARTITION,
   OOM,
   READ_FAIL,

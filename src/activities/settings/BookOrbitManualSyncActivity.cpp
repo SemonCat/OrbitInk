@@ -5,6 +5,7 @@
 
 #include "CrossPointState.h"
 #include "MappedInputManager.h"
+#include "activities/util/PositionChoiceActivity.h"
 #include "components/UITheme.h"
 #include "fontIds.h"
 
@@ -14,13 +15,67 @@ void BookOrbitManualSyncActivity::onEnter() {
   performSync();
 }
 
-void BookOrbitManualSyncActivity::performSync() {
-  result = BookOrbitAutoSync::syncNow(APP_STATE.openEpubPath, renderer, errorDetail);
+void BookOrbitManualSyncActivity::refreshBookState() {
+  const auto latest = BookOrbitAutoSync::bookState(APP_STATE.openEpubPath);
   {
     RenderLock lock(*this);
+    bookState = latest;
     state = DONE;
   }
   requestUpdate();
+}
+
+void BookOrbitManualSyncActivity::performSync() {
+  result = BookOrbitAutoSync::syncNow(APP_STATE.openEpubPath, renderer, errorDetail);
+  if (result == BookOrbitAutoSync::SyncNowResult::KEPT_LOCAL) direction = ProgressSyncDeferred::lastKeptDirection();
+  refreshBookState();
+}
+
+// Ask: the same question the reader asks, answered here with the physical buttons. Jump applies
+// now when the chapter is laid out (otherwise when the book opens, without asking again); Stay
+// keeps this device's place; Back changes nothing and the book asks again when opened.
+void BookOrbitManualSyncActivity::askPositionChoice() {
+  choiceShown = true;
+  ProgressSyncDeferred::PositionChoice choice;
+  if (!ProgressSyncDeferred::pendingChoice(APP_STATE.openEpubPath, choice)) {
+    result = BookOrbitAutoSync::SyncNowResult::ALREADY_SYNCED;
+    requestUpdate();
+    return;
+  }
+  direction = choice.direction;
+  startActivityForResult(std::make_unique<PositionChoiceActivity>(renderer, mappedInput, choice),
+                         [this](const ActivityResult& answer) {
+                           using Result = BookOrbitAutoSync::SyncNowResult;
+                           using ProgressSyncDeferred::AnswerResult;
+                           const std::string& path = APP_STATE.openEpubPath;
+                           if (answer.isCancelled) {
+                             choiceDismissed = true;
+                           } else if (!std::get<PositionChoiceResult>(answer.data).jump) {
+                             const auto saved = ProgressSyncDeferred::answer(path, false);
+                             result = saved == AnswerResult::Saved      ? Result::KEPT_LOCAL
+                                      : saved == AnswerResult::NotSaved ? Result::CHOICE_SAVE_FAILED
+                                                                        : Result::LOCAL_LOAD_FAILED;
+                           } else {
+                             const auto saved = ProgressSyncDeferred::answer(path, true);
+                             DeferredProgress pending;
+                             if (saved == AnswerResult::NotAwaiting) {
+                               result = Result::LOCAL_LOAD_FAILED;
+                             } else if (ProgressSyncDeferred::applyForBook(path, renderer)) {
+                               result = Result::PULLED;  // progress.bin now holds BookOrbit's position
+                             } else if (ProgressSyncDeferred::lastApplyResult() ==
+                                        ProgressSyncDeferred::ApplyResult::SamePosition) {
+                               result = Result::ALREADY_SYNCED;
+                             } else if (ProgressSyncDeferred::pendingForBook(path, pending)) {
+                               // Not applied here (its chapter is not laid out): applied at the next
+                               // open -- unless the answer could not be saved, which is said so.
+                               result = saved == AnswerResult::Saved ? Result::PULL_PENDING
+                                                                     : Result::CHOICE_SAVE_FAILED;
+                             } else {
+                               result = Result::LOCAL_LOAD_FAILED;
+                             }
+                           }
+                           refreshBookState();
+                         });
 }
 
 void BookOrbitManualSyncActivity::render(RenderLock&&) {
@@ -66,11 +121,72 @@ void BookOrbitManualSyncActivity::render(RenderLock&&) {
       case Result::PUSHED:
         renderer.drawCenteredText(UI_10_FONT_ID, top, tr(STR_UPLOAD_SUCCESS), true, EpdFontFamily::BOLD);
         break;
+      case Result::CONFLICT:
+        renderer.drawCenteredText(UI_10_FONT_ID, top, tr(STR_BOOKORBIT_SYNC_CONFLICT), true, EpdFontFamily::BOLD);
+        renderer.drawCenteredText(UI_10_FONT_ID, top + height + 10, tr(STR_BOOKORBIT_SYNC_CONFLICT_DETAIL));
+        break;
+      case Result::ACCOUNT_HELD:
+        renderer.drawCenteredText(UI_10_FONT_ID, top, tr(STR_BOOKORBIT_STATE_CONFLICT), true, EpdFontFamily::BOLD);
+        renderer.drawCenteredText(UI_10_FONT_ID, top + height + 10, tr(STR_BOOKORBIT_SYNC_ACCOUNT_HELD));
+        break;
+      case Result::KEPT_LOCAL:
+        renderer.drawCenteredText(UI_10_FONT_ID, top, tr(STR_POSITION_KEPT), true, EpdFontFamily::BOLD);
+        renderer.drawCenteredText(UI_10_FONT_ID, top + height + 10,
+                                  direction == PositionDifferencePolicy::Direction::Ahead
+                                      ? tr(STR_BOOKORBIT_IS_AHEAD)
+                                      : tr(STR_BOOKORBIT_IS_BEHIND));
+        break;
+      case Result::CHOICE_NEEDED:
+        if (choiceDismissed) {
+          renderer.drawCenteredText(UI_10_FONT_ID, top, tr(STR_POSITION_NOT_CHANGED), true, EpdFontFamily::BOLD);
+          renderer.drawCenteredText(UI_10_FONT_ID, top + height + 10, tr(STR_POSITION_ASK_AGAIN));
+        } else {
+          renderer.drawCenteredText(UI_10_FONT_ID, top,
+                                    direction == PositionDifferencePolicy::Direction::Ahead
+                                        ? tr(STR_BOOKORBIT_IS_AHEAD)
+                                        : tr(STR_BOOKORBIT_IS_BEHIND),
+                                    true, EpdFontFamily::BOLD);
+        }
+        break;
+      case Result::PULL_PENDING: {
+        DeferredProgress pending;
+        const bool chosen = ProgressSyncDeferred::pendingForBook(APP_STATE.openEpubPath, pending) &&
+                            pending.userChoseJump;
+        renderer.drawCenteredText(UI_10_FONT_ID, top, tr(STR_POSITION_PENDING), true, EpdFontFamily::BOLD);
+        renderer.drawCenteredText(UI_10_FONT_ID, top + height + 10,
+                                  chosen ? tr(STR_POSITION_PENDING_JUMP) : tr(STR_POSITION_PENDING_DECIDE));
+        break;
+      }
+      case Result::CHOICE_SAVE_FAILED:
+        renderer.drawCenteredText(UI_10_FONT_ID, top, tr(STR_SYNC_FAILED_MSG), true, EpdFontFamily::BOLD);
+        renderer.drawCenteredText(UI_10_FONT_ID, top + height + 10, tr(STR_POSITION_SAVE_FAILED));
+        break;
       case Result::CHRONOLOGY_UNAVAILABLE:
         renderer.drawCenteredText(UI_10_FONT_ID, top, tr(STR_SYNC_FAILED_MSG), true, EpdFontFamily::BOLD);
         renderer.drawCenteredText(UI_10_FONT_ID, top + height + 10, errorDetail.c_str());
         break;
     }
+  }
+
+  using SyncResult = BookOrbitAutoSync::SyncNowResult;
+  if (state == DONE && result != SyncResult::NO_OPEN_BOOK && result != SyncResult::NO_CREDENTIALS) {
+    StrId label = StrId::STR_BOOKORBIT_STATE_LOCAL;
+    switch (bookState) {
+      case BookOrbitSyncState::State::Local:
+        label = StrId::STR_BOOKORBIT_STATE_LOCAL;
+        break;
+      case BookOrbitSyncState::State::Pending:
+        label = StrId::STR_BOOKORBIT_STATE_PENDING;
+        break;
+      case BookOrbitSyncState::State::Verified:
+        label = StrId::STR_BOOKORBIT_STATE_VERIFIED;
+        break;
+      case BookOrbitSyncState::State::Conflict:
+        label = StrId::STR_BOOKORBIT_STATE_CONFLICT;
+        break;
+    }
+    const std::string line = std::string(tr(STR_BOOKORBIT_STATE)) + I18n::getInstance().get(label);
+    renderer.drawCenteredText(UI_10_FONT_ID, top + (height + 10) * 3, line.c_str());
   }
 
   const auto labels = mappedInput.mapLabels(tr(STR_BACK), "", "", "");
@@ -79,6 +195,10 @@ void BookOrbitManualSyncActivity::render(RenderLock&&) {
 }
 
 void BookOrbitManualSyncActivity::loop() {
+  if (state == DONE && result == BookOrbitAutoSync::SyncNowResult::CHOICE_NEEDED && !choiceShown) {
+    askPositionChoice();
+    return;
+  }
   if (state == DONE) {
     int x = 0;
     int y = 0;

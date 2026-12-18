@@ -25,6 +25,7 @@
 #include "components/themes/dashboard/DashboardTheme.h"
 #include "components/themes/lyra/LyraCarouselTheme.h"
 #include "fontIds.h"
+#include "util/CoverThumb.h"
 #include "util/KOReaderAutoSync.h"
 
 namespace {
@@ -123,11 +124,17 @@ void HomeActivity::loadRecentCovers(int coverHeight) {
                                        LyraCarouselTheme::kCenterThumbH);
         const std::string sidePath = UITheme::getCoverThumbPath(book.coverBmpPath, LyraCarouselTheme::kSideCoverW,
                                                                  LyraCarouselTheme::kSideCoverH);
-        needsCenter = !Storage.exists(centerPath.c_str());
-        needsSide = !Storage.exists(sidePath.c_str());
+        // A torn or unparsable thumbnail is removed and rebuilt; the "no cover" marker is kept.
+        // Carousel thumbnails are exact boxes (generateThumbBmp(w, h), letterboxed).
+        needsCenter = cover_thumb::needsBuild(cover_thumb::prepare(
+            centerPath, cover_thumb::exactBox(LyraCarouselTheme::kCenterThumbW, LyraCarouselTheme::kCenterThumbH)));
+        needsSide = cover_thumb::needsBuild(cover_thumb::prepare(
+            sidePath, cover_thumb::exactBox(LyraCarouselTheme::kSideCoverW, LyraCarouselTheme::kSideCoverH)));
       } else {
         const std::string coverPath = UITheme::getCoverThumbPath(book.coverBmpPath, coverHeight);
-        needsLegacy = !Storage.exists(coverPath.c_str());
+        // thumb_H: cover-cropped (EPUB and XTC alike), so either axis may overflow the 0.6:1 box.
+        needsLegacy =
+            cover_thumb::needsBuild(cover_thumb::prepare(coverPath, cover_thumb::coverCropBox(coverHeight)));
       }
 
       if (needsCenter || needsSide || needsLegacy) {
@@ -141,7 +148,12 @@ void HomeActivity::loadRecentCovers(int coverHeight) {
           // which permanently wiped coverBmpPath (see below) for a book that may just need its
           // cache built later, not one with no cover. Skip it for this pass instead; loadRecentBooks
           // reloads coverBmpPath fresh next time Home is entered, so this isn't a permanent loss.
-          if (epub.load(false, true)) {
+          // Never opened (no book.bin, e.g. copied or downloaded): an OPF-only parse still names the
+          // cover, as CrossPoint 2.1's generateThumbBmpFromSource() does -- never a full build.
+          const bool bookCache = epub.load(false, true);
+          if (cover_thumb::metadataSource(bookCache, !bookCache && epub.loadMetadataOnly()) !=
+              cover_thumb::MetadataSource::None) {
+            epub.setupCacheDir();
             // Try to generate thumbnail image for Continue Reading card
             if (!showingLoading) {
               showingLoading = true;

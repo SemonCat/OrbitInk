@@ -1,4 +1,5 @@
 #pragma once
+#include <cmath>
 #include <cstdint>
 #include <memory>
 #include <string>
@@ -33,11 +34,64 @@ struct BookOrbitProgress {
   std::string deviceId;
   int64_t timestamp = 0;  // Unix timestamp of last update, as reported by the server
 
+  // The shared web record (reading_progress) BookOrbit 3.11 serves on GET: never a device row.
+  bool isSharedWebRecord() const { return device == "web" && deviceId == "bookorbit-web"; }
+
   bool isWebReset() const {
     return percentage == 0.0f && progress == "/body/DocFragment[1]/body" && device == "web" &&
            deviceId == "bookorbit-web";
   }
 };
+
+// Does the readback GET confirm the PUT? Pure, so the protocol tests pin it.
+//   Device row (any device but the shared web record): the exact XPointer, the exact origin time
+//   and the percentage within float noise (1e-6).
+//   Shared web record (3.11 answers the first readback from reading_progress): the exact XPointer,
+//   the same document, a time at or after the push (server time), and a percentage on 3.11's
+//   four-decimal grid within half a unit of ours: its storage round trip is
+//   Math.round(p * 10000) / 10000 (0.068966 is served as 0.069, 0.011905 as 0.0119). Nothing
+//   looser: a record the server
+//   kept instead of ours (a dropped late push) has another path, an older time or another
+//   percentage, and stays unconfirmed.
+inline bool readbackConfirms(const BookOrbitProgress& sent, const BookOrbitProgress& selected) {
+  constexpr double kFloatNoise = 0.000001;
+  if (sent.progress.empty() || selected.progress != sent.progress) return false;
+  if (!std::isfinite(sent.percentage) || !std::isfinite(selected.percentage)) return false;
+  if (!selected.document.empty() && selected.document != sent.document) return false;
+  if (selected.isSharedWebRecord()) {
+    if (selected.timestamp < sent.timestamp) return false;  // stale: not the record our push made
+    // 3.11 stores koreader*100 rounded to two decimals and serves it back /100: a four-decimal
+    // value within half a unit of what we sent. Both conditions, so neither an arbitrary nearby
+    // percentage nor a value that is not on 3.11's grid passes. The half-unit band (rather than
+    // recomputing the rounding here) tolerates a tie decided differently by the server's double
+    // parse of our JSON number.
+    const double served = static_cast<double>(selected.percentage);
+    const double grid = served * 10000.0;
+    if (std::fabs(grid - std::round(grid)) > 0.01) return false;
+    return std::fabs(served - static_cast<double>(sent.percentage)) <= 0.00005 + kFloatNoise;
+  }
+  return selected.timestamp == sent.timestamp &&
+         std::fabs(static_cast<double>(selected.percentage) - static_cast<double>(sent.percentage)) <= kFloatNoise;
+}
+
+// Is `remote` 3.11's shared web echo of the push older firmware (5c88962) made for this very local
+// event? That firmware sent a paragraph-start anchor (.../p[k]); 3.11 later serves it from
+// reading_progress at server time, newer than the event, and resolving it maps to the paragraph
+// START, possibly pages back. Narrow evidence, all required: `oldAnchor` (what that firmware
+// pushed for this event, recomputed from the same layout) is non-empty; the remote is the shared
+// web record and not a web reset; and readbackConfirms() holds for that push -- the exact anchor,
+// the same document, a time at or after the event, the four-decimal-rounded percentage. A web
+// reread, another anchor, another percentage or an older record is not it.
+inline bool sharedEchoOfOldPush(const std::string& document, const std::string& oldAnchor, const float oldPercentage,
+                         const uint64_t eventTimestamp, const BookOrbitProgress& remote) {
+  if (oldAnchor.empty() || !remote.isSharedWebRecord() || remote.isWebReset() || eventTimestamp == 0) return false;
+  BookOrbitProgress sent;
+  sent.document = document;
+  sent.progress = oldAnchor;
+  sent.percentage = oldPercentage;
+  sent.timestamp = static_cast<int64_t>(eventTimestamp);
+  return readbackConfirms(sent, remote);
+}
 
 /**
  * HTTP client for the BookOrbit-specific API surface: authentication/test-connection, progress
@@ -149,7 +203,13 @@ class BookOrbitSyncClient {
     // Normal pushes require a readback. A mismatch preserves local progress and must not
     // trigger another PUT in this transaction. Reset-start acknowledgement uses raw PUT:
     // BookOrbit deliberately keeps returning its synthetic reset until advance converges.
-    Error updateProgressAndVerify(const BookOrbitProgress& progress, const AbortCallback& shouldAbort = nullptr);
+    // `selected` (optional) receives the readback record whenever the GET succeeded, so callers
+    // can tell "another device is newer" from "the server kept an older but further position".
+    // A readback served as the shared web record ("web"/"bookorbit-web", server time >= ours)
+    // with our exact XPath and percentage counts as confirmed: BookOrbit 3.11 echoes accepted
+    // pushes that way.
+    Error updateProgressAndVerify(const BookOrbitProgress& progress, const AbortCallback& shouldAbort = nullptr,
+                                  BookOrbitProgress* selected = nullptr);
 
     /**
      * POST .../plugin/page-stats for one document. Moved here unchanged (payload shape, server

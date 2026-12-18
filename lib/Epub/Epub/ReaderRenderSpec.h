@@ -21,4 +21,6 @@ struct ReaderRenderSpec {
   bool embeddedStyle = true;
   uint8_t imageRendering = 0;
   bool focusReadingEnabled = false;
+  // paragraph_indent::Mode (ParagraphIndent.h). Moves line breaks only, never text offsets.
+  uint8_t paragraphIndent = 0;
 };

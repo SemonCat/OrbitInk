@@ -2,6 +2,7 @@
 
 #include "activities/Activity.h"
 #include "util/BookOrbitAutoSync.h"
+#include "util/ProgressSyncDeferred.h"
 
 /**
  * "Sync Now" manual trigger for BookOrbit progress sync, reachable from BookOrbitSettingsActivity.
@@ -29,5 +30,14 @@ class BookOrbitManualSyncActivity final : public Activity {
   State state = SYNCING;
   BookOrbitAutoSync::SyncNowResult result = BookOrbitAutoSync::SyncNowResult::ALREADY_SYNCED;
   std::string errorDetail;
+  // Durable per-book state after this attempt (local / pending / verified / needs attention).
+  BookOrbitSyncState::State bookState = BookOrbitSyncState::State::Local;
+  // "When positions differ": which way BookOrbit is (KEPT_LOCAL, CHOICE_NEEDED), whether the Ask
+  // question was put on screen yet (once), and whether it was left with Back.
+  PositionDifferencePolicy::Direction direction = PositionDifferencePolicy::Direction::Unknown;
+  bool choiceShown = false;
+  bool choiceDismissed = false;
   void performSync();
+  void askPositionChoice();
+  void refreshBookState();
 };

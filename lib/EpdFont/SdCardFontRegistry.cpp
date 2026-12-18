@@ -3,8 +3,11 @@
 #include <HalStorage.h>
 #include <Logging.h>
 
+#include "EmbeddedFontAsset.h"
+
 #include <algorithm>
 #include <cstring>
+#include <strings.h>
 
 // --- SdCardFontFamilyInfo helpers ---
 
@@ -32,6 +35,22 @@ const SdCardFontFileInfo* SdCardFontFamilyInfo::findNearestSize(const uint8_t po
     }
   }
   return best;
+}
+
+bool SdCardFontFamilyInfo::hasRealFiles() const {
+  if (!vectorPath.empty()) return true;
+  for (const auto& f : files) {
+    if (!f.embedded) return true;
+  }
+  return false;
+}
+
+uint32_t SdCardFontFamilyInfo::realSizeMask() const {
+  uint32_t mask = 0;
+  for (const auto& f : files) {
+    if (!f.embedded && f.pointSize < 32) mask |= uint32_t{1} << f.pointSize;
+  }
+  return mask;
 }
 
 bool SdCardFontFamilyInfo::hasSize(uint8_t size) const {
@@ -95,6 +114,44 @@ bool SdCardFontRegistry::parseFilename(const char* filename, uint8_t& size, uint
   return true;
 }
 
+namespace {
+bool endsWithNoCase(const char* s, const char* suffix) {
+  const size_t n = strlen(s);
+  const size_t m = strlen(suffix);
+  if (n <= m) return false;
+  return strcasecmp(s + n - m, suffix) == 0;
+}
+bool containsNoCase(const char* s, const char* token) {
+  const size_t m = strlen(token);
+  for (; *s; ++s) {
+    if (strncasecmp(s, token, m) == 0) return true;
+  }
+  return false;
+}
+int vectorFileRank(const char* name) {
+  static constexpr const char* kNonRegular[] = {"bold", "italic", "oblique", "light", "thin", "black",
+                                                "medium", "semi", "heavy", "extra", "condensed"};
+  for (const char* token : kNonRegular) {
+    if (containsNoCase(name, token)) return 1;
+  }
+  return 0;
+}
+}  // namespace
+
+bool SdCardFontRegistry::isVectorFontFilename(const char* filename) {
+  if (filename == nullptr || filename[0] == '.' || filename[0] == '_') return false;
+  return endsWithNoCase(filename, ".ttf") || endsWithNoCase(filename, ".otf") || endsWithNoCase(filename, ".ttc") ||
+         endsWithNoCase(filename, ".otc");
+}
+
+bool SdCardFontRegistry::preferVectorFile(const char* candidate, const char* current) {
+  if (current == nullptr || current[0] == '\0') return true;
+  const int a = vectorFileRank(candidate);
+  const int b = vectorFileRank(current);
+  if (a != b) return a < b;
+  return strcmp(candidate, current) < 0;
+}
+
 void SdCardFontRegistry::scanDirectory(const char* dirPath, SdCardFontFamilyInfo& family) {
   HalFile dir = Storage.open(dirPath);
   if (!dir || !dir.isDirectory()) return;
@@ -113,6 +170,14 @@ void SdCardFontRegistry::scanDirectory(const char* dirPath, SdCardFontFamilyInfo
 
     // Skip macOS resource fork files (._*) and other hidden files
     if (nameBuffer[0] == '.' || nameBuffer[0] == '_') continue;
+
+#if CROSSPOINT_VECTOR_FONTS
+    if (isVectorFontFilename(nameBuffer)) {
+      const char* current = family.vectorPath.empty() ? nullptr : strrchr(family.vectorPath.c_str(), '/') + 1;
+      if (preferVectorFile(nameBuffer, current)) family.vectorPath = std::string(dirPath) + "/" + nameBuffer;
+      continue;
+    }
+#endif
 
     uint8_t size, style;
     if (!parseFilename(nameBuffer, size, style)) continue;
@@ -181,7 +246,7 @@ void SdCardFontRegistry::scanRoot(const char* rootPath, std::vector<SdCardFontFa
       std::string subDirPath = std::string(rootPath) + "/" + nameBuffer;
       SdCardFontRegistry::scanDirectory(subDirPath.c_str(), family);
 
-      if (!family.files.empty()) {
+      if (!family.files.empty() || family.hasVector()) {
         out.push_back(std::move(family));
         LOG_DBG("SDREG", "Found family: %s (%d files) in %s", out.back().name.c_str(),
                 static_cast<int>(out.back().files.size()), rootPath);
@@ -209,9 +274,51 @@ bool SdCardFontRegistry::discover() {
   if (static_cast<int>(families_.size()) > MAX_SD_FAMILIES) {
     families_.resize(MAX_SD_FAMILIES);
   }
+  if (embedded_font::linkedAsset() != nullptr) addEmbeddedFamilies(families_);
 
   LOG_DBG("SDREG", "Discovery complete: %d families", static_cast<int>(families_.size()));
   return !families_.empty();
+}
+
+void SdCardFontRegistry::addEmbeddedFamilies(std::vector<SdCardFontFamilyInfo>& families) {
+  const auto fill = [](SdCardFontFamilyInfo& family) {
+    for (const uint8_t size : embedded_font::POINT_SIZES) {
+      if (family.findFile(size)) continue;  // a real file of this size wins
+      SdCardFontFileInfo file;
+      file.pointSize = size;
+      file.style = 0;
+      file.embedded = true;
+      family.files.push_back(file);
+    }
+    std::sort(family.files.begin(), family.files.end(),
+              [](const SdCardFontFileInfo& a, const SdCardFontFileInfo& b) { return a.pointSize < b.pointSize; });
+  };
+  bool haveEmbedded = false;
+  for (auto& family : families) {
+    if (family.name == embedded_font::LEGACY_SD_FAMILY) fill(family);
+    if (family.name == embedded_font::FAMILY_NAME) {
+      fill(family);
+      family.displayName = embedded_font::DISPLAY_NAME;
+      haveEmbedded = true;
+    }
+  }
+  if (!haveEmbedded) {
+    SdCardFontFamilyInfo family;
+    family.name = embedded_font::FAMILY_NAME;
+    family.displayName = embedded_font::DISPLAY_NAME;
+    fill(family);
+    // Keep the cap: the embedded family is always offered, an SD family makes room.
+    if (static_cast<int>(families.size()) >= MAX_SD_FAMILIES) families.pop_back();
+    families.push_back(std::move(family));
+  }
+  std::sort(families.begin(), families.end(),
+            [](const SdCardFontFamilyInfo& a, const SdCardFontFamilyInfo& b) { return a.name < b.name; });
+}
+
+const SdCardFontFamilyInfo* SdCardFontRegistry::findFamilyOrEmbedded(const std::string& name) const {
+  if (const auto* family = findFamily(name)) return family;
+  if (name == embedded_font::LEGACY_SD_FAMILY) return findFamily(embedded_font::FAMILY_NAME);
+  return nullptr;
 }
 
 const char* SdCardFontRegistry::findFamilyRoot(const char* familyName) {

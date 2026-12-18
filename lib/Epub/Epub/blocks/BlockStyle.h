@@ -37,6 +37,10 @@ struct BlockStyle {
   // NOT propagated through getCombinedBlockStyle so it can't leak into sibling blocks.
   bool fromBrElement = false;
 
+  // Layout-only: this block never takes a paragraph first-line indent (table cells). Not
+  // serialized -- a laid-out line already carries its resolved x positions.
+  bool suppressParagraphIndent = false;
+
   // Combined insets (margin + padding)
   [[nodiscard]] int16_t leftInset() const { return marginLeft + paddingLeft; }
   [[nodiscard]] int16_t rightInset() const { return marginRight + paddingRight; }
@@ -103,6 +107,9 @@ struct BlockStyle {
       result.isRtl = isRtl;
       result.directionDefined = true;
     }
+
+    // A paragraph nested in a table cell stays unindented like the cell itself.
+    result.suppressParagraphIndent = suppressParagraphIndent || child.suppressParagraphIndent;
 
     // fromBrElement is consumed by startNewTextBlock when an empty <br> block
     // is merged with the following paragraph; never propagate it further.

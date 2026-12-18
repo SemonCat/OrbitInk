@@ -11,6 +11,17 @@ from pathlib import Path
 
 from x3_ota_source_inputs import PROJECT_PATHS
 
+# X4C target sources. Kept out of PROJECT_PATHS on purpose: that list also seals the X3 release's
+# corresponding-source inputs, which this port leaves byte-identical.
+X4C_PATHS = ["partitions_x4c.csv", "docs/x4c-zh-tw-custom.md"]
+# Optional second SDK pin (X4C); recorded when the exported commit has it.
+X4C_SDK = "freeink-sdk-x4c"
+
+
+def gitlink(root, head, path):
+    result = subprocess.run(["git", "rev-parse", f"{head}:{path}"], cwd=root, capture_output=True, text=True)
+    return result.stdout.strip() if result.returncode == 0 else None
+
 
 def export(root, head, out):
     actual = subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=root, text=True).strip()
@@ -18,7 +29,9 @@ def export(root, head, out):
     if actual != head or status:
         raise ValueError("export requires exact clean committed HEAD")
     sdk = subprocess.check_output(["git", "rev-parse", f"{head}:freeink-sdk"], cwd=root, text=True).strip()
-    data = subprocess.check_output(["git", "archive", "--format=tar", head, *PROJECT_PATHS], cwd=root)
+    x4c_sdk = gitlink(root, head, X4C_SDK)
+    extra = [p for p in X4C_PATHS if gitlink(root, head, p)] if x4c_sdk else []
+    data = subprocess.check_output(["git", "archive", "--format=tar", head, *PROJECT_PATHS, *extra], cwd=root)
     hashes = {}
     with tarfile.open(fileobj=io.BytesIO(data)) as archive:
         for member in archive:
@@ -33,6 +46,9 @@ def export(root, head, out):
                "sdk_gitlink_import_argv": ["git", "update-index", "--add", "--cacheinfo",
                                            f"160000,{sdk},freeink-sdk"],
                "files": hashes, "history_exported": False,
+               **({"freeink_sdk_x4c_gitlink": x4c_sdk,
+                   "sdk_x4c_gitlink_import_argv": ["git", "update-index", "--add", "--cacheinfo",
+                                                   f"160000,{x4c_sdk},{X4C_SDK}"]} if x4c_sdk else {}),
                "publication_gate": "parent inspection and acceptance required"}
     raw = (json.dumps(receipt, indent=2, sort_keys=True) + "\n").encode()
     with tarfile.open(fileobj=io.BytesIO(data)) as archive, out.open("xb") as stream:
@@ -45,6 +61,8 @@ def export(root, head, out):
             output.addfile(info, io.BytesIO(raw))
     print(f"Prepared {out}; {len(hashes)} source files; parent inspection still required")
     print(f"Required in inspected import checkout: git update-index --add --cacheinfo 160000,{sdk},freeink-sdk")
+    if x4c_sdk:
+        print(f"Required in inspected import checkout: git update-index --add --cacheinfo 160000,{x4c_sdk},{X4C_SDK}")
 
 
 def main():

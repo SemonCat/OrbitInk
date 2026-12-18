@@ -4,6 +4,7 @@
 #include <algorithm>
 #include <string>
 #include <utility>
+#include <cstdint>
 #include <vector>
 
 #include "FootnoteEntry.h"
@@ -81,6 +82,11 @@ class Page {
   // the list of block index and line numbers on this page
   std::vector<std::shared_ptr<PageElement>> elements;
   std::vector<FootnoteEntry> footnotes;
+  // Visible-text offset (Epub/VisibleText.h) of the first text line laid out on this page;
+  // UINT32_MAX for a page without text (image/rule only). Not part of the serialized page body:
+  // the section's visible-offset LUT stores it. Set only while the page is being laid out; a page
+  // loaded from the section file leaves it unset (query Section for the LUT entry instead).
+  uint32_t visibleTextOffset = UINT32_MAX;
   static constexpr uint16_t MAX_FOOTNOTES_PER_PAGE = 16;
 
   void addFootnote(const char* number, const char* href) {

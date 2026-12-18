@@ -92,6 +92,18 @@ class HalDisplay {
   void writeGrayscalePlaneStrip(bool lsbPlane, const uint8_t* rows, uint16_t yStart, uint16_t numRows);
   bool supportsStripGrayscale() const;
 
+  // X4C only (freeink-sdk f588436): while a book page is presented the panel drivers use their
+  // reading waveforms (stock page turns, and one-pass text anti-aliasing when the driver's text AA
+  // buffers were allocated). No-op on the X3 and the simulator. Use ReaderUtils::ReaderRefreshScope.
+  void setReaderRefresh(bool reading);
+  // X4C only: overlay passes keep every gray level (image pages); no-op elsewhere.
+  void setOverlayFullTone(bool fullTone);
+  // True when the text-AA overlay and its B/W base are shown by ONE waveform right now:
+  // displayGrayscaleBase() then defers the base and displayGrayBuffer() shows base and grays
+  // together. Only inside a reader scope on an X4C driver with text AA; false everywhere else,
+  // including after the driver failed to allocate its text AA buffers.
+  bool combinedTextGrayscale() const;
+
   // Runtime geometry passthrough
   uint16_t getDisplayWidth() const;
   uint16_t getDisplayHeight() const;

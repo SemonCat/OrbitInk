@@ -16,6 +16,9 @@
 #include <PerfTrace.h>
 #include <SPI.h>
 #include <WiFi.h>
+#if defined(ORBITINK_TARGET_X4C) && ORBITINK_TARGET_X4C
+#include <XteinkDetect.h>
+#endif
 #include <builtinFonts/all.h>
 #include <esp_ota_ops.h>
 
@@ -40,6 +43,7 @@
 #include "activities/ActivityManager.h"
 #include "activities/settings/BookOrbitSetupGuideActivity.h"
 #include "activities/settings/SdFirmwareUpdateActivity.h"
+#include "activities/settings/X4cRecoveryActivity.h"
 #include "components/UITheme.h"
 #include "fontIds.h"
 #include "images/LoadingIcon.h"
@@ -53,6 +57,8 @@
 #include "util/ProgressSyncReceipt.h"
 #include "util/ProgressSyncRetry.h"
 #include "util/ScreenshotUtil.h"
+#include "util/DeviceTarget.h"
+#include "BlePageTurnerHost.h"
 
 GfxRenderer renderer(display);
 MappedInputManager mappedInputManager(gpio, renderer);
@@ -63,68 +69,118 @@ FontCacheManager fontCacheManager(renderer.getFontMap(), renderer.getSdCardFonts
 static unsigned long allowSleepAt = 0;
 
 // Fonts
+// ORBITINK_EMBEDDED_ZH_TW_FONT images (scripts/embedded_font_build.py) leave the built-in Noto
+// Serif/Sans italic and bold-italic styles unlinked to make room for the embedded zh-TW font:
+// EpdFontFamily resolves a missing italic to regular and a missing bold-italic to bold, so both
+// families keep every size and real metrics; their font ids differ (fontIds.h), so no section
+// cache crosses variants.
+#if defined(ORBITINK_EMBEDDED_ZH_TW_FONT) && ORBITINK_EMBEDDED_ZH_TW_FONT
+#define ORBITINK_BUILTIN_ITALIC(font) nullptr
+#else
+#define ORBITINK_BUILTIN_ITALIC(font) (&font)
+#endif
 EpdFont notoserif14RegularFont(&notoserif_14_regular);
 EpdFont notoserif14BoldFont(&notoserif_14_bold);
+#if !(defined(ORBITINK_EMBEDDED_ZH_TW_FONT) && ORBITINK_EMBEDDED_ZH_TW_FONT)
 EpdFont notoserif14ItalicFont(&notoserif_14_italic);
+#endif
+#if !(defined(ORBITINK_EMBEDDED_ZH_TW_FONT) && ORBITINK_EMBEDDED_ZH_TW_FONT)
 EpdFont notoserif14BoldItalicFont(&notoserif_14_bolditalic);
-EpdFontFamily notoserif14FontFamily(&notoserif14RegularFont, &notoserif14BoldFont, &notoserif14ItalicFont,
-                                    &notoserif14BoldItalicFont);
+#endif
+EpdFontFamily notoserif14FontFamily(&notoserif14RegularFont, &notoserif14BoldFont, ORBITINK_BUILTIN_ITALIC(notoserif14ItalicFont),
+                                    ORBITINK_BUILTIN_ITALIC(notoserif14BoldItalicFont));
 #ifndef OMIT_FONTS
 EpdFont notoserif10RegularFont(&notoserif_10_regular);
 EpdFont notoserif10BoldFont(&notoserif_10_bold);
+#if !(defined(ORBITINK_EMBEDDED_ZH_TW_FONT) && ORBITINK_EMBEDDED_ZH_TW_FONT)
 EpdFont notoserif10ItalicFont(&notoserif_10_italic);
+#endif
+#if !(defined(ORBITINK_EMBEDDED_ZH_TW_FONT) && ORBITINK_EMBEDDED_ZH_TW_FONT)
 EpdFont notoserif10BoldItalicFont(&notoserif_10_bolditalic);
-EpdFontFamily notoserif10FontFamily(&notoserif10RegularFont, &notoserif10BoldFont, &notoserif10ItalicFont,
-                                    &notoserif10BoldItalicFont);
+#endif
+EpdFontFamily notoserif10FontFamily(&notoserif10RegularFont, &notoserif10BoldFont, ORBITINK_BUILTIN_ITALIC(notoserif10ItalicFont),
+                                    ORBITINK_BUILTIN_ITALIC(notoserif10BoldItalicFont));
 EpdFont notoserif12RegularFont(&notoserif_12_regular);
 EpdFont notoserif12BoldFont(&notoserif_12_bold);
+#if !(defined(ORBITINK_EMBEDDED_ZH_TW_FONT) && ORBITINK_EMBEDDED_ZH_TW_FONT)
 EpdFont notoserif12ItalicFont(&notoserif_12_italic);
+#endif
+#if !(defined(ORBITINK_EMBEDDED_ZH_TW_FONT) && ORBITINK_EMBEDDED_ZH_TW_FONT)
 EpdFont notoserif12BoldItalicFont(&notoserif_12_bolditalic);
-EpdFontFamily notoserif12FontFamily(&notoserif12RegularFont, &notoserif12BoldFont, &notoserif12ItalicFont,
-                                    &notoserif12BoldItalicFont);
+#endif
+EpdFontFamily notoserif12FontFamily(&notoserif12RegularFont, &notoserif12BoldFont, ORBITINK_BUILTIN_ITALIC(notoserif12ItalicFont),
+                                    ORBITINK_BUILTIN_ITALIC(notoserif12BoldItalicFont));
 EpdFont notoserif16RegularFont(&notoserif_16_regular);
 EpdFont notoserif16BoldFont(&notoserif_16_bold);
+#if !(defined(ORBITINK_EMBEDDED_ZH_TW_FONT) && ORBITINK_EMBEDDED_ZH_TW_FONT)
 EpdFont notoserif16ItalicFont(&notoserif_16_italic);
+#endif
+#if !(defined(ORBITINK_EMBEDDED_ZH_TW_FONT) && ORBITINK_EMBEDDED_ZH_TW_FONT)
 EpdFont notoserif16BoldItalicFont(&notoserif_16_bolditalic);
-EpdFontFamily notoserif16FontFamily(&notoserif16RegularFont, &notoserif16BoldFont, &notoserif16ItalicFont,
-                                    &notoserif16BoldItalicFont);
+#endif
+EpdFontFamily notoserif16FontFamily(&notoserif16RegularFont, &notoserif16BoldFont, ORBITINK_BUILTIN_ITALIC(notoserif16ItalicFont),
+                                    ORBITINK_BUILTIN_ITALIC(notoserif16BoldItalicFont));
 EpdFont notoserif18RegularFont(&notoserif_18_regular);
 EpdFont notoserif18BoldFont(&notoserif_18_bold);
+#if !(defined(ORBITINK_EMBEDDED_ZH_TW_FONT) && ORBITINK_EMBEDDED_ZH_TW_FONT)
 EpdFont notoserif18ItalicFont(&notoserif_18_italic);
+#endif
+#if !(defined(ORBITINK_EMBEDDED_ZH_TW_FONT) && ORBITINK_EMBEDDED_ZH_TW_FONT)
 EpdFont notoserif18BoldItalicFont(&notoserif_18_bolditalic);
-EpdFontFamily notoserif18FontFamily(&notoserif18RegularFont, &notoserif18BoldFont, &notoserif18ItalicFont,
-                                    &notoserif18BoldItalicFont);
+#endif
+EpdFontFamily notoserif18FontFamily(&notoserif18RegularFont, &notoserif18BoldFont, ORBITINK_BUILTIN_ITALIC(notoserif18ItalicFont),
+                                    ORBITINK_BUILTIN_ITALIC(notoserif18BoldItalicFont));
 
 EpdFont notosans10RegularFont(&notosans_10_regular);
 EpdFont notosans10BoldFont(&notosans_10_bold);
+#if !(defined(ORBITINK_EMBEDDED_ZH_TW_FONT) && ORBITINK_EMBEDDED_ZH_TW_FONT)
 EpdFont notosans10ItalicFont(&notosans_10_italic);
+#endif
+#if !(defined(ORBITINK_EMBEDDED_ZH_TW_FONT) && ORBITINK_EMBEDDED_ZH_TW_FONT)
 EpdFont notosans10BoldItalicFont(&notosans_10_bolditalic);
-EpdFontFamily notosans10FontFamily(&notosans10RegularFont, &notosans10BoldFont, &notosans10ItalicFont,
-                                   &notosans10BoldItalicFont);
+#endif
+EpdFontFamily notosans10FontFamily(&notosans10RegularFont, &notosans10BoldFont, ORBITINK_BUILTIN_ITALIC(notosans10ItalicFont),
+                                   ORBITINK_BUILTIN_ITALIC(notosans10BoldItalicFont));
 EpdFont notosans12RegularFont(&notosans_12_regular);
 EpdFont notosans12BoldFont(&notosans_12_bold);
+#if !(defined(ORBITINK_EMBEDDED_ZH_TW_FONT) && ORBITINK_EMBEDDED_ZH_TW_FONT)
 EpdFont notosans12ItalicFont(&notosans_12_italic);
+#endif
+#if !(defined(ORBITINK_EMBEDDED_ZH_TW_FONT) && ORBITINK_EMBEDDED_ZH_TW_FONT)
 EpdFont notosans12BoldItalicFont(&notosans_12_bolditalic);
-EpdFontFamily notosans12FontFamily(&notosans12RegularFont, &notosans12BoldFont, &notosans12ItalicFont,
-                                   &notosans12BoldItalicFont);
+#endif
+EpdFontFamily notosans12FontFamily(&notosans12RegularFont, &notosans12BoldFont, ORBITINK_BUILTIN_ITALIC(notosans12ItalicFont),
+                                   ORBITINK_BUILTIN_ITALIC(notosans12BoldItalicFont));
 EpdFont notosans14RegularFont(&notosans_14_regular);
 EpdFont notosans14BoldFont(&notosans_14_bold);
+#if !(defined(ORBITINK_EMBEDDED_ZH_TW_FONT) && ORBITINK_EMBEDDED_ZH_TW_FONT)
 EpdFont notosans14ItalicFont(&notosans_14_italic);
+#endif
+#if !(defined(ORBITINK_EMBEDDED_ZH_TW_FONT) && ORBITINK_EMBEDDED_ZH_TW_FONT)
 EpdFont notosans14BoldItalicFont(&notosans_14_bolditalic);
-EpdFontFamily notosans14FontFamily(&notosans14RegularFont, &notosans14BoldFont, &notosans14ItalicFont,
-                                   &notosans14BoldItalicFont);
+#endif
+EpdFontFamily notosans14FontFamily(&notosans14RegularFont, &notosans14BoldFont, ORBITINK_BUILTIN_ITALIC(notosans14ItalicFont),
+                                   ORBITINK_BUILTIN_ITALIC(notosans14BoldItalicFont));
 EpdFont notosans16RegularFont(&notosans_16_regular);
 EpdFont notosans16BoldFont(&notosans_16_bold);
+#if !(defined(ORBITINK_EMBEDDED_ZH_TW_FONT) && ORBITINK_EMBEDDED_ZH_TW_FONT)
 EpdFont notosans16ItalicFont(&notosans_16_italic);
+#endif
+#if !(defined(ORBITINK_EMBEDDED_ZH_TW_FONT) && ORBITINK_EMBEDDED_ZH_TW_FONT)
 EpdFont notosans16BoldItalicFont(&notosans_16_bolditalic);
-EpdFontFamily notosans16FontFamily(&notosans16RegularFont, &notosans16BoldFont, &notosans16ItalicFont,
-                                   &notosans16BoldItalicFont);
+#endif
+EpdFontFamily notosans16FontFamily(&notosans16RegularFont, &notosans16BoldFont, ORBITINK_BUILTIN_ITALIC(notosans16ItalicFont),
+                                   ORBITINK_BUILTIN_ITALIC(notosans16BoldItalicFont));
 EpdFont notosans18RegularFont(&notosans_18_regular);
 EpdFont notosans18BoldFont(&notosans_18_bold);
+#if !(defined(ORBITINK_EMBEDDED_ZH_TW_FONT) && ORBITINK_EMBEDDED_ZH_TW_FONT)
 EpdFont notosans18ItalicFont(&notosans_18_italic);
+#endif
+#if !(defined(ORBITINK_EMBEDDED_ZH_TW_FONT) && ORBITINK_EMBEDDED_ZH_TW_FONT)
 EpdFont notosans18BoldItalicFont(&notosans_18_bolditalic);
-EpdFontFamily notosans18FontFamily(&notosans18RegularFont, &notosans18BoldFont, &notosans18ItalicFont,
-                                   &notosans18BoldItalicFont);
+#endif
+EpdFontFamily notosans18FontFamily(&notosans18RegularFont, &notosans18BoldFont, ORBITINK_BUILTIN_ITALIC(notosans18ItalicFont),
+                                   ORBITINK_BUILTIN_ITALIC(notosans18BoldItalicFont));
 
 #endif  // OMIT_FONTS
 
@@ -207,7 +263,18 @@ static void silentRestartTo(const uint32_t target, const char* label) {
   ESP.restart();
 }
 
-void silentRestartToReaderWithSync() { silentRestartTo(SILENT_REBOOT_TARGET_READER_OPEN_SYNC, "reader+sync"); }
+void silentRestartToReaderWithSync() {
+  silentRestartTo(SILENT_REBOOT_TARGET_READER_OPEN_SYNC, "reader+sync");
+  // Reached only when no reboot happened: a deep sleep is in progress (sleep wins, nothing to do)
+  // or ESP.restart() returned (the host simulator). The boot path would have opened the reader
+  // with the open sync (setup(): goToReader(..., checkRemoteProgress=true)); run that same sync
+  // before the already-queued reader enters, so the simulator matches the device. A device that
+  // reboots never gets here, so it never syncs twice.
+  if (!deepSleepInProgress) {
+    silentRebootMagic = 0;  // no boot consumed it
+    activityManager.syncBeforeEnteringReader(APP_STATE.openEpubPath);
+  }
+}
 void silentRestartToHomeLibrary() { silentRestartTo(SILENT_REBOOT_TARGET_HOME_LIBRARY, "home-library"); }
 
 void waitForPowerRelease() {
@@ -255,6 +322,7 @@ static void sleepOnCriticalBattery() {
   LOG_INF("SLP", "Critical battery: sleeping without sleep screen, sync, writes or timer");
   HalPowerManager::Lock powerLock;
   deepSleepInProgress = true;
+  pageturner::beforeSleep();
   if (WiFi.getMode() != WIFI_MODE_NULL) {
     WiFi.disconnect(true);
     WiFi.mode(WIFI_OFF);
@@ -300,6 +368,8 @@ void enterDeepSleep(bool fromTimeout = false) {
   // TDA: the sleep screen carries the prompt; the sync below is refused.
   const bool lowBattery = LowBatteryGuard::warning();
   HalPowerManager::Lock powerLock;  // Ensure we are at normal CPU frequency for sleep preparation
+  // The radio goes first: a sleep-time sync may start Wi-Fi below, and the two never run together.
+  pageturner::beforeSleep();
   APP_STATE.lastSleepFromReader = activityManager.isReaderActivity();
   // Must be read before goToSleep() below replaces currentActivity with SleepActivity.
   const bool quickResumeCleanBaseView = activityManager.isQuickResumeBaseViewEligible();
@@ -366,7 +436,20 @@ static void returnToSleep(const ProgressSyncReceipt::Trigger trigger) {
   powerManager.startDeepSleep(gpio, nextSyncDelayMicros);
 }
 
-void setupDisplayAndFonts(bool seamless = false) {
+// Panel, render task and the built-in fonts only: no SD access (X4C recovery uses exactly this).
+static void setupDisplayAndBuiltinFonts(const bool seamless) {
+#if defined(ORBITINK_TARGET_X4C) && ORBITINK_TARGET_X4C
+  // X4C panel auto-detect (SSD1677 / UC8179 / UC8279 on the same pinout): the SDK's half-duplex VER
+  // probe picks the driver; it must run before display.begin() selects and initializes one. Same
+  // call site as CrossPoint 2.0.0 setupDisplayAndFonts(). NVS hw_calib/screenType is only read.
+  static bool controllerResolved = false;
+  if (!controllerResolved) {
+    controllerResolved = true;
+    if (freeink::applyXteinkDisplayController()) {
+      LOG_INF("MAIN", "Panel controller: UltraChip UC81xx variant selected");
+    }
+  }
+#endif
   display.begin(seamless);
   renderer.begin();
   activityManager.begin();
@@ -396,13 +479,123 @@ void setupDisplayAndFonts(bool seamless = false) {
   renderer.insertFont(UI_12_FONT_ID, ui12FontFamily);
   renderer.insertFont(SMALL_FONT_ID, smallFontFamily);
   renderer.insertFont(MASTHEAD_FONT_ID, mastheadFontFamily);
-
-  // Discover and load SD card fonts
   PERF_MARK("boot.builtin_fonts");
+}
+
+void setupDisplayAndFonts(bool seamless = false) {
+  setupDisplayAndBuiltinFonts(seamless);
+  // Discover and load SD card fonts
   sdFontSystem.begin(renderer);
 
   LOG_DBG("MAIN", "Fonts setup");
 }
+
+#if defined(ORBITINK_TARGET_X4C) && ORBITINK_TARGET_X4C
+// X4C early SD firmware recovery (docs/x4c-sd-recovery.md). Decided right after
+// LowBatteryGuard::checkAtBoot() -- which is a no-op on the X4C (X3-only guard): there is NO X4C
+// low-battery protection here or in recovery -- and before the SD card, stores, diagnostics, crash
+// dump, clock, SD fonts or any write, so corrupt settings, fonts or caches cannot stop it.
+static_assert(x4c_recovery::OTA_IMG_NEW == ESP_OTA_IMG_NEW && x4c_recovery::OTA_IMG_PENDING_VERIFY ==
+                  ESP_OTA_IMG_PENDING_VERIFY && x4c_recovery::OTA_IMG_VALID == ESP_OTA_IMG_VALID &&
+                  x4c_recovery::OTA_IMG_INVALID == ESP_OTA_IMG_INVALID &&
+                  x4c_recovery::OTA_IMG_ABORTED == ESP_OTA_IMG_ABORTED &&
+                  x4c_recovery::OTA_IMG_UNDEFINED == ESP_OTA_IMG_UNDEFINED,
+              "x4c_recovery slot states mirror esp_ota_img_states_t");
+
+static x4c_recovery::Wake recoveryWake(const HalGPIO::WakeupReason reason) {
+  switch (reason) {
+    case HalGPIO::WakeupReason::PowerButton: return x4c_recovery::Wake::PowerButton;
+    case HalGPIO::WakeupReason::AfterUSBPower: return x4c_recovery::Wake::UsbPower;
+    case HalGPIO::WakeupReason::AfterFlash: return x4c_recovery::Wake::AfterFlash;
+    case HalGPIO::WakeupReason::Timer: return x4c_recovery::Wake::Timer;
+    case HalGPIO::WakeupReason::Other: break;
+  }
+  return x4c_recovery::Wake::Reset;
+}
+
+// Physical DOWN (GPIO7), plus POWER on a deep-sleep button wake, held for HOLD_MS. Read-only; a
+// normal boot pays the ~30 ms debounce settle and one sample.
+static bool x4cRecoveryHeld(const HalGPIO::WakeupReason reason) {
+  x4c_recovery::HoldDetector detector(recoveryWake(reason));
+  for (int i = 0; i < 3; ++i) {  // commit InputManager's 5 ms debounce from its zero state
+    gpio.update();
+    delay(10);
+  }
+  for (;;) {
+    gpio.update();
+    const auto verdict =
+        detector.feed(millis(), gpio.isPressed(HalGPIO::BTN_DOWN), gpio.isPressed(HalGPIO::BTN_POWER));
+    if (verdict != x4c_recovery::HoldDetector::Verdict::Pending) {
+      return verdict == x4c_recovery::HoldDetector::Verdict::Enter;
+    }
+    delay(10);
+  }
+}
+
+// Recovery's idle sleep (x4c_recovery::IdleSleep). Writes nothing: no sleep screen or frame file,
+// no settings/state/receipt/diagnostics, no timer (startDeepSleep(gpio, 0) disables it). The
+// RenderLock waits out any render in flight and keeps the render task off the panel until reset;
+// startDeepSleep() unmounts the card only if recovery mounted it, holds the X4C rails and waits for
+// POWER to be released before arming its wake. The image is not confirmed: a PENDING_VERIFY slot
+// stays pending, so the reset of the next wake may roll back (rollback-capable bootloader only).
+[[noreturn]] static void sleepFromX4cRecovery() {
+  LOG_INF("MAIN", "X4C recovery idle %lu ms: deep sleep", static_cast<unsigned long>(x4c_recovery::IDLE_SLEEP_MS));
+  RenderLock lock;
+  GUI.drawPopup(renderer, "Recovery idle: sleeping. POWER wakes.");
+  display.deepSleep();
+  powerManager.startDeepSleep(gpio, 0);
+  for (;;) delay(1000);  // host builds only: startDeepSleep() does not return on the device
+}
+
+// Never returns: every exit is a restart (X4cRecoveryActivity, ActivityManager::lockToRecovery(),
+// or a completed flash) or sleepFromX4cRecovery(). setup()'s mark-valid is never reached, so a
+// PENDING_VERIFY image stays unconfirmed. Reads otadata; mounts the card only when
+// x4c_recovery::planFor() allows an install; writes nothing until the user has confirmed a
+// validated image in SdFirmwareUpdateActivity.
+[[noreturn]] static void runX4cRecovery() {
+  const esp_partition_t* running = esp_ota_get_running_partition();
+  const esp_partition_t* next = esp_ota_get_next_update_partition(nullptr);
+  esp_ota_img_states_t rawState = ESP_OTA_IMG_UNDEFINED;
+  const bool stateRead = running && esp_ota_get_state_partition(running, &rawState) == ESP_OK;
+  x4c_recovery::Slots slots;
+  slots.runningKnown = running != nullptr;
+  slots.distinctUpdateSlot = running && next && next != running && next->type == ESP_PARTITION_TYPE_APP &&
+                             next->address != running->address;
+  slots.running = x4c_recovery::slotStateFrom(stateRead, static_cast<uint32_t>(rawState));
+  const auto plan = x4c_recovery::planFor(slots);  // fails closed: anything uncertain never writes
+  const bool cardMounted = x4c_recovery::mountsCard(plan) && Storage.begin();
+  LOG_INF("MAIN", "X4C recovery: slot=%s next=%s state=%u read=%d plan=%u card=%d", running ? running->label : "?",
+          next ? next->label : "?", static_cast<unsigned>(slots.running), stateRead ? 1 : 0,
+          static_cast<unsigned>(plan), cardMounted ? 1 : 0);
+
+  setupDisplayAndBuiltinFonts(false);
+  ButtonNavigator::setMappedInputManager(mappedInputManager);
+  activityManager.lockToRecovery();
+  activityManager.replaceActivity(std::make_unique<X4cRecoveryActivity>(
+      renderer, mappedInputManager, x4c_recovery::screenFor(plan, cardMounted)));
+  // Recovery's own loop: input, the activity stack, the bounded idle sleep and a short delay --
+  // none of loop()'s battery diagnostics, sleep screen, sleep chord, screenshots, page turner, tilt,
+  // sync or timer.
+  x4c_recovery::IdleSleep idle(millis());
+  for (;;) {
+    x4c_recovery::IdleSleep::Pass pass;
+    pass.startMs = millis();
+    gpio.update();
+    pass.inputEdge = gpio.wasAnyPressed() || gpio.wasAnyReleased();
+    activityManager.loop();
+    pass.endMs = millis();
+    pass.busy = activityManager.preventAutoSleep() || activityManager.isFirmwareFlashing();
+    pass.settled = activityManager.isRenderSettled();
+    pass.powerHeld = gpio.isPressed(HalGPIO::BTN_POWER);
+    if (idle.due(pass)) sleepFromX4cRecovery();
+    if (activityManager.skipLoopDelay()) {
+      yield();
+    } else {
+      delay(20);
+    }
+  }
+}
+#endif
 
 // A missing file is configuration (nothing saved yet, or deliberately removed); a file that exists
 // but cannot be read on this wake is a card failure that must not be mistaken for configuration.
@@ -510,11 +703,20 @@ void setup() {
     LOG_INF("MAIN", "Critical battery: back to sleep before boot work");
     powerManager.startDeepSleep(gpio, 0);
   }
+#if defined(ORBITINK_TARGET_X4C) && ORBITINK_TARGET_X4C
+  if (x4cRecoveryHeld(gpio.getWakeupReason())) runX4cRecovery();
+#endif
   halTiltSensor.begin();
   halClock.begin();
   PERF_MARK("boot.hw");
 
-  LOG_INF("MAIN", "Hardware detect: %s", gpio.deviceIsX3() ? "X3" : "X4");
+  LOG_INF("MAIN", "Hardware detect: %s", device_target::name());
+#if defined(ORBITINK_TARGET_X4C) && ORBITINK_TARGET_X4C
+  // Acceptance evidence: large allocations (font arenas, cover decode buffers > 4 KiB) prefer PSRAM
+  // via CONFIG_SPIRAM_USE_MALLOC and fall back to internal RAM if PSRAM is absent or exhausted.
+  LOG_INF("MAIN", "PSRAM: %s, %u bytes free; internal heap %u free", psramFound() ? "present" : "ABSENT",
+          static_cast<unsigned>(ESP.getFreePsram()), static_cast<unsigned>(ESP.getFreeHeap()));
+#endif
 
   // SD Card Initialization
   // We need 6 open files concurrently when parsing a new chapter
@@ -547,6 +749,7 @@ void setup() {
   // guide, even if the credentials are cleared later. One guarded write; reader resume is unaffected.
   BookOrbitSetupGuideActivity::recordHandledIfConfigured();
   OPDS_STORE.loadFromFile();
+  pageturner::begin();
   UITheme::getInstance().reload();
   ButtonNavigator::setMappedInputManager(mappedInputManager);
   PERF_MARK("boot.stores");
@@ -561,10 +764,17 @@ void setup() {
       }
       break;
     case HalGPIO::WakeupReason::AfterUSBPower:
-      // If USB power caused a cold boot, go back to sleep
       LOG_DBG("MAIN", "Wakeup reason: After USB Power");
+#if defined(ORBITINK_TARGET_X4C) && ORBITINK_TARGET_X4C
+      // X4C (native S3 USB): a post-flash reset reads as POWERON with USB present. Sleeping here
+      // would strand the device in a USB-replug boot loop and drop USB Serial/JTAG, so stay up
+      // (CrossPoint 2.0.0 does the same for its X4C/X4 Pro builds).
+      break;
+#else
+      // If USB power caused a cold boot, go back to sleep
       returnToSleep(ProgressSyncReceipt::Trigger::UsbBoot);
       break;
+#endif
     case HalGPIO::WakeupReason::AfterFlash:
       // After flashing, just proceed to boot
     case HalGPIO::WakeupReason::Other:
@@ -596,7 +806,9 @@ void setup() {
       gpio.update();
       delay(10);
     }
-    if (gpio.isPressed(HalGPIO::BTN_UP)) {
+    // X4C: recovery was decided before the SD card and stores (x4cRecoveryHeld()); its BTN_UP is
+    // GPIO0, the ESP32-S3 download-mode strap, and is never a recovery key. This chord is X3 only.
+    if (!device_target::X4C && gpio.isPressed(HalGPIO::BTN_UP)) {
       recoveryFirmwareMode = true;
       LOG_INF("MAIN", "Recovery firmware mode (UP + POWER held at boot)");
     } else if (gpio.isPressed(HalGPIO::BTN_BACK)) {
@@ -822,6 +1034,9 @@ void loop() {
   BatteryDiagnostics::poll(gpio.wasUsbStateChanged());
   warnLowBattery();
   halTiltSensor.update(SETTINGS.tiltPageTurn, SETTINGS.orientation, activityManager.isReaderActivity());
+  // Bluetooth page turner: a delivered remote press becomes this loop's page-turn key frame.
+  const bool remoteActed = pageturner::tick();
+  mappedInputManager.beginRemoteFrame();
 
   renderer.setFadingFix(SETTINGS.fadingFix);
 
@@ -856,7 +1071,7 @@ void loop() {
   // it finishes, instead of having to prevent auto-sleep forever.
   const bool idleBaselineResetRequested = activityManager.consumeIdleTimerReset();
   if (gpio.wasAnyPressed() || gpio.wasAnyReleased() || gpio.wasTouchActivity() || halTiltSensor.hadActivity() ||
-      activityManager.preventAutoSleep() || idleBaselineResetRequested) {
+      remoteActed || activityManager.preventAutoSleep() || idleBaselineResetRequested) {
     lastActivityTime = millis();         // Reset inactivity timer
     powerManager.setPowerSaving(false);  // Restore normal CPU frequency on user activity
   }
@@ -927,6 +1142,7 @@ void loop() {
 
   const unsigned long activityStartTime = millis();
   activityManager.loop();
+  mappedInputManager.endRemoteFrame();
   const unsigned long activityDuration = millis() - activityStartTime;
 #if defined(ORBITINK_PERF_TRACE) && ORBITINK_PERF_TRACE
   // Print a few buffered timing marks while no render is in flight (see PerfTrace.h).
@@ -947,6 +1163,10 @@ void loop() {
   if (activityManager.skipLoopDelay()) {
     powerManager.setPowerSaving(false);  // Make sure we're at full performance when skipLoopDelay is requested
     yield();                             // Give FreeRTOS a chance to run tasks, but return immediately
+  } else if (pageturner::holdsCpu()) {
+    // The BLE radio needs a steady CPU clock while it is up or stopping.
+    powerManager.setPowerSaving(false);
+    delay(10);
   } else if (activityManager.canEnterReaderIdlePowerSaving() && !gpio.wasAnyPressed() && !gpio.wasAnyReleased()) {
     // X3 reader idle: drop to low power immediately, without the generic inactivity wait below --
     // the reader has nothing else to do while waiting for a page-turn button. Re-poll quickly

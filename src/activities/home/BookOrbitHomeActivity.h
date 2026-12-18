@@ -6,6 +6,7 @@
 #include "RecentBooksStore.h"
 #include "activities/Activity.h"
 #include "activities/ActivityManager.h"
+#include "util/BookOrbitLibraryStore.h"
 #include "util/ButtonNavigator.h"
 
 /**
@@ -16,12 +17,13 @@
  * No network and no EPUB parse on paint: titles/authors come from RECENT_BOOKS (the reader records
  * every open, so a just-downloaded and opened book is the hero next time), percentages from
  * RecentBookProgress (progress.bin + book.bin spine sizes, cached), and 已下載 markers from the
- * owner-scoped download index. A missing hero cover thumbnail is generated once AFTER the first
- * paint from the existing metadata cache, exactly like the legacy Home's loadRecentCovers().
+ * owner-scoped download index. A missing or invalid hero cover thumbnail is generated once AFTER the
+ * first paint, from book.bin or else an OPF-only parse (util/CoverThumb.h), never a full build.
  *
  * UI theme JOURNAL uses the same data, focus order and actions with the editorial layout in
  * components/themes/journal/JournalHomeLayout.h: cover-bearing hero plus two recent columns. Its
- * covers are exact-box thumbnails generated after paint, one per pass, bounded to the three shown.
+ * covers are exact-box thumbnails generated after paint, one per pass, bounded to the three shown;
+ * a slot without local art shows this account's already-cached catalog cover (never fetched here).
  */
 class BookOrbitHomeActivity final : public Activity {
  public:
@@ -43,6 +45,16 @@ class BookOrbitHomeActivity final : public Activity {
     RecentBook book;
     float percent = -1.0f;
     bool downloaded = false;  // a BookOrbit library copy for the current account
+    // Journal only: a book from the cached dashboard (continue elsewhere / next in series / want /
+    // recently added) filling a slot local books left free. book.path is set only when this
+    // account has the file; otherwise activating it opens the book's library detail.
+    bool remote = false;
+    std::string bookId;
+    const char* sourceLabel = nullptr;
+    // Covers only: this account's BookOrbit id (local downloaded or remote), and the cached catalog
+    // cover the Journal pass chose when the book has no usable local art ("" = the book's own).
+    std::string catalogId;
+    std::string coverPath;
   };
 
   const HomeMenuItem initialMenuItem;
@@ -55,6 +67,7 @@ class BookOrbitHomeActivity final : public Activity {
   bool firstRenderDone = false;
   bool coverPassDone = false;
   bool journal = false;
+  std::string stripSummary;  // Journal strip: goal / streak (cached dashboard) and local reading time
   // Journal cover boxes from the last layout, and whether a thumbnail generation was already
   // attempted for each shown slot (never retried within one Home visit).
   struct CoverBox {
@@ -84,6 +97,9 @@ class BookOrbitHomeActivity final : public Activity {
   void drawRow(const Shown& s, int x, int y, int w, int h, bool focused);
   void drawTile(const char* label, int x, int y, int w, int h, bool focused);
   void renderJournal();
+  // Journal: fills free slots from the cached dashboard (never the network) and builds the strip
+  // summary. `library` may be null (no account); `localIds` are the shown books' BookOrbit ids.
+  void loadDashboardShelf(BookOrbitLibrary::Store* library, const std::vector<std::string>& localIds);
   bool loadNextJournalCover();
   // Draws the slot's exact-box thumbnail centered in `box` when one exists, else a ruled placeholder.
   void drawJournalCover(int slot, int x, int y, int w, int h);

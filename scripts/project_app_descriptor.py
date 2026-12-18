@@ -32,7 +32,7 @@ const char crossfade_release_head[] = "CrossFade-HEAD:{head}";
 
 
 def install(env):
-    if env["PIOENV"] != "x3_zh_tw_custom":
+    if env["PIOENV"] not in ("x3_zh_tw_custom", "x4c_zh_tw_custom"):
         return
     root = Path(os.environ.get("CROSSFADE_RELEASE_ROOT", env["PROJECT_DIR"]))
     def git(*args):

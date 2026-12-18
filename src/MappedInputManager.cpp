@@ -7,6 +7,16 @@
 
 #include "CrossPointSettings.h"
 #include "components/UITheme.h"
+#include "util/SideButtonOrientation.h"
+
+static_assert(static_cast<int>(side_buttons::Orientation::LandscapeClockwise) == GfxRenderer::LandscapeClockwise &&
+                  static_cast<int>(side_buttons::Orientation::PortraitInverted) == GfxRenderer::PortraitInverted &&
+                  static_cast<int>(side_buttons::Orientation::LandscapeCounterClockwise) ==
+                      GfxRenderer::LandscapeCounterClockwise,
+              "side_buttons::Orientation must mirror GfxRenderer::Orientation");
+static_assert(static_cast<int>(side_buttons::Layout::NextPrev) == CrossPointSettings::NEXT_PREV &&
+                  static_cast<int>(side_buttons::Layout::Disabled) == CrossPointSettings::SIDE_BUTTONS_DISABLED,
+              "side_buttons::Layout must mirror CrossPointSettings::SIDE_BUTTON_LAYOUT");
 
 bool MappedInputManager::isNavDirectionSwapped() const {
   // Key the swap on the orientation the screen is *actually* rendered at, not the persisted reader
@@ -17,7 +27,17 @@ bool MappedInputManager::isNavDirectionSwapped() const {
          (orientation == GfxRenderer::PortraitInverted || orientation == GfxRenderer::LandscapeCounterClockwise);
 }
 
+bool MappedInputManager::remoteEdge(const Button button, bool (HalGPIO::*fn)(uint8_t) const) const {
+  if (remoteActive == REMOTE_NONE) return false;
+  // A remote press is an edge (pressed and released in one frame), never a held key.
+  if (fn != &HalGPIO::wasPressed && fn != &HalGPIO::wasReleased) return false;
+  return (button == Button::PageForward && remoteActive == REMOTE_NEXT) ||
+         (button == Button::PageBack && remoteActive == REMOTE_PREV);
+}
+
 bool MappedInputManager::mapButton(const Button button, bool (HalGPIO::*fn)(uint8_t) const) const {
+  // Checked before the side-key layout: a remote still turns pages with the side keys disabled.
+  if (remoteEdge(button, fn)) return true;
   const auto sideLayout = SETTINGS.sideButtonLayout;
   // The reader-specific table only applies while an actual reader activity is current (see
   // Activity::onEnter(), which sets this on every activity transition) AND the user has opted
@@ -48,27 +68,17 @@ bool MappedInputManager::mapButton(const Button button, bool (HalGPIO::*fn)(uint
       // Power button bypasses remapping.
       return (gpio.*fn)(HalGPIO::BTN_POWER);
     case Button::PageBack:
-      // Reader page navigation uses side buttons and can be swapped via settings.
-      switch (sideLayout) {
-        case CrossPointSettings::PREV_NEXT:
-          return (gpio.*fn)(HalGPIO::BTN_UP);
-        case CrossPointSettings::NEXT_PREV:
-          return (gpio.*fn)(HalGPIO::BTN_DOWN);
-        case CrossPointSettings::SIDE_BUTTONS_DISABLED:
-        default:
-          return false;
-      }
-    case Button::PageForward:
-      // Reader page navigation uses side buttons and can be swapped via settings.
-      switch (sideLayout) {
-        case CrossPointSettings::PREV_NEXT:
-          return (gpio.*fn)(HalGPIO::BTN_DOWN);
-        case CrossPointSettings::NEXT_PREV:
-          return (gpio.*fn)(HalGPIO::BTN_UP);
-        case CrossPointSettings::SIDE_BUTTONS_DISABLED:
-        default:
-          return false;
-      }
+    case Button::PageForward: {
+      // Reader page navigation uses side buttons, laid out by sideButtonLayout and, opt-in, swapped
+      // in landscape (CrossPoint 2.1 "Orient Side Buttons"; util/SideButtonOrientation.h).
+      const auto physical = side_buttons::pageButton(
+          static_cast<side_buttons::Layout>(sideLayout), button == Button::PageForward,
+          side_buttons::swapped(static_cast<side_buttons::Orientation>(renderer.getOrientation()),
+                                SETTINGS.sideButtonFollowOrientation != 0));
+      if (physical == side_buttons::Physical::Up) return (gpio.*fn)(HalGPIO::BTN_UP);
+      if (physical == side_buttons::Physical::Down) return (gpio.*fn)(HalGPIO::BTN_DOWN);
+      return false;
+    }
     case Button::NavNext:
       // Logical "next item" navigation: side Down + front Right, with the control axis flipped in
       // INVERTED / LANDSCAPE_CCW (frontButtonFollowOrientation) so it matches the rotated hint labels.
@@ -289,11 +299,12 @@ bool MappedInputManager::wasReleased(const Button button) const {
 
 bool MappedInputManager::isPressed(const Button button) const { return mapButton(button, &HalGPIO::isPressed); }
 
-bool MappedInputManager::wasAnyPressed() const { return gpio.wasAnyPressed(); }
+bool MappedInputManager::wasAnyPressed() const { return gpio.wasAnyPressed() || remoteFrameActive(); }
 
-bool MappedInputManager::wasAnyReleased() const { return gpio.wasAnyReleased(); }
+bool MappedInputManager::wasAnyReleased() const { return gpio.wasAnyReleased() || remoteFrameActive(); }
 
 unsigned long MappedInputManager::getHeldTime() const {
+  if (remoteFrameActive() && !gpio.wasAnyPressed() && !gpio.wasAnyReleased()) return 0;
   if (!gpio.wasAnyPressed() && !gpio.wasAnyReleased() && touchHeldOverrideValid &&
       millis() - touchHeldOverrideAt <= TOUCH_HELD_OVERRIDE_WINDOW_MS) {
     return touchHeldOverrideMs;

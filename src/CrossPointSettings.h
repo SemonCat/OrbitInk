@@ -111,7 +111,18 @@ class CrossPointSettings : public PersistableStore<CrossPointSettings> {
   // slot; fromJson() folds that range up (see LEGACY_FONT_SIZE_MAX).
   static constexpr uint8_t LEGACY_FONT_SIZE_MAX = 3;
   static constexpr uint8_t DEFAULT_FONT_POINT_SIZE = 14;
-  enum LINE_COMPRESSION { TIGHT = 0, NORMAL = 1, WIDE = 2, EXTRA_WIDE = 3, LINE_COMPRESSION_COUNT };
+  // Persisted by index under "readerLineSpacing" (see ReaderLineSpacing.h). 1..4 are the four
+  // spacings of earlier releases, whose files stored them as 0..3 under "lineSpacing".
+  enum LINE_COMPRESSION {
+    EXTRA_TIGHT = 0,
+    TIGHT = 1,
+    NORMAL = 2,
+    WIDE = 3,
+    EXTRA_WIDE = 4,
+    VERY_WIDE = 5,
+    WIDEST = 6,
+    LINE_COMPRESSION_COUNT
+  };
   enum PARAGRAPH_ALIGNMENT {
     JUSTIFIED = 0,
     LEFT_ALIGN = 1,
@@ -204,7 +215,16 @@ class CrossPointSettings : public PersistableStore<CrossPointSettings> {
   enum COVER_GRID_DIRECTION { COVER_GRID_VERTICAL = 0, COVER_GRID_HORIZONTAL = 1, COVER_GRID_DIRECTION_COUNT };
 
   // Image rendering in EPUB reader
-  enum IMAGE_RENDERING { IMAGES_DISPLAY = 0, IMAGES_PLACEHOLDER = 1, IMAGES_SUPPRESS = 2, IMAGE_RENDERING_COUNT };
+  // Image rendering in EPUB reader. IMAGES_DISPLAY_BW lays images out exactly like IMAGES_DISPLAY
+  // (same section cache) but draws them as a black/white dither, so an image page refreshes like
+  // a text page instead of taking the extra blank + grayscale passes.
+  enum IMAGE_RENDERING {
+    IMAGES_DISPLAY = 0,
+    IMAGES_PLACEHOLDER = 1,
+    IMAGES_SUPPRESS = 2,
+    IMAGES_DISPLAY_BW = 3,
+    IMAGE_RENDERING_COUNT
+  };
 
   enum TILT_PAGE_TURN { TILT_OFF = 0, TILT_NORMAL = 1, TILT_NVERTED = 2, TILT_PAGE_TURN_COUNT };
 
@@ -253,6 +273,10 @@ class CrossPointSettings : public PersistableStore<CrossPointSettings> {
   uint8_t frontButtonLayout = BACK_CONFIRM_LEFT_RIGHT;
   uint8_t sideButtonLayout = PREV_NEXT;
   uint8_t frontButtonFollowOrientation = 0;
+  // CrossPoint 2.1: reverse the side page-turn buttons while the reader is rendered in a landscape
+  // orientation, so the button nearer the start of the line turns back. Opt-in (0) as upstream;
+  // portrait and inverted portrait are unchanged.
+  uint8_t sideButtonFollowOrientation = 0;
   // Front button remap (logical -> hardware)
   // Used by MappedInputManager to translate logical buttons into physical front buttons.
   uint8_t frontButtonBack = FRONT_HW_BACK;
@@ -276,12 +300,21 @@ class CrossPointSettings : public PersistableStore<CrossPointSettings> {
   uint8_t fontPointSize = DEFAULT_FONT_POINT_SIZE;
   uint8_t lineSpacing = NORMAL;
   uint8_t paragraphAlignment = JUSTIFIED;
+  // First-line paragraph indent, paragraph_indent::Mode (lib/Epub/Epub/ParagraphIndent.h).
+  // 0 = the book's own indent, the behavior before this setting existed.
+  uint8_t paragraphIndent = 0;
   // Auto-sleep timeout setting (default 10 minutes). Legacy sleepTimeout enum values are migration-only.
   uint8_t sleepTimeoutMinutes = 10;
   // Periodic progress synchronization cadence. Stored as ProgressSyncSchedule::Interval; the
   // communicated default is one hour. OFF disables only timer wake, never manual/open/close/sleep
   // synchronization.
   uint8_t periodicSyncInterval = 2;
+  // BookOrbit sync, "When positions differ": what a newer BookOrbit position further ahead / further
+  // behind this device's place does (PositionDifferencePolicy::Action: 0 Jump to BookOrbit, 1 Ask
+  // each time, 2 Stay here). Missing or invalid values, including settings files from before these
+  // existed, read as the defaults: Jump when ahead, Stay when behind.
+  uint8_t bookOrbitWhenAhead = 0;
+  uint8_t bookOrbitWhenBehind = 2;
   // E-ink refresh frequency (default 15 pages)
   uint8_t refreshFrequency = REFRESH_15;
   uint8_t hyphenationEnabled = 0;
@@ -325,6 +358,11 @@ class CrossPointSettings : public PersistableStore<CrossPointSettings> {
   uint8_t focusReadingEnabled = 0;
   // SD card font family name (empty = use built-in fontFamily)
   char sdFontFamilyName[32] = "";
+  // UI font family (CrossPoint 2.1 "UI font"): empty = default (the reader family's UI sizes when it
+  // covers CJK, else the embedded OrbitInk Kai on embedded images). A named family renders UI text the
+  // built-in UI fonts cannot draw (all zh-TW UI text). Kept when the family is absent so it comes back
+  // with the card; SdCardFontSystem::activeUiFontName() says what is actually in use.
+  char uiFontFamilyName[32] = "";
   // Dictionary folder name under /dictionaries (empty = no dictionary)
   char dictionaryName[32] = "";
   // User-settable device name shown to companion apps (currently: KOReader sync's "device"
@@ -393,6 +431,13 @@ class CrossPointSettings : public PersistableStore<CrossPointSettings> {
   // X3 zh-TW only: the product default BookOrbit theme was moved to JOURNAL once (later user
   // choice is preserved; any other theme is left alone). See CustomZhTwProfile::journalMigration.
   uint8_t zhTwJournalProfileApplied = 0;
+  // 1 while the zh-TW profile's font is the embedded OrbitInk Kai because the profile chose it (no
+  // complete SD copy at the time). A complete SD GuanKiapTsingKhai found later then replaces it
+  // once; any user choice afterwards is kept (SdCardFontSystem::begin).
+  uint8_t zhTwEmbeddedFontAuto = 0;
+  // X4C embedded-font images only: the one-time reader quality step ran (CustomZhTwProfile::
+  // x4cEmbeddedReaderMigration). Set once, never cleared; later choices are the user's.
+  uint8_t zhTwX4cReaderProfileApplied = 0;
   // The first-run BookOrbit setup guide was handled: the user chose "Later", or BookOrbit was seen fully
   // configured once. Set once, never cleared (clearing credentials does not reset it); separate from the
   // credentials. See BookOrbitSetupPolicy.h and BookOrbitSetupGuideActivity::recordHandledIfConfigured.

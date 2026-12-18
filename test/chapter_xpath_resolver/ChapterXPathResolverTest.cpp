@@ -16,9 +16,9 @@
 
 namespace {
 
-using koxpath_detail::BoundedVisibleCharCounter;
+using koxpath_detail::BoundedOffsetXPathResolver;
+using koxpath_detail::BoundedVisibleTextCounter;
 using koxpath_detail::BoundedXPathParagraphResolver;
-using koxpath_detail::BoundedXPathProgressResolver;
 using koxpath_detail::MAX_XPATH_DEPTH;
 
 void feed(Print& scanner, const std::string& xhtml) {
@@ -33,8 +33,10 @@ std::string resolveParagraph(const std::string& xhtml, int targetParagraph, int 
   return resolver.hasMatch() ? resolver.getXPath() : "";
 }
 
+// Inclusive mode, as findXPathForProgress uses it: anchor after the target-th visible char.
 std::string resolveProgress(const std::string& xhtml, size_t targetVisibleChar, int spineIndex = 0) {
-  BoundedXPathProgressResolver resolver(targetVisibleChar);
+  BoundedOffsetXPathResolver resolver(static_cast<uint32_t>(targetVisibleChar),
+                                      BoundedOffsetXPathResolver::Mode::Inclusive);
   resolver.spineIndex = spineIndex;
   feed(resolver, xhtml);
   resolver.finish();
@@ -42,7 +44,7 @@ std::string resolveProgress(const std::string& xhtml, size_t targetVisibleChar, 
 }
 
 size_t countVisible(const std::string& xhtml) {
-  BoundedVisibleCharCounter counter;
+  BoundedVisibleTextCounter counter;
   feed(counter, xhtml);
   counter.finish();
   return counter.totalVisibleChars();
@@ -167,12 +169,10 @@ TEST(ChapterXPathResolver, ProgressResolvesToCorrectParagraphAndCharOffset) {
   EXPECT_EQ(resolveProgress(xhtml, 3), "/body/DocFragment[1]/body/p[1]/text()[1].3");
 }
 
-TEST(ChapterXPathResolver, ProgressCountsBothPAndLiUnlikeTheDenominatorCounter) {
-  // Faithful-parity quirk carried over from the Expat implementation: the denominator
-  // (BoundedVisibleCharCounter) only counts <p>, but the progress resolver itself also matches
-  // inside <li>. This test locks in that existing (not newly introduced) asymmetry.
+TEST(ChapterXPathResolver, DenominatorCountsListItemTextLikeLayout) {
+  // The <p>-only denominator made list/div/heading chapters look empty (CrossPoint #3923).
   const std::string xhtml = "<html><body><ul><li>ab</li></ul><p>cd</p></body></html>";
-  EXPECT_EQ(countVisible(xhtml), 2u);  // only "cd" -- <li> text excluded from the denominator
+  EXPECT_EQ(countVisible(xhtml), 4u);
   EXPECT_EQ(resolveProgress(xhtml, 1), "/body/DocFragment[1]/body/ul[1]/li[1]/text()[1].1");
 }
 

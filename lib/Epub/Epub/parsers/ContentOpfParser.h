@@ -48,7 +48,11 @@ class ContentOpfParser final : public Print {
   XML_Parser parser = nullptr;
   ParserState state = START;
   BookMetadataCache* cache;
+  // Opened only with a cache (cache-backed manifest/spine/guide); a metadata-only parse
+  // (cache == nullptr, e.g. Epub::load's CSS rebuild) never opens it. Close via closeItemStore().
   HalFile tempItemStore;
+  // Closes tempItemStore only if it is open: HalFile::close() on a never-opened handle asserts.
+  void closeItemStore();
   std::string coverItemId;
   bool hasExplicitStartReference = false;
 

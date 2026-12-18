@@ -345,3 +345,98 @@ TEST(EpubPorts, MetadataAuthorChunksAndSeparatorsStayBounded) {
     }
   }
 }
+
+// Field crash (X4C lab build 8eee410): ProgressSyncDeferred::applyForBook -> Epub::load ->
+// parseContentOpf(writeSpineEntries=false) for a CSS cache rebuild. That metadata-only parse has no
+// BookMetadataCache, so it never opens tempItemStore, yet </manifest>, </spine> and </guide> each
+// closed it -- HalFile::close() asserts impl != nullptr on the device. The host stub now counts every
+// such call (HalStorage::unopenedHandleCalls()), which is what these tests check.
+#include "Epub/BookMetadataCache.h"
+namespace {
+const std::string kOpfCache = "/.crosspoint/epub_1", kOpfBase = "OEBPS/";
+const std::string kItemStore = kOpfCache + "/.items.bin";
+const std::string kFullOpf =
+    "<?xml version=\"1.0\"?><package xmlns=\"http://www.idpf.org/2007/opf\" version=\"2.0\" "
+    "xmlns:dc=\"http://purl.org/dc/elements/1.1/\"><metadata><dc:title>書</dc:title>"
+    "<meta name=\"cover\" content=\"cover-img\"/></metadata><manifest>"
+    "<item id=\"ncx\" href=\"toc.ncx\" media-type=\"application/x-dtbncx+xml\"/>"
+    "<item id=\"css1\" href=\"styles/a.css\" media-type=\"text/css\"/>"
+    "<item id=\"ch1\" href=\"ch1.xhtml\" media-type=\"application/xhtml+xml\"/>"
+    "<item id=\"cover-img\" href=\"img/cover.jpg\" media-type=\"image/jpeg\"/>"
+    "<item id=\"ch2\" href=\"ch2.xhtml\" media-type=\"application/xhtml+xml\"/>"
+    "<item id=\"css2\" href=\"b.css\" media-type=\"text/css\"/></manifest>"
+    "<spine toc=\"ncx\"><itemref idref=\"ch2\"/><itemref idref=\"ch1\"/></spine>"
+    "<guide><reference type=\"cover\" href=\"cover.xhtml\"/><reference type=\"start\" href=\"ch2.xhtml\"/>"
+    "</guide></package>";
+
+// Feeds kFullOpf in `chunk`-byte writes, as readItemContentsToStream does.
+void feedOpf(ContentOpfParser& parser, const size_t chunk) {
+  ASSERT_TRUE(parser.setup());
+  for (size_t at = 0; at < kFullOpf.size(); at += chunk) {
+    const size_t n = std::min(chunk, kFullOpf.size() - at);
+    ASSERT_EQ(parser.write(reinterpret_cast<const uint8_t*>(kFullOpf.data() + at), n), n) << "at " << at;
+  }
+}
+
+void expectManifestFacts(const ContentOpfParser& parser) {
+  EXPECT_EQ(parser.title, "書");
+  EXPECT_EQ(parser.cssFiles, (std::vector<std::string>{"OEBPS/styles/a.css", "OEBPS/b.css"}));
+  EXPECT_EQ(parser.tocNcxPath, "OEBPS/toc.ncx");
+  EXPECT_EQ(parser.coverItemHref, "OEBPS/img/cover.jpg");
+  EXPECT_EQ(parser.guideCoverPageHref, "OEBPS/cover.xhtml");
+  EXPECT_EQ(parser.textReferenceHref, "OEBPS/ch2.xhtml");
+}
+}  // namespace
+
+TEST(EpubPorts, MetadataOnlyOpfWithManifestSpineAndGuideNeverClosesAnUnopenedItemStore) {
+  for (const size_t chunk : {kFullOpf.size(), size_t{1024}, size_t{7}, size_t{1}}) {
+    HalStorage::resetTestFiles();
+    {
+      ContentOpfParser parser(kOpfCache, kOpfBase, kFullOpf.size(), nullptr);  // Epub::load's CSS rebuild
+      feedOpf(parser, chunk);
+      expectManifestFacts(parser);
+      EXPECT_EQ(HalStorage::unopenedHandleCalls(), 0u)
+          << "chunk " << chunk << ": item-store call the device would assert on (impl == nullptr)";
+    }
+    EXPECT_EQ(HalStorage::unopenedHandleCalls(), 0u) << "chunk " << chunk << ": in the destructor";
+    EXPECT_EQ(HalStorage::writeOpenAttempts(kItemStore), 0u) << "metadata-only: no item store at all";
+    EXPECT_EQ(HalStorage::readOpenAttempts(kItemStore), 0u);
+    EXPECT_FALSE(HalStorage::hasTestFile(kItemStore));
+  }
+}
+
+TEST(EpubPorts, CacheBackedOpfStillResolvesSpineThroughTheItemStoreAndRemovesIt) {
+  for (const size_t chunk : {kFullOpf.size(), size_t{1}}) {
+    HalStorage::resetTestFiles();
+    BookMetadataCache cache;
+    {
+      ContentOpfParser parser(kOpfCache, kOpfBase, kFullOpf.size(), &cache);
+      feedOpf(parser, chunk);
+      expectManifestFacts(parser);
+      EXPECT_TRUE(HalStorage::hasTestFile(kItemStore)) << "written while parsing";
+    }
+    EXPECT_EQ(cache.spine, (std::vector<std::string>{"OEBPS/ch2.xhtml", "OEBPS/ch1.xhtml"})) << "spine order";
+    EXPECT_EQ(HalStorage::writeOpenAttempts(kItemStore), 1u);
+    EXPECT_EQ(HalStorage::readOpenAttempts(kItemStore), 2u) << "spine, then guide";
+    EXPECT_FALSE(HalStorage::hasTestFile(kItemStore)) << "removed by the destructor";
+    EXPECT_EQ(HalStorage::unopenedHandleCalls(), 0u);
+  }
+}
+
+// Adjacent path: a cache-backed parse whose item store cannot be created. Production
+// openFileForWrite/Read still install an Impl on failure, so nothing asserts; the parse finishes
+// with the manifest facts and simply resolves no spine entries (as before this fix).
+TEST(EpubPorts, CacheBackedOpfWithFailedItemStoreOpenFinishesWithoutSpine) {
+  HalStorage::resetTestFiles();
+  HalStorage::failWriteOpen(kItemStore);
+  BookMetadataCache cache;
+  {
+    ContentOpfParser parser(kOpfCache, kOpfBase, kFullOpf.size(), &cache);
+    feedOpf(parser, 1);
+    expectManifestFacts(parser);
+  }
+  EXPECT_TRUE(cache.spine.empty());
+  EXPECT_EQ(HalStorage::writeOpenAttempts(kItemStore), 1u);
+  EXPECT_FALSE(HalStorage::hasTestFile(kItemStore));
+  EXPECT_EQ(HalStorage::unopenedHandleCalls(), 0u);
+}

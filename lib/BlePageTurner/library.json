@@ -1,0 +1,11 @@
+{
+  "name": "BlePageTurner",
+  "version": "0.2.0",
+  "description": "OrbitInk Bluetooth page turner: one paired BLE HID remote turns pages through the ordinary input path. Adapted from CrossPoint 2.0.0 lib/BlePageTurner (MIT).",
+  "build": {
+    "srcDir": "src",
+    "includeDir": "include"
+  },
+  "frameworks": "*",
+  "platforms": "*"
+}

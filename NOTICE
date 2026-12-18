@@ -56,4 +56,75 @@ its content rather than to a fixed frame, the book-selection semantics (pinned d
 browse) are CrossFade's own, and the theme reuses CrossFade's existing home action builder, routes
 and icon assets.
 
+Xteink X4 Classic (X4C) target ([env:x4c_zh_tw_custom], docs/x4c-zh-tw-custom.md) follows CrossPoint
+2.0.0 (https://github.com/crosspoint-reader/crosspoint-reader, tag 2.0.0, commit
+42d58daaabcf469a2e5e1ba871714fb9dcf51d29), Copyright (c) 2025 CrossPoint Reader organization, licensed
+under the MIT License: its [env:x4c] board/PSRAM/SDMMC configuration; the board compatibility tag
+"CROSSPOINT-BOARD-V1:<board>;" and its byte scanner (src/network/FirmwareBoardTag.cpp, adapted in
+lib/FirmwareUpdate/BoardTag.h/.cpp to also refuse an untagged image); the panel-controller probe
+call before display.begin(); holding the power-latch pins HIGH through deep sleep
+(crosspoint-reader#3215); releasing the SDMMC card before deep sleep; staying awake after a
+USB-powered cold boot on native-USB boards; booting (rather than demanding a button hold) on a
+power-on reset where no power-latch button topology exists (HalGPIO::coldBootImpliesPowerButton,
+lib/hal/WakeupPolicy.h); the non-strap Down key for the recovery chord on boards
+whose Up key is GPIO0; and the USB-locked device warning text. The X4C board support itself comes
+from the second pinned submodule freeink-sdk-x4c (Free-Ink/freeink-sdk, commit
+f588436f25c226d4d9e9de53ab042d1871a885ac, the gitlink of CrossPoint 2.1.0; earlier builds used
+5e94fe7480f019c89fbf691aef87523eb1b46704), Copyright (c) 2026 FreeInk, licensed under the MIT
+License (see freeink-sdk-x4c/LICENSE and NOTICE). Its panel drivers provide the one-pass text
+anti-aliasing waveforms used while a book page is shown (setReaderRefresh). The Xtensa panic backtrace walk in
+lib/hal/HalSystem.cpp follows ESP-IDF components/esp_system/port/arch/xtensa/panic_arch.c
+(Apache-2.0).
+
+The OrbitInk reading-experience work (Phase 4) ports or adapts the following from CrossPoint 2.0.0
+(https://github.com/crosspoint-reader/crosspoint-reader, tag 2.0.0, commit
+42d58daaabcf469a2e5e1ba871714fb9dcf51d29), Copyright (c) 2025 CrossPoint Reader organization, licensed
+under the MIT License:
+  - the Bluetooth page turner (lib/BlePageTurner: the radio verdicts and heap profiles, the default
+    page-turn key set, the runtime structure) -- rewritten for a synchronous main-loop start, one
+    paired and bonded remote identified by its address, the ordinary input path, Wi-Fi exclusion
+    and no device restart; scripts/ble_nimble_tuning.h takes its NimBLE sizing from CrossPoint's
+    [ble_page_turner] configuration;
+  - scripts/patch_arduino_ble_controller.py (flash-only C3 BLE controller archive), ported;
+  - the runtime TrueType/OpenType adapter lib/EpdFont/TtfEpdFont.h/.cpp (FreeInkFont glyph faulting,
+    ligature resolution, 2-bit quantization), adapted to one PSRAM-only source per family;
+  - the settings visitor in src/SettingsList.h (crosspoint-reader#4085) and sharing of SD font
+    interval tables across loaded fonts in lib/EpdFont/SdCardFont.cpp (crosspoint-reader#4145),
+    extended here to this fork's compact and BMP coverage-index forms;
+  - the black-and-white image dither in lib/Epub/Epub/converters/DirectPixelWriter.h and the
+    IMAGES_DISPLAY_BW refresh path.
+The seven-step line spacing, paragraph indent policy, table column plan and TTC face view are
+OrbitInk's own.
+
+The CrossPoint 2.1 UX selection ports or adapts the following from CrossPoint 2.1.0
+(https://github.com/crosspoint-reader/crosspoint-reader, tag 2.1.0, commit
+67cd59b8ee37008f0d766fd36ee4be4cebf0fb50), Copyright (c) 2025 CrossPoint Reader organization, licensed
+under the MIT License (docs/crosspoint-2.1-ux.md):
+  - the Display -> UI font picker ("Default" first, families carrying every UI size, a failed load
+    keeps the previous font) and its uiFontFamilyName setting, served here by OrbitInk's CJK UI
+    fallback (src/SdCardFontSystem.cpp, src/util/UiFontPolicy.h);
+  - the Controls grouping into Front buttons / Side buttons / Power button / Taps and gestures
+    (src/activities/settings/ControlsGroups.h) and the opt-in "Orient Side Buttons" landscape swap
+    (src/util/SideButtonOrientation.h);
+  - the "Go to %" numeric keypad layout and digit rules (src/activities/reader/PercentKeypad.h);
+  - the About screen's SD size/used/free rows and their byte formatting (src/util/SdSpaceText.h).
+Rendering, button handling, the zh-TW strings and the resource limits are OrbitInk's own.
+
+Third-party components linked into these builds keep their own terms (license texts ship with each
+component's sources and are collected into release bundles):
+  - NimBLE-Arduino 2.5.1 (https://github.com/h2zero/NimBLE-Arduino), Apache License 2.0:
+    Copyright 2020-2026 Ryan Powell and esp-nimble-cpp, NimBLE-Arduino contributors; parts derived
+    from esp32-snippets, Copyright 2017 Neil Kolban. It contains Apache Mynewt NimBLE, Copyright
+    2015-2022 The Apache Software Foundation, modifications Copyright 2017-2022 Espressif Systems
+    (Shanghai) CO., LTD.; this product includes software developed at The Apache Software
+    Foundation (http://www.apache.org/); portions were developed at Runtime Inc, copyright 2015.
+    TinyCrypt, Copyright (c) 2017 Intel Corporation (BSD-3-Clause), is part of it. See its LICENSE and NOTICE files
+    and src/nimble/LICENSE, src/nimble/NOTICE, src/nimble/ext/tinycrypt/LICENSE. Both X3 and X4C.
+  - FreeType 2.13.3, used through FreeInkFont in the freeink-sdk-x4c submodule, X4C build only,
+    under the FreeType License (FTL), which is compatible with GPL version 3: Portions of this
+    software are copyright (C) 2024 The FreeType Project (www.freetype.org). All rights reserved.
+    See freeink-sdk-x4c/libs/font/FreeInkFont/third_party/freetype/FTL.TXT and LICENSE.TXT.
+  - stb_truetype, Copyright (c) 2017 Sean Barrett (MIT or public domain; license text at the end of
+    the header), vendored by FreeInkFont, X4C build only.
+
 CrossFade modifications are likewise released under the MIT License.
