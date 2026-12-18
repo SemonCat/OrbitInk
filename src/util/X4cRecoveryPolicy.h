@@ -127,12 +127,47 @@ inline bool screenInstalls(const Screen screen) {
   return screen == Screen::Install || screen == Screen::InstallNoRollback;
 }
 
+// Recovery's bounded idle sleep, across its own screen and everything stacked on it (picker,
+// validation error, confirmation). Only a real input edge, a busy activity (validating/writing) or
+// a pass long enough to have been synchronous work re-bases the idle clock; a key that stays held
+// -- a jammed DOWN -- produces no edges and so cannot keep the device awake. Sleep is never due
+// while a render is pending or running, nor while POWER is held (the SDK waits for its release
+// before arming the POWER wake, and recovery would sit unresponsive in that wait).
+constexpr uint32_t IDLE_SLEEP_MS = 2u * 60u * 1000u;
+constexpr uint32_t LONG_PASS_MS = 500;
+
+class IdleSleep {
+ public:
+  struct Pass {
+    uint32_t startMs = 0;    // millis() before this pass's gpio.update()
+    uint32_t endMs = 0;      // millis() after its activityManager.loop()
+    bool inputEdge = false;  // any press or release edge this pass
+    bool busy = false;       // the activity prevents sleep (image validation or flash write)
+    bool settled = false;    // no screen change or render pending or running
+    bool powerHeld = false;
+  };
+
+  explicit IdleSleep(const uint32_t nowMs) : lastActivityMs_(nowMs) {}
+
+  bool due(const Pass& p) {
+    if (p.inputEdge || p.busy || static_cast<uint32_t>(p.endMs - p.startMs) >= LONG_PASS_MS) {
+      lastActivityMs_ = p.endMs;
+      return false;
+    }
+    if (!p.settled || p.powerHeld) return false;  // deferred, not re-based
+    return static_cast<uint32_t>(p.endMs - lastActivityMs_) >= IDLE_SLEEP_MS;
+  }
+
+ private:
+  uint32_t lastActivityMs_;
+};
+
 enum class Action : uint8_t { None, OpenPicker, Restart };
 
 // The recovery screen's input rule. Nothing acts until every key has been seen released (the boot
 // hold, or the key that closed the picker, never doubles as a choice). Then Confirm opens the SD
-// picker only on an install screen; on every other screen Confirm, like Back, restarts. There is
-// no other exit: no Home, no sleep, no timer.
+// picker only on an install screen; on every other screen Confirm, like Back, restarts. The only
+// other exit is IdleSleep: no Home, no timer.
 class Gate {
  public:
   explicit Gate(const Screen screen) : screen_(screen) {}

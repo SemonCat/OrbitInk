@@ -213,6 +213,95 @@ TEST(X4cRecoveryGate, CancelFailureOrDeclineComesBackAndNeedsAFreshRelease) {
   EXPECT_EQ(gate.step(false, false, true), Action::Restart) << "or leave: a restart, never Home";
 }
 
+// --- bounded idle sleep -------------------------------------------------------------------------
+
+// One ordinary 20 ms loop pass ending at `end`.
+IdleSleep::Pass quietPass(const uint32_t end, const bool edge = false) {
+  IdleSleep::Pass p;
+  p.startMs = end - 2;
+  p.endMs = end;
+  p.inputEdge = edge;
+  p.settled = true;
+  return p;
+}
+
+// Runs quiet 20 ms passes from `from` until sleep is due; returns the pass end time (or 0 if never
+// within `limit`).
+uint32_t sleepsAt(IdleSleep& idle, const uint32_t from, const uint32_t limit = 10u * 60u * 1000u) {
+  for (uint32_t t = from; static_cast<uint32_t>(t - from) <= limit; t += 20) {
+    if (idle.due(quietPass(t))) return t;
+  }
+  return 0;
+}
+
+TEST(X4cRecoveryIdle, AJammedDownCannotKeepTheDeviceAwake) {
+  // DOWN held from boot through the recovery screen: no press/release edges ever arrive (the gate
+  // also never arms, so no menu action is possible). Sleep comes after IDLE_SLEEP_MS anyway.
+  IdleSleep idle(1000);
+  const uint32_t at = sleepsAt(idle, 1020);
+  EXPECT_GE(at - 1000, IDLE_SLEEP_MS);
+  EXPECT_LT(at - 1000, IDLE_SLEEP_MS + 40);
+  EXPECT_EQ(IDLE_SLEEP_MS, 120000u);
+}
+
+TEST(X4cRecoveryIdle, OnlyRealInputEdgesRebaseTheClock) {
+  IdleSleep idle(0);
+  EXPECT_FALSE(idle.due(quietPass(IDLE_SLEEP_MS - 20)));
+  EXPECT_FALSE(idle.due(quietPass(IDLE_SLEEP_MS - 10, /*edge=*/true))) << "a press just before the deadline";
+  EXPECT_FALSE(idle.due(quietPass(IDLE_SLEEP_MS + 1000)));
+  EXPECT_TRUE(idle.due(quietPass(IDLE_SLEEP_MS - 10 + IDLE_SLEEP_MS)));
+}
+
+TEST(X4cRecoveryIdle, MillisRolloverDoesNotSleepEarlyOrNever) {
+  const uint32_t start = 0xFFFFFFFFu - 30000u;  // wraps 30 s in
+  IdleSleep idle(start);
+  const uint32_t at = sleepsAt(idle, start + 20);
+  EXPECT_NE(at, 0u);
+  EXPECT_LT(at, start) << "wrapped";
+  EXPECT_GE(static_cast<uint32_t>(at - start), IDLE_SLEEP_MS);
+  EXPECT_LT(static_cast<uint32_t>(at - start), IDLE_SLEEP_MS + 40);
+}
+
+TEST(X4cRecoveryIdle, LongSynchronousWorkNeverLeadsStraightIntoSleep) {
+  // Validating or writing a large image blocks inside one pass (or keeps the activity busy) for
+  // longer than the idle limit. Neither the work nor its end may count as idle time.
+  IdleSleep idle(0);
+  IdleSleep::Pass validate = quietPass(5000);
+  validate.startMs = 5000;
+  validate.endMs = 5000 + 3 * IDLE_SLEEP_MS;  // one blocking pass
+  EXPECT_FALSE(idle.due(validate));
+  EXPECT_FALSE(idle.due(quietPass(validate.endMs + 20))) << "the pass right after the work";
+  const uint32_t after = sleepsAt(idle, validate.endMs + 40);
+  ASSERT_NE(after, 0u);
+  EXPECT_GE(after - validate.endMs, IDLE_SLEEP_MS) << "a full idle period counted from the work's end";
+
+  IdleSleep busy(0);
+  for (uint32_t t = 20; t < 3 * IDLE_SLEEP_MS; t += 20) {
+    IdleSleep::Pass p = quietPass(t);
+    p.busy = true;  // SdFirmwareUpdateActivity VALIDATING / UPDATING
+    ASSERT_FALSE(busy.due(p)) << t;
+  }
+  EXPECT_FALSE(busy.due(quietPass(3 * IDLE_SLEEP_MS)));
+  EXPECT_GE(sleepsAt(busy, 3 * IDLE_SLEEP_MS + 20) - (3 * IDLE_SLEEP_MS - 20), IDLE_SLEEP_MS);
+
+  IdleSleep::Pass justShort = quietPass(100);
+  justShort.startMs = 100 - (LONG_PASS_MS - 1);
+  IdleSleep edge(0);
+  EXPECT_FALSE(edge.due(justShort));
+  EXPECT_TRUE(edge.due(quietPass(IDLE_SLEEP_MS))) << "a 499 ms pass is not work: no re-base";
+}
+
+TEST(X4cRecoveryIdle, NeverMidRenderOrWithPowerHeldButStillBounded) {
+  IdleSleep idle(0);
+  IdleSleep::Pass rendering = quietPass(IDLE_SLEEP_MS + 100);
+  rendering.settled = false;
+  EXPECT_FALSE(idle.due(rendering));
+  IdleSleep::Pass power = quietPass(IDLE_SLEEP_MS + 200);
+  power.powerHeld = true;
+  EXPECT_FALSE(idle.due(power)) << "the SDK would wait, unresponsive, for POWER release";
+  EXPECT_TRUE(idle.due(quietPass(IDLE_SLEEP_MS + 220))) << "deferred, not re-based: sleeps once settled";
+}
+
 // --- the real boot wiring -----------------------------------------------------------------------
 
 constexpr const char* HOOK = "if (x4cRecoveryHeld(gpio.getWakeupReason())) runX4cRecovery();";
@@ -283,20 +372,32 @@ TEST(X4cRecoveryBypass, CorruptStoresAndFontsAreNeverReadBeforeTheDecision) {
   // The callees that do run first touch no card, store or font either.
   const auto system = source("/lib/hal/HalSystem.cpp");
   const auto gpioSrc = source("/lib/hal/HalGPIO.cpp");
+  // LowBatteryGuard.cpp: the device build is the #ifndef SIMULATOR branch; the #else stubs are the
+  // simulator's and say nothing about the X4C image.
   const auto battery = source("/src/util/LowBatteryGuard.cpp");
+  const auto deviceStart = battery.find("#ifndef SIMULATOR");
+  const auto simulatorStart = battery.find("\n#else", deviceStart);
+  ASSERT_NE(deviceStart, std::string::npos);
+  ASSERT_NE(simulatorStart, std::string::npos);
+  const auto device = battery.substr(deviceStart, simulatorStart - deviceStart);
+  const auto deviceCheck = braced(device, device.find("bool checkAtBoot() {"));
   const std::string callees[] = {
       braced(system, system.find("void recordBootIdentity()")), braced(system, system.find("void begin()")),
       braced(gpioSrc, gpioSrc.find("void HalGPIO::begin()")),
       braced(source("/lib/hal/HalPowerManager.cpp"), source("/lib/hal/HalPowerManager.cpp").find("void HalPowerManager::begin()")),
-      battery.substr(battery.rfind("bool checkAtBoot()"), 40)};
+      deviceCheck};
   for (const auto& body : callees) {
     ASSERT_FALSE(body.empty());
     for (const char* reader : {"Storage", "SDCard", "loadFromFile", "SETTINGS", "sdFont"}) {
       EXPECT_EQ(body.find(reader), std::string::npos) << reader << " in\n" << body.substr(0, 80);
     }
   }
-  // The non-X3 guard is the permissive stub: no battery reading, so no protection either.
-  EXPECT_NE(battery.find("bool checkAtBoot() { return false; }"), std::string::npos);
+  // Production X4C: checkAtBoot() returns false before reading anything, because deviceIsX3() is a
+  // compile-time false there. No battery reading, so no X4C low-battery protection either.
+  EXPECT_EQ(deviceCheck.find("if (!gpio.deviceIsX3()) return false;"), deviceCheck.find_first_not_of("{ \n"));
+  const auto hal = source("/lib/hal/HalGPIO.h");
+  const auto x4cHal = hal.find("#if defined(ORBITINK_TARGET_X4C) && ORBITINK_TARGET_X4C\n  static constexpr bool deviceIsX3() { return false; }");
+  EXPECT_NE(x4cHal, std::string::npos);
   // Settings are compiled-in defaults until loaded; constructing them reads nothing.
   EXPECT_NE(source("/src/CrossPointSettings.h").find("CrossPointSettings() = default;"), std::string::npos);
   EXPECT_NE(source("/src/SdCardFontSystem.cpp").find("SdCardFontSystem::SdCardFontSystem() = default;"),
@@ -356,6 +457,61 @@ TEST(X4cRecoveryWiring, SlotFactsAreReadFailClosed) {
   const auto flasher = source("/src/network/FirmwareFlasher.cpp");
   const auto flash = braced(flasher, flasher.find("Result flashFromSdPath("));
   EXPECT_LT(flash.find("esp_ota_get_next_update_partition(nullptr)"), flash.find("esp_partition_erase_range("));
+}
+
+TEST(X4cRecoveryWiring, IdleSleepIsFedFromTheLoopAndSleepsWithoutWrites) {
+  const auto run = runBody();
+  const auto loop = braced(run, run.find("for (;;)"));
+  ASSERT_FALSE(loop.empty());
+  const auto start = loop.find("pass.startMs = millis();");
+  const auto update = loop.find("gpio.update();");
+  const auto edge = loop.find("pass.inputEdge = gpio.wasAnyPressed() || gpio.wasAnyReleased();");
+  const auto manager = loop.find("activityManager.loop();");
+  const auto end = loop.find("pass.endMs = millis();");
+  const auto busy = loop.find("pass.busy = activityManager.preventAutoSleep() || activityManager.isFirmwareFlashing();");
+  const auto settled = loop.find("pass.settled = activityManager.isRenderSettled();");
+  const auto power = loop.find("pass.powerHeld = gpio.isPressed(HalGPIO::BTN_POWER);");
+  const auto due = loop.find("if (idle.due(pass)) sleepFromX4cRecovery();");
+  for (const auto at : {start, update, edge, manager, end, busy, settled, power, due}) ASSERT_NE(at, std::string::npos);
+  // The pass brackets the whole manager pass (where validation/flash block), edges come from this
+  // pass's input, and the busy/settled facts are read after the manager pass, right before deciding.
+  EXPECT_LT(start, update);
+  EXPECT_LT(update, edge);
+  EXPECT_LT(edge, manager);
+  EXPECT_LT(manager, end);
+  for (const auto at : {busy, settled, power}) {
+    EXPECT_LT(end, at);
+    EXPECT_LT(at, due);
+  }
+  EXPECT_NE(run.find("x4c_recovery::IdleSleep idle(millis());"), std::string::npos);
+  EXPECT_LT(run.find("x4c_recovery::IdleSleep idle(millis());"), run.find("for (;;)"));
+  EXPECT_EQ(count(run, "sleepFromX4cRecovery()"), 1u);
+
+  const auto main = source("/src/main.cpp");
+  const auto sleep = braced(main, main.find("[[noreturn]] static void sleepFromX4cRecovery()"));
+  ASSERT_FALSE(sleep.empty());
+  const auto renderLock = sleep.find("RenderLock lock;");
+  const auto popup = sleep.find("GUI.drawPopup(renderer, ");
+  const auto panel = sleep.find("display.deepSleep();");
+  const auto halSleep = sleep.find("powerManager.startDeepSleep(gpio, 0);");
+  for (const auto at : {renderLock, popup, panel, halSleep}) ASSERT_NE(at, std::string::npos);
+  EXPECT_LT(renderLock, popup) << "no render in flight while the panel is driven";
+  EXPECT_LT(popup, panel);
+  EXPECT_LT(panel, halSleep) << "panel deep-sleep command while its rail is still up";
+  for (const char* never : {"Storage.", "saveToFile", "loadFromFile", "saveSleepFrameBuffer", "ProgressSync",
+                            "BatteryDiagnostics", "BookOrbit", "WiFi", "Screenshot", "retainedTimerDelayMicros",
+                            "esp_sleep_enable_timer_wakeup", "esp_ota_mark_app", "goToSleep", "enterDeepSleep",
+                            "APP_STATE", "SETTINGS", "tr("}) {
+    EXPECT_EQ(sleep.find(never), std::string::npos) << never;
+  }
+  // The HAL sleep: X4C card release (a no-op when recovery never mounted it), rail hold, no timer,
+  // and it waits for POWER release before arming the POWER wake.
+  const auto hal = source("/lib/hal/HalPowerManager.cpp");
+  const auto halBody = braced(hal, hal.find("void HalPowerManager::startDeepSleep("));
+  EXPECT_NE(halBody.find("Storage.prepareForDeepSleep();"), std::string::npos);
+  EXPECT_NE(halBody.find("esp_sleep_disable_wakeup_source(ESP_SLEEP_WAKEUP_TIMER);"), std::string::npos);
+  EXPECT_NE(halBody.find("gpio.deviceIsX3() && retryDelayMicros != 0"), std::string::npos);
+  EXPECT_NE(halBody.find("freeink::PowerManager::deepSleepUntilPowerButton();"), std::string::npos);
 }
 
 TEST(X4cRecoveryWiring, IsolatedLoopDrivesTheActivityStackCorrectly) {
@@ -524,6 +680,17 @@ TEST(X4cRecoveryText, NoPromiseOfAWayBackOrBatteryProtectionAndAnExplicitOverwri
     EXPECT_EQ(doc.find(claim), std::string::npos) << claim;
   }
   EXPECT_NE(doc.find("X4C 沒有低電量保護"), std::string::npos);
+  // Idle sleep is documented, including that the next wake may roll a pending image back; no
+  // private local path, the official upstream source instead.
+  EXPECT_EQ(doc.find("/tmp/"), std::string::npos);
+  EXPECT_NE(doc.find("https://github.com/crosspoint-reader/crosspoint-reader/tree/2.1.0"), std::string::npos);
+  EXPECT_NE(doc.find("67cd59b8ee37008f0d766fd36ee4be4cebf0fb50"), std::string::npos);
+  EXPECT_NE(source("/NOTICE").find("67cd59b8ee37008f0d766fd36ee4be4cebf0fb50"), std::string::npos);
+  EXPECT_NE(doc.find("閒置 2 分鐘"), std::string::npos);
+  EXPECT_NE(doc.find("下一次喚醒的重開**可能**讓 bootloader 回滾"), std::string::npos);
+  for (const char* stale : {"不會自動睡眠", "沒有自動睡眠", "無睡眠、"}) {
+    EXPECT_EQ(doc.find(stale), std::string::npos) << stale;
+  }
 }
 
 TEST(X4cRecoveryWiring, OnlyTheCompletedNormalBootConfirmsAnImage) {

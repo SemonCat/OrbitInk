@@ -532,10 +532,26 @@ static bool x4cRecoveryHeld(const HalGPIO::WakeupReason reason) {
   }
 }
 
+// Recovery's idle sleep (x4c_recovery::IdleSleep). Writes nothing: no sleep screen or frame file,
+// no settings/state/receipt/diagnostics, no timer (startDeepSleep(gpio, 0) disables it). The
+// RenderLock waits out any render in flight and keeps the render task off the panel until reset;
+// startDeepSleep() unmounts the card only if recovery mounted it, holds the X4C rails and waits for
+// POWER to be released before arming its wake. The image is not confirmed: a PENDING_VERIFY slot
+// stays pending, so the reset of the next wake may roll back (rollback-capable bootloader only).
+[[noreturn]] static void sleepFromX4cRecovery() {
+  LOG_INF("MAIN", "X4C recovery idle %lu ms: deep sleep", static_cast<unsigned long>(x4c_recovery::IDLE_SLEEP_MS));
+  RenderLock lock;
+  GUI.drawPopup(renderer, "Recovery idle: sleeping. POWER wakes.");
+  display.deepSleep();
+  powerManager.startDeepSleep(gpio, 0);
+  for (;;) delay(1000);  // host builds only: startDeepSleep() does not return on the device
+}
+
 // Never returns: every exit is a restart (X4cRecoveryActivity, ActivityManager::lockToRecovery(),
-// or a completed flash). setup()'s mark-valid is never reached, so a PENDING_VERIFY image stays
-// unconfirmed. Reads otadata; mounts the card only when x4c_recovery::planFor() allows an install;
-// writes nothing until the user has confirmed a validated image in SdFirmwareUpdateActivity.
+// or a completed flash) or sleepFromX4cRecovery(). setup()'s mark-valid is never reached, so a
+// PENDING_VERIFY image stays unconfirmed. Reads otadata; mounts the card only when
+// x4c_recovery::planFor() allows an install; writes nothing until the user has confirmed a
+// validated image in SdFirmwareUpdateActivity.
 [[noreturn]] static void runX4cRecovery() {
   const esp_partition_t* running = esp_ota_get_running_partition();
   const esp_partition_t* next = esp_ota_get_next_update_partition(nullptr);
@@ -557,11 +573,21 @@ static bool x4cRecoveryHeld(const HalGPIO::WakeupReason reason) {
   activityManager.lockToRecovery();
   activityManager.replaceActivity(std::make_unique<X4cRecoveryActivity>(
       renderer, mappedInputManager, x4c_recovery::screenFor(plan, cardMounted)));
-  // Recovery's own loop: input, the activity stack and a short delay -- none of loop()'s battery
-  // diagnostics, auto-sleep, sleep chord, screenshots, page turner, tilt or sync.
+  // Recovery's own loop: input, the activity stack, the bounded idle sleep and a short delay --
+  // none of loop()'s battery diagnostics, sleep screen, sleep chord, screenshots, page turner, tilt,
+  // sync or timer.
+  x4c_recovery::IdleSleep idle(millis());
   for (;;) {
+    x4c_recovery::IdleSleep::Pass pass;
+    pass.startMs = millis();
     gpio.update();
+    pass.inputEdge = gpio.wasAnyPressed() || gpio.wasAnyReleased();
     activityManager.loop();
+    pass.endMs = millis();
+    pass.busy = activityManager.preventAutoSleep() || activityManager.isFirmwareFlashing();
+    pass.settled = activityManager.isRenderSettled();
+    pass.powerHeld = gpio.isPressed(HalGPIO::BTN_POWER);
+    if (idle.due(pass)) sleepFromX4cRecovery();
     if (activityManager.skipLoopDelay()) {
       yield();
     } else {
