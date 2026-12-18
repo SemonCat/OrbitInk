@@ -87,11 +87,13 @@ bool ContentOpfParser::setup() {
   return true;
 }
 
+void ContentOpfParser::closeItemStore() {
+  if (tempItemStore) tempItemStore.close();
+}
+
 ContentOpfParser::~ContentOpfParser() {
   destroyXmlParser(parser);
-  if (tempItemStore) {
-    tempItemStore.close();
-  }
+  closeItemStore();
   const auto itemCachePath = cachePath + itemCacheFile;
   if (cache && Storage.exists(itemCachePath.c_str())) {
     Storage.remove(itemCachePath.c_str());
@@ -459,19 +461,19 @@ void XMLCALL ContentOpfParser::endElement(void* userData, const XML_Char* name) 
 
   if (self->state == IN_SPINE && opfNameEquals(name, "spine")) {
     self->state = IN_PACKAGE;
-    self->tempItemStore.close();
+    self->closeItemStore();
     return;
   }
 
   if (self->state == IN_GUIDE && opfNameEquals(name, "guide")) {
     self->state = IN_PACKAGE;
-    self->tempItemStore.close();
+    self->closeItemStore();
     return;
   }
 
   if (self->state == IN_MANIFEST && opfNameEquals(name, "manifest")) {
     self->state = IN_PACKAGE;
-    self->tempItemStore.close();
+    self->closeItemStore();
     return;
   }
 
