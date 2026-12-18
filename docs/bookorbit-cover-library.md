@@ -131,8 +131,12 @@ by the Journal/BookOrbit Home, the legacy Home and both BookOrbit lists:
   on the card first; nothing is called for a missing or non-EPUB path.
 - An existing thumbnail costs one header read. A complete BMP is drawn; Epub's empty
   "no cover image" marker is kept (no re-extraction every visit); a file whose header
-  does not parse, whose rows run past EOF (torn write) or that exceeds its box is
-  removed and rebuilt. A failed decode leaves nothing and is retried on a later visit.
+  does not parse, whose rows run past EOF (torn write) or that does not fit its box is
+  removed and rebuilt. Exact-box thumbnails (`thumb_WxH`, letterboxed) must fit on both
+  axes; cover-cropped ones (`thumb_H`, JPEG/PNG/XTC scaled by the larger fit factor) fill
+  the 0.6:1 box on one axis and may overflow the other, either way (a 1080x1920 cover at
+  H 400 is 240 x 426), up to 8x its box side. A failed decode leaves nothing and is retried
+  on a later visit.
 - Home: after the first paint, one slot per pass, once per slot per visit, no network.
   The thumbnail template is derived from the book path in memory (a stored template
   from older firmware can be stale); Home writes no store. A slot with no usable local

@@ -125,13 +125,16 @@ void HomeActivity::loadRecentCovers(int coverHeight) {
         const std::string sidePath = UITheme::getCoverThumbPath(book.coverBmpPath, LyraCarouselTheme::kSideCoverW,
                                                                  LyraCarouselTheme::kSideCoverH);
         // A torn or unparsable thumbnail is removed and rebuilt; the "no cover" marker is kept.
-        needsCenter = cover_thumb::needsBuild(
-            cover_thumb::prepare(centerPath, LyraCarouselTheme::kCenterThumbW, LyraCarouselTheme::kCenterThumbH));
-        needsSide = cover_thumb::needsBuild(
-            cover_thumb::prepare(sidePath, LyraCarouselTheme::kSideCoverW, LyraCarouselTheme::kSideCoverH));
+        // Carousel thumbnails are exact boxes (generateThumbBmp(w, h), letterboxed).
+        needsCenter = cover_thumb::needsBuild(cover_thumb::prepare(
+            centerPath, cover_thumb::exactBox(LyraCarouselTheme::kCenterThumbW, LyraCarouselTheme::kCenterThumbH)));
+        needsSide = cover_thumb::needsBuild(cover_thumb::prepare(
+            sidePath, cover_thumb::exactBox(LyraCarouselTheme::kSideCoverW, LyraCarouselTheme::kSideCoverH)));
       } else {
         const std::string coverPath = UITheme::getCoverThumbPath(book.coverBmpPath, coverHeight);
-        needsLegacy = cover_thumb::needsBuild(cover_thumb::prepare(coverPath, 0, coverHeight));
+        // thumb_H: cover-cropped (EPUB and XTC alike), so either axis may overflow the 0.6:1 box.
+        needsLegacy =
+            cover_thumb::needsBuild(cover_thumb::prepare(coverPath, cover_thumb::coverCropBox(coverHeight)));
       }
 
       if (needsCenter || needsSide || needsLegacy) {

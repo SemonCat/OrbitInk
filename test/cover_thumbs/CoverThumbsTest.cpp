@@ -3,7 +3,9 @@
 // SD/Epub/Bitmap wiring is checked against the real sources (as test/x4c_recovery does).
 #include <gtest/gtest.h>
 
+#include <algorithm>
 #include <fstream>
+#include <sstream>
 #include <iterator>
 #include <string>
 
@@ -48,28 +50,30 @@ Facts bmp1(const int w, const int h, const size_t truncateBy = 0) {
 // --- thumbnail state ----------------------------------------------------------------------------
 
 TEST(CoverThumbState, AbsentMarkerValidAndInvalid) {
-  EXPECT_EQ(classify(Facts{}, 112, 166), State::Absent);
+  EXPECT_EQ(classify(Facts{}, exactBox(112, 166)), State::Absent);
   Facts marker;
   marker.exists = true;  // Epub's empty "no usable cover image" file
-  EXPECT_EQ(classify(marker, 112, 166), State::NoCoverMarker);
-  EXPECT_EQ(classify(bmp1(112, 166), 112, 166), State::Valid);
-  EXPECT_EQ(classify(bmp1(90, 166), 112, 166), State::Valid) << "letterboxed inside the box";
+  EXPECT_EQ(classify(marker, exactBox(112, 166)), State::NoCoverMarker);
+  EXPECT_EQ(classify(bmp1(112, 166), exactBox(112, 166)), State::Valid);
+  EXPECT_EQ(classify(bmp1(90, 166), exactBox(112, 166)), State::Valid) << "letterboxed inside the box";
 }
 
 TEST(CoverThumbState, TornWritesAndForeignFilesAreInvalidNotDrawable) {
-  EXPECT_EQ(classify(bmp1(112, 166, 1), 112, 166), State::Invalid) << "last row one byte short";
-  EXPECT_EQ(classify(bmp1(112, 166, 16 * 100), 112, 166), State::Invalid) << "header kept, rows lost";
+  EXPECT_EQ(classify(bmp1(112, 166, 1), exactBox(112, 166)), State::Invalid) << "last row one byte short";
+  EXPECT_EQ(classify(bmp1(112, 166, 16 * 100), exactBox(112, 166)), State::Invalid) << "header kept, rows lost";
   Facts garbage = bmp1(112, 166);
   garbage.headersOk = false;  // not a BMP (e.g. a stray JPEG renamed, or a zero-filled cluster)
-  EXPECT_EQ(classify(garbage, 112, 166), State::Invalid);
+  EXPECT_EQ(classify(garbage, exactBox(112, 166)), State::Invalid);
   Facts zeroDims = bmp1(112, 166);
   zeroDims.width = 0;
-  EXPECT_EQ(classify(zeroDims, 112, 166), State::Invalid);
+  EXPECT_EQ(classify(zeroDims, exactBox(112, 166)), State::Invalid);
   // A thumbnail generated for another box (stale layout) is rebuilt rather than drawn clipped.
-  EXPECT_EQ(classify(bmp1(200, 300), 112, 166), State::Invalid);
-  // Height-template thumbnails are cover-cropped and may overflow their nominal width.
-  EXPECT_EQ(classify(bmp1(300, 400), 0, 400), State::Valid);
-  EXPECT_EQ(classify(bmp1(300, 401), 0, 400), State::Invalid);
+  EXPECT_EQ(classify(bmp1(200, 300), exactBox(112, 166)), State::Invalid);
+  // Height-template thumbnails are cover-cropped: one axis fills the box, either may overflow
+  // (see the CoverThumbCrop tests below).
+  EXPECT_EQ(classify(bmp1(300, 400), coverCropBox(400)), State::Valid) << "wide cover";
+  EXPECT_EQ(classify(bmp1(240, 426), coverCropBox(400)), State::Valid) << "tall cover (reviewer P2)";
+  EXPECT_EQ(classify(bmp1(300, 401 + 200), coverCropBox(400)), State::Invalid) << "both axes over the box";
 }
 
 TEST(CoverThumbState, OnlyMissingOrBrokenFilesAreBuiltAndOnlyBrokenOnesRemoved) {
@@ -85,7 +89,8 @@ TEST(CoverThumbState, HugeHeadersCannotOverflowTheSizeCheck) {
   Facts f = bmp1(112, 166);
   f.height = 0x7fffffff;
   f.rowBytes = 0x7fffffff;
-  EXPECT_EQ(classify(f, 0, 0), State::Invalid);
+  EXPECT_EQ(classify(f, exactBox(2048, 3072)), State::Invalid);
+  EXPECT_EQ(classify(f, coverCropBox(400)), State::Invalid);
 }
 
 // --- metadata and picture source ----------------------------------------------------------------
@@ -232,7 +237,7 @@ TEST(CoverThumbWiring, LegacyHomeFallsBackToOpfOnlyAndRebuildsInvalidThumbs) {
   const auto home = source("/src/activities/home/HomeActivity.cpp");
   EXPECT_NE(home.find("cover_thumb::metadataSource(bookCache, !bookCache && epub.loadMetadataOnly())"),
             std::string::npos);
-  EXPECT_NE(home.find("needsLegacy = cover_thumb::needsBuild(cover_thumb::prepare(coverPath, 0, coverHeight));"),
+  EXPECT_NE(home.find("cover_thumb::needsBuild(cover_thumb::prepare(coverPath, cover_thumb::coverCropBox(coverHeight)));"),
             std::string::npos);
   EXPECT_EQ(home.find("needsLegacy = !Storage.exists"), std::string::npos);
   const auto fallback = home.find("epub.loadMetadataOnly()");
@@ -244,6 +249,156 @@ TEST(CoverThumbWiring, LocalCoversGridAlreadyUsedOpfOnly) {
   const auto resolver = source("/src/util/BookMetadataResolver.cpp");
   EXPECT_NE(resolver.find("haveMetadata = epub.loadMetadataOnly();"), std::string::npos);
   EXPECT_NE(resolver.find("epub.setupCacheDir();"), std::string::npos);
+}
+
+
+// --- reviewer P2: cover-cropped thumb_H overflows either axis ------------------------------------
+
+// The generators' output size: JPEG/PNG scale by max (crop) or min (contain) of the fit factors with
+// float truncation (JpegToBmpConverter.cpp / PngToBmpConverter.cpp); XTC the same, except that it
+// never scales up and then copies the page at its own size (Xtc.cpp).
+struct Size {
+  int w, h;
+};
+Size generated(const int srcW, const int srcH, const int boxW, const int boxH, const bool crop, const bool xtc) {
+  const float sx = static_cast<float>(boxW) / srcW, sy = static_cast<float>(boxH) / srcH;
+  const float scale = crop ? (sx > sy ? sx : sy) : (sx < sy ? sx : sy);
+  if (xtc && scale >= 1.0f) return {srcW, srcH};
+  return {std::max(1, static_cast<int>(srcW * scale)), std::max(1, static_cast<int>(srcH * scale))};
+}
+
+TEST(CoverThumbCrop, ReviewerCaseTallCoverAtHeroHeightIsKept) {
+  // 1080x1920 at H 400: crop factor max(240/1080, 400/1920) = 0.222 -> 240 x 426.
+  const Size s = generated(1080, 1920, 240, 400, true, false);
+  EXPECT_EQ(s.w, 240);
+  EXPECT_EQ(s.h, 426);
+  EXPECT_EQ(classify(bmp1(s.w, s.h), coverCropBox(400)), State::Valid);
+  EXPECT_FALSE(removeFirst(classify(bmp1(s.w, s.h), coverCropBox(400)))) << "never deleted and rebuilt forever";
+  // The same file judged as an exact box would be rejected: the two rules stay separate.
+  EXPECT_EQ(classify(bmp1(s.w, s.h), exactBox(240, 400)), State::Invalid);
+  EXPECT_EQ(coverCropBox(400).width, 240);
+}
+
+TEST(CoverThumbCrop, EveryGeneratedCropAndContainThumbnailIsAcceptedOnBothAxes) {
+  // Heights: BookOrbit hero (LyraMetrics homeCoverHeight), legacy Home heights, and a few odd ones.
+  const int heights[] = {226, 300, 333, 400, 480, 517, 600};
+  int checked = 0;
+  for (const int H : heights) {
+    const Box crop = coverCropBox(H);
+    for (int ratioPct = 15; ratioPct <= 400; ratioPct += 5) {  // width/height of the source, 0.15 .. 4.0
+      for (const int srcH : {90, 300, 801, 1920, 3000}) {
+        const int srcW = std::max(1, srcH * ratioPct / 100);
+        for (const bool xtc : {false, true}) {
+          const Size c = generated(srcW, srcH, crop.width, crop.height, true, xtc);
+          if (c.w > 2048 || c.h > 3072) continue;  // Bitmap's own size limit: parse fails, never drawn
+          EXPECT_EQ(classify(bmp1(c.w, c.h), crop), State::Valid)
+              << "crop " << srcW << "x" << srcH << " -> " << c.w << "x" << c.h << " H=" << H << " xtc=" << xtc;
+          const Size e = generated(srcW, srcH, crop.width, H, false, xtc);
+          EXPECT_EQ(classify(bmp1(e.w, e.h), exactBox(crop.width, H)), State::Valid)
+              << "contain " << srcW << "x" << srcH << " -> " << e.w << "x" << e.h;
+          ++checked;
+        }
+      }
+    }
+  }
+  EXPECT_GT(checked, 3000);
+}
+
+TEST(CoverThumbCrop, BothAxesOverOrRunawayAspectAreRejectedSafely) {
+  const Box b = coverCropBox(400);  // 240 x 400
+  EXPECT_EQ(classify(bmp1(241, 401), b), State::Valid) << "+1 px float rounding on the fitting axis";
+  EXPECT_EQ(classify(bmp1(243, 403), b), State::Invalid) << "both axes over: not this box's thumbnail";
+  EXPECT_EQ(classify(bmp1(500, 900), b), State::Invalid) << "a larger box's thumbnail";
+  EXPECT_EQ(classify(bmp1(240, CROP_OVERFLOW * 400), b), State::Valid);
+  EXPECT_EQ(classify(bmp1(240, CROP_OVERFLOW * 400 + 1), b), State::Invalid) << "runaway tall aspect";
+  EXPECT_EQ(classify(bmp1(CROP_OVERFLOW * 240 + 1, 400), b), State::Invalid) << "runaway wide aspect";
+  EXPECT_EQ(classify(bmp1(120, 200), b), State::Valid) << "XTC page smaller than the box (no upscale)";
+  EXPECT_FALSE(fitsBox(10, 10, Box{0, 400, true})) << "no box, nothing fits";
+  // Structure still decides first: a torn crop thumbnail is invalid whatever its size.
+  EXPECT_EQ(classify(bmp1(240, 426, 1), b), State::Invalid);
+  // Exact boxes stay strict on both axes.
+  EXPECT_EQ(classify(bmp1(113, 166), exactBox(112, 166)), State::Invalid);
+  EXPECT_EQ(classify(bmp1(112, 167), exactBox(112, 166)), State::Invalid);
+}
+
+TEST(CoverThumbCrop, CallersPassTheBoxKindTheGeneratorUsed) {
+  const auto cpp = source("/src/util/CoverThumb.cpp");
+  const auto ensure = braced(cpp, cpp.find("Result ensureEpub("));
+  EXPECT_NE(ensure.find("exactBox ? cover_thumb::exactBox(width, height) : coverCropBox(height)"), std::string::npos);
+  EXPECT_NE(ensure.find("prepare(thumb, box)"), std::string::npos);
+  EXPECT_NE(ensure.find("probe(thumb, box)"), std::string::npos);
+  EXPECT_NE(ensure.find("epub.generateThumbBmp(width, height) : epub.generateThumbBmp(height)"), std::string::npos)
+      << "exact box -> (w, h) letterbox; otherwise (h) crop";
+  // BookOrbit hero: thumb_H (crop); Journal and lists: exact boxes.
+  const auto home = source("/src/activities/home/BookOrbitHomeActivity.cpp");
+  EXPECT_NE(home.find("static_cast<int>(h * 0.6), h, /*exactBox=*/false)"), std::string::npos);
+  EXPECT_NE(home.find("box.width, box.height, /*exactBox=*/true)"), std::string::npos);
+  const auto view = source("/src/activities/browser/BookOrbitLibraryView.cpp");
+  EXPECT_NE(view.find("LOCAL_COVER_W, LOCAL_COVER_H, /*exactBox=*/true)"), std::string::npos);
+  // Legacy Home: carousel exact boxes, Continue Reading thumb_H crop (EPUB and XTC templates alike).
+  const auto legacy = source("/src/activities/home/HomeActivity.cpp");
+  EXPECT_NE(legacy.find("cover_thumb::exactBox(LyraCarouselTheme::kCenterThumbW, LyraCarouselTheme::kCenterThumbH)"),
+            std::string::npos);
+  EXPECT_NE(legacy.find("cover_thumb::exactBox(LyraCarouselTheme::kSideCoverW, LyraCarouselTheme::kSideCoverH)"),
+            std::string::npos);
+  EXPECT_NE(legacy.find("cover_thumb::coverCropBox(coverHeight)"), std::string::npos);
+  EXPECT_EQ(legacy.find("prepare(coverPath, 0,"), std::string::npos);
+  // The box width matches both generators' thumb_H width.
+  EXPECT_NE(source("/lib/Epub/Epub.cpp").find("const int targetWidth = static_cast<int>(height * 0.6);"),
+            std::string::npos);
+  EXPECT_NE(source("/lib/Xtc/Xtc.cpp").find("const int targetWidth = static_cast<int>(height * 0.6);"),
+            std::string::npos);
+}
+
+// --- reviewer note: localCoverThumbs is read by the render task -----------------------------------
+
+TEST(CoverThumbLocking, ListThumbPathsArePublishedUnderAShortRenderLockNeverDuringDecode) {
+  const auto view = source("/src/activities/browser/BookOrbitLibraryView.cpp");
+  const auto derive = braced(view, view.find("void BookOrbitCatalogBrowserActivity::deriveVisibleLocalCover()"));
+  const auto decode = derive.find("cover_thumb::ensureEpub(");
+  const auto lock = derive.find("RenderLock lock(*this);");
+  const auto publish = derive.find("localCoverThumbs[i] = std::move(thumb);");
+  const auto update = derive.find("requestUpdate();");
+  ASSERT_NE(decode, std::string::npos);
+  ASSERT_NE(lock, std::string::npos);
+  ASSERT_NE(publish, std::string::npos);
+  EXPECT_LT(decode, lock) << "the decode runs without the lock";
+  EXPECT_LT(lock, publish);
+  EXPECT_LT(publish, update);
+  const auto scope = braced(derive, derive.rfind('{', lock));
+  EXPECT_NE(scope.find("localCoverThumbs[i] = std::move(thumb);"), std::string::npos);
+  EXPECT_EQ(scope.find("ensureEpub"), std::string::npos);
+  EXPECT_EQ(scope.find("requestUpdate"), std::string::npos) << "lock released before the render request";
+  EXPECT_EQ(derive.find("localCoverThumbs[i] = cover_thumb"), std::string::npos) << "no unlocked publication";
+
+  const auto reset = braced(view, view.find("void BookOrbitCatalogBrowserActivity::resetLocalCovers("));
+  EXPECT_LT(reset.find("RenderLock lock(*this);"), reset.find("localCoverThumbs.assign("));
+  // The mutex is not recursive: no caller of resetLocalCovers() may hold RenderLock.
+  const auto activity = source("/src/activities/browser/BookOrbitCatalogBrowserActivity.cpp");
+  for (const char* caller : {"void BookOrbitCatalogBrowserActivity::loadBooks(",
+                             "void BookOrbitCatalogBrowserActivity::loadDownloaded(",
+                             "void BookOrbitCatalogBrowserActivity::returnFromDetail("}) {
+    const auto body = braced(activity, activity.find(caller));
+    ASSERT_FALSE(body.empty()) << caller;
+    EXPECT_NE(body.find("resetLocalCovers("), std::string::npos) << caller;
+    EXPECT_EQ(body.find("RenderLock"), std::string::npos) << caller;
+  }
+  // onExit() runs under the manager's lock (exitActivity): it frees directly, never via the locking reset.
+  // Code only: the comment there explains why it must not call the locking reset.
+  std::string onExit;
+  {
+    std::istringstream lines(braced(activity, activity.find("void BookOrbitCatalogBrowserActivity::onExit()")));
+    for (std::string line; std::getline(lines, line);) {
+      const auto first = line.find_first_not_of(' ');
+      if (first == std::string::npos || line.compare(first, 2, "//") != 0) onExit += line + "\n";
+    }
+  }
+  EXPECT_NE(onExit.find("std::vector<std::string>().swap(localCoverThumbs);"), std::string::npos);
+  EXPECT_EQ(onExit.find("resetLocalCovers("), std::string::npos);
+  EXPECT_EQ(onExit.find("RenderLock"), std::string::npos);
+  const auto manager = source("/src/activities/ActivityManager.cpp");
+  EXPECT_NE(braced(manager, manager.find("void ActivityManager::exitActivity(")).find("currentActivity->onExit();"),
+            std::string::npos);
 }
 
 }  // namespace

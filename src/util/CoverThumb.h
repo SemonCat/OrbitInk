@@ -8,11 +8,12 @@
 // book's OPF parse and cover decode) and none touches the network.
 namespace cover_thumb {
 
-// Reads the file's size and BMP header once.
-State probe(const std::string& path, int maxWidth, int maxHeight);
+// Reads the file's size and BMP header once; `box` is what the thumbnail was generated for
+// (exactBox() for thumb_WxH, coverCropBox() for thumb_H -- see CoverThumbPolicy.h).
+State probe(const std::string& path, const Box& box);
 
 // probe(), and removes an Invalid file so the next build starts clean (returns Absent then).
-State prepare(const std::string& path, int maxWidth, int maxHeight);
+State prepare(const std::string& path, const Box& box);
 
 enum class Result : uint8_t {
   Ready,    // a valid thumbnail was already there

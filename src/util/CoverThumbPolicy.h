@@ -27,13 +27,41 @@ struct Facts {
   uint32_t pixelDataOffset = 0;
 };
 
-// maxWidth / maxHeight: the box the thumbnail was generated for (0 = unbounded on that axis -- the
-// height-template thumbnails are cover-cropped and may overflow their nominal width).
-inline State classify(const Facts& f, const int maxWidth, const int maxHeight) {
+// The box a thumbnail was generated for, and how it was fitted to it.
+//   * Exact box (thumb_WxH.bmp; Epub/Xtc::generateThumbBmp(w, h), crop=false): letterbox-contained,
+//     never larger than the box on either axis.
+//   * Cover crop (thumb_H.bmp; Epub/Xtc::generateThumbBmp(h), crop=true, box int(0.6 H) x H): the
+//     JPEG/PNG converters scale by the LARGER of the two fit factors, so one axis fills the box and
+//     the OTHER overflows it -- either axis: a 1080x1920 cover at H 400 gives 240 x 426, a square one
+//     400 x 400. XTC never scales up, so a small page can also stay inside the box. The draw path
+//     crops or scales it. Valid: at least one axis within the box (+1 px float rounding), the other
+//     at most CROP_OVERFLOW times its box side. Both axes over the box, or a runaway aspect ratio, is
+//     not what the generator writes for that box.
+struct Box {
+  int width = 0;
+  int height = 0;
+  bool crop = false;
+};
+constexpr int CROP_OVERFLOW = 8;  // aspect ratios up to ~1:13 (tall) or ~5:1 (wide) at a 0.6:1 box
+
+inline Box exactBox(const int width, const int height) { return Box{width, height, false}; }
+// Same box width as Epub::generateThumbBmp(height) / Xtc::generateThumbBmp(height).
+inline Box coverCropBox(const int height) { return Box{static_cast<int>(height * 0.6), height, true}; }
+
+inline bool fitsBox(const int width, const int height, const Box& b) {
+  if (b.width <= 0 || b.height <= 0) return false;
+  if (!b.crop) return width <= b.width && height <= b.height;
+  const bool widthFits = width <= b.width + 1, heightFits = height <= b.height + 1;
+  if (!widthFits && !heightFits) return false;
+  return width <= static_cast<int64_t>(CROP_OVERFLOW) * b.width &&
+         height <= static_cast<int64_t>(CROP_OVERFLOW) * b.height;
+}
+
+inline State classify(const Facts& f, const Box& box) {
   if (!f.exists) return State::Absent;
   if (f.fileSize == 0) return State::NoCoverMarker;
   if (!f.headersOk || f.width <= 0 || f.height <= 0 || f.rowBytes <= 0) return State::Invalid;
-  if ((maxWidth > 0 && f.width > maxWidth) || (maxHeight > 0 && f.height > maxHeight)) return State::Invalid;
+  if (!fitsBox(f.width, f.height, box)) return State::Invalid;
   // Every row must be on the card: a write cut short keeps a parsable header over missing rows.
   const uint64_t needed = static_cast<uint64_t>(f.pixelDataOffset) +
                           static_cast<uint64_t>(f.rowBytes) * static_cast<uint64_t>(f.height);

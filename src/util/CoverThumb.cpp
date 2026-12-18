@@ -8,14 +8,14 @@
 
 namespace cover_thumb {
 
-State probe(const std::string& path, const int maxWidth, const int maxHeight) {
+State probe(const std::string& path, const Box& box) {
   Facts f;
   HalFile file;
-  if (path.empty() || !Storage.exists(path.c_str())) return classify(f, maxWidth, maxHeight);
+  if (path.empty() || !Storage.exists(path.c_str())) return classify(f, box);
   f.exists = true;
   if (!Storage.openFileForRead("COVER", path, file) || !file) {
     f.fileSize = 1;  // present but unreadable: never "no cover", never drawable
-    return classify(f, maxWidth, maxHeight);
+    return classify(f, box);
   }
   f.fileSize = file.fileSize();
   if (f.fileSize > 0) {
@@ -29,11 +29,11 @@ State probe(const std::string& path, const int maxWidth, const int maxHeight) {
     }
   }
   file.close();
-  return classify(f, maxWidth, maxHeight);
+  return classify(f, box);
 }
 
-State prepare(const std::string& path, const int maxWidth, const int maxHeight) {
-  const State s = probe(path, maxWidth, maxHeight);
+State prepare(const std::string& path, const Box& box) {
+  const State s = probe(path, box);
   if (!removeFirst(s)) return s;
   LOG_INF("COVER", "Rebuilding invalid thumbnail %s", path.c_str());
   return Storage.remove(path.c_str()) ? State::Absent : State::Invalid;
@@ -51,8 +51,9 @@ Result ensureEpub(const std::string& epubPath, const int width, const int height
   }
   Epub epub(epubPath, "/.crosspoint");
   const std::string thumb = exactBox ? epub.getThumbBmpPath(width, height) : epub.getThumbBmpPath(height);
-  const int maxWidth = exactBox ? width : 0;  // thumb_H is cover-cropped and may overflow 0.6 * H
-  switch (prepare(thumb, maxWidth, height)) {
+  // thumb_H is cover-cropped: one axis fills the box, the other may overflow (either axis).
+  const Box box = exactBox ? cover_thumb::exactBox(width, height) : coverCropBox(height);
+  switch (prepare(thumb, box)) {
     case State::Valid: return Result::Ready;
     case State::NoCoverMarker: return Result::NoCover;
     case State::Invalid: return Result::Failed;  // could not remove it: leave it, retry next visit
@@ -63,7 +64,7 @@ Result ensureEpub(const std::string& epubPath, const int width, const int height
   if (metadataSource(bookCache, opfOnly) == MetadataSource::None) return Result::Failed;
   epub.setupCacheDir();  // an OPF-only (never opened) book has no cache directory yet
   const bool built = exactBox ? epub.generateThumbBmp(width, height) : epub.generateThumbBmp(height);
-  const State after = probe(thumb, maxWidth, height);
+  const State after = probe(thumb, box);
   if (built && after == State::Valid) return Result::Built;
   if (after == State::NoCoverMarker) return Result::NoCover;
   if (after == State::Invalid) Storage.remove(thumb.c_str());  // never leave a broken file to draw

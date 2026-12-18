@@ -272,6 +272,7 @@ void BookOrbitCatalogBrowserActivity::onExit() {
   std::vector<uint8_t>().swap(booksDownloaded);
   std::vector<BOClient::FacetEntry>().swap(facets);
   std::vector<BookOrbitLibrary::Entry>().swap(downloaded);
+  // Under the manager's RenderLock already (exitActivity): no resetLocalCovers(), which locks.
   std::vector<std::string>().swap(localCoverThumbs);
   std::vector<uint8_t>().swap(localCoverAttempts);
   invalidateLocalOrder();  // idle buffer: rebuilt when the downloaded list is shown again

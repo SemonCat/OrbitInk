@@ -137,6 +137,10 @@ void BookOrbitCatalogBrowserActivity::fetchVisibleCover() {
 }
 
 void BookOrbitCatalogBrowserActivity::resetLocalCovers(const size_t count) {
+  // renderLibrary() reads localCoverThumbs on the render task. Callers (loadBooks, loadDownloaded,
+  // returnFromDetail) run on the loop task without RenderLock -- the mutex is not recursive; onExit()
+  // frees the vectors under the manager's lock instead of calling this.
+  RenderLock lock(*this);
   localCoverThumbs.assign(count, std::string());
   localCoverAttempts.assign(count, 0);
 }
@@ -168,7 +172,13 @@ void BookOrbitCatalogBrowserActivity::deriveVisibleLocalCover() {
     if (path.empty() || (coverCache && coverCache->available(id))) continue;  // nothing local, or catalog art
     const auto result = cover_thumb::ensureEpub(path, LOCAL_COVER_W, LOCAL_COVER_H, /*exactBox=*/true);
     if (result == cover_thumb::Result::Ready || result == cover_thumb::Result::Built) {
-      localCoverThumbs[i] = cover_thumb::epubThumbPath(path, LOCAL_COVER_W, LOCAL_COVER_H, /*exactBox=*/true);
+      // Built outside the lock (the decode above never holds it); published under a short RenderLock
+      // so the render task never reads a std::string mid-assignment.
+      std::string thumb = cover_thumb::epubThumbPath(path, LOCAL_COVER_W, LOCAL_COVER_H, /*exactBox=*/true);
+      {
+        RenderLock lock(*this);
+        localCoverThumbs[i] = std::move(thumb);
+      }
       requestUpdate();
     }
     // A probe of an existing file is cheap; a parse or decode is this pass's one optional step.
