@@ -2,6 +2,8 @@
 """Trusted OrbitInk release workflow helpers. No keys are generated or stored in source."""
 
 import argparse
+import configparser
+import contextlib
 import hashlib
 import json
 import os
@@ -9,19 +11,49 @@ import re
 import shutil
 import subprocess
 import sys
+import tarfile
 import tempfile
 from pathlib import Path
 from types import SimpleNamespace
 
+import zipfile
+
 import assemble_x3_ota as assembler
+import lucide_assets
 import make_ota_manifest as manifest
 import prepare_x3_ota_source as source
+import prepare_x4c_ota_source as x4c_source
 import release_x3_zh_tw as release
+import release_x4c_zh_tw as release_x4c
 
 CHANNELS = {"stable": "bookorbit-x3", "nightly": "orbitink-x3-nightly"}
+X4C_CHANNELS = {"stable": "orbitink-x4c", "nightly": "orbitink-x4c-nightly"}
 REPOSITORY = "SemonCat/OrbitInk"
 LEGACY_REPOSITORY = "SemonCat/BookOrbit-X3"
 ROOT = Path(__file__).resolve().parent.parent
+# Paired nightly: both boards from one commit and one allocated build, each in its own immutable
+# release (the tag is part of the signed firmware URL), then one shared nightly pointer release.
+BOARDS = {
+    "x3": {"target": "x3-zh-TW", "channels": CHANNELS, "repo": LEGACY_REPOSITORY, "tag": "orbitink-b{}",
+           "title": "nightly", "zip": "orbitink.zip", "readme": "docs/OrbitInk-README-zh-TW.md",
+           "sdk": "freeink-sdk"},
+    "x4c": {"target": "x4c-zh-TW", "channels": X4C_CHANNELS, "repo": REPOSITORY, "tag": "orbitink-x4c-b{}",
+            "title": "nightly x4c", "zip": "orbitink-x4c.zip", "readme": "docs/OrbitInk-README-x4c-zh-TW.md",
+            "sdk": "freeink-sdk-x4c"},
+}
+# lucide-icons.tar.gz: the SDK's nested Lucide submodule (icons + LICENSE), which `git archive` and
+# therefore corresponding-source.tar.gz omit. Shipped beside each binary and inside each ZIP.
+STAGED_ASSETS = ("firmware.bin", "manifest.json", "corresponding-source.tar.gz", lucide_assets.NAME, "{zip}",
+                 "README-zh-TW.md")
+X4C_REPORT = ROOT / "dist/x4c/last-release.json"
+# X4C firmware 1.4.0 compiled .../releases/download/x4c-nightly/manifest.json; newer firmware reads
+# nightly/manifest-x4c.json. Both carry the same signed bytes. X3 is updated last, so a failure
+# before it never leaves a new X3 nightly without its X4C pair.
+NIGHTLY_RELEASES = {"nightly": "OrbitInk nightly channel",
+                    "x4c-nightly": "OrbitInk X4C nightly channel (firmware 1.4.0 compatibility mirror)"}
+NIGHTLY_POINTERS = (("nightly", "manifest-x4c.json", "x4c"), ("x4c-nightly", "manifest.json", "x4c"),
+                    ("nightly", "manifest.json", "x3"))
+IMMUTABLE_TAG = re.compile(r"orbitink-(?:x4c-)?b([0-9]+)")
 # One shared Latest release, one signed manifest per board (CrossPoint 2.1 OtaUpdater scheme), no
 # cross-board fallback. Signed firmware URLs keep each board's existing repository prefix.
 LATEST_ROOT = f"https://github.com/{REPOSITORY}/releases/latest/download/"
@@ -99,8 +131,11 @@ def configure(args):
     number = build_number(int(os.environ["GITHUB_RUN_NUMBER"]), int(os.environ["GITHUB_RUN_ATTEMPT"]))
     local = ROOT / "platformio.local.ini"
     # CI has no personal overrides. Refuse to replace an operator's local configuration.
+    # Each board's job allocates the same number from the same run/attempt.
+    board = getattr(args, "board", "x3")
     with local.open("x") as output:
-        output.write(f"[crosspoint]\nx3_ota_build = {number}\nx3_ota_channel = {CHANNELS[channel]}\n")
+        output.write(f"[crosspoint]\n{board}_ota_build = {number}\n"
+                     f"{board}_ota_channel = {BOARDS[board]['channels'][channel]}\n")
     with open(os.environ["GITHUB_OUTPUT"], "a") as output:
         output.write(f"channel={channel}\nbuild={number}\n")
 
@@ -115,6 +150,7 @@ def stage(args):
         raise ValueError("guarded image does not match allocated channel/build")
     args.directory.mkdir(parents=True, exist_ok=False)
     source.prepare(ROOT, record_path, head, args.directory / "corresponding-source.tar.gz")
+    lucide_assets.capture(ROOT, BOARDS["x3"]["sdk"], args.directory / lucide_assets.NAME)
     # Bind the relocatable artifact to the unchanged guarded hash. Rechecked in the signing job.
     shutil.copyfile(record["artifact"], args.directory / "guarded.tar.gz")
     record["artifact"] = "guarded.tar.gz"
@@ -123,25 +159,100 @@ def stage(args):
     (args.directory / "RELEASE-NOTES.md").write_text(notes)
 
 
+def stage_x4c(args):
+    """X4C half of the unsigned build artifact, in its own job and fresh checkout."""
+    head = subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=ROOT, text=True).strip()
+    notes = release_notes(head)
+    report = json.loads(X4C_REPORT.read_text())
+    firmware, _ = x4c_source.guarded_firmware(ROOT, report, head, release_x4c.snapshot(ROOT))
+    ident = manifest.read_identity(firmware)
+    if (ident["target"], ident["channel"], ident["build"]) != ("x4c-zh-TW", X4C_CHANNELS[args.channel], args.build):
+        raise ValueError("guarded X4C image does not match allocated channel/build")
+    directory = args.x4c_directory
+    directory.mkdir(parents=True, exist_ok=False)
+    record = x4c_source.prepare(ROOT, X4C_REPORT, head, directory / "corresponding-source.tar.gz")
+    lucide_assets.capture(ROOT, BOARDS["x4c"]["sdk"], directory / lucide_assets.NAME)
+    shutil.copyfile(record["artifact"], directory / "guarded.tar.gz")
+    record["artifact"] = "guarded.tar.gz"
+    (directory / "record.json").write_text(json.dumps(record, indent=2) + "\n")
+    (directory / "firmware.bin").write_bytes(firmware)
+    (directory / "RELEASE-NOTES.md").write_text(notes)
+
+
+def require_pair(args):
+    # Both jobs derive the build from one run/attempt; a partial rerun allocates another number.
+    if getattr(args, "x4c_build", None) != args.build:
+        raise ValueError("X3 and X4C builds differ or X4C is missing; re-run all jobs, never one board")
+
+
+def sdk_gitlink(head, path):
+    """The SDK commit recorded by `head` itself (the release job's own checkout, no submodules)."""
+    commit = subprocess.check_output(["git", "rev-parse", f"{head}:{path}"], cwd=ROOT, text=True).strip()
+    if not re.fullmatch(r"[0-9a-f]{40}", commit):
+        raise ValueError(f"{path} is not a gitlink at {head}")
+    return commit
+
+
+def committed_version(head):
+    """[crosspoint] version of platformio.ini as committed at `head`, independent of the working tree."""
+    config = configparser.ConfigParser(interpolation=None)
+    config.read_string(subprocess.check_output(["git", "show", f"{head}:platformio.ini"], cwd=ROOT, text=True))
+    return config.get("crosspoint", "version").strip()
+
+
+def lucide_files(board, directory, head):
+    """Verify the staged Lucide archive against the SDK gitlink of `head`; return its bytes and LICENSE."""
+    sdk = BOARDS[board]["sdk"]
+    path = directory / lucide_assets.NAME
+    files = lucide_assets.verify(path, sdk, sdk_gitlink(head, sdk))
+    return {lucide_assets.NAME: path.read_bytes(),
+            f"licenses/{sdk}/{lucide_assets.LUCIDE_PATH}/LICENSE": files["LICENSE"]}
+
+
+def require_versions(versions, head):
+    """Both boards carry exactly the runtime version committed at `head`."""
+    committed = committed_version(head)
+    for board, version in versions.items():
+        if version != committed:
+            raise ValueError(f"{board} runtime version {version!r} differs from committed {committed!r}")
+
+
+def staged_firmware(board, directory, head, channel, build):
+    """Recheck one board's unsigned artifact against the guarded tar, HEAD and allocation."""
+    record = json.loads((directory / "record.json").read_text())
+    if record["artifact"] != "guarded.tar.gz" or record.get("board", "x3") != board:
+        raise ValueError("invalid staged artifact path")
+    record["artifact"] = str((directory / "guarded.tar.gz").resolve())
+    # Work on a separate record; preserve the unsigned artifact receipt.
+    signing_record = directory / "signing-record.json"
+    signing_record.write_text(json.dumps(record, indent=2) + "\n")
+    firmware, _ = assembler.load_firmware(signing_record, head)
+    ident = manifest.read_identity(firmware)
+    spec = BOARDS[board]
+    if (ident["target"] != spec["target"] or ident["channel"] != spec["channels"][channel]
+            or ident["build"] != build):
+        raise ValueError("staged channel/build mismatch")
+    if firmware != (directory / "firmware.bin").read_bytes():
+        raise ValueError("staged firmware differs from guarded image")
+    if board == "x4c" and record.get("sdk_pointers", {}).get(BOARDS[board]["sdk"]) != sdk_gitlink(
+            head, BOARDS[board]["sdk"]):
+        raise ValueError("X4C record SDK pointer differs from the committed gitlink")
+    return firmware, ident, signing_record, lucide_files(board, directory, head)
+
+
 def package(args):
     require_event(os.environ)
     head = os.environ["GITHUB_SHA"]
     check_staged_notes(args.directory, head)
-    record_path = args.directory / "record.json"
-    record = json.loads(record_path.read_text())
-    if record["artifact"] != "guarded.tar.gz":
-        raise ValueError("invalid staged artifact path")
-    record["artifact"] = str((args.directory / "guarded.tar.gz").resolve())
-    # Work on a separate record; preserve the unsigned artifact receipt.
-    signing_record = args.directory / "signing-record.json"
-    signing_record.write_text(json.dumps(record, indent=2) + "\n")
-    firmware, _ = assembler.load_firmware(signing_record, head)
-    ident = manifest.read_identity(firmware)
-    if ident["channel"] != CHANNELS[args.channel] or ident["build"] != args.build:
-        raise ValueError("staged channel/build mismatch")
-    if firmware != (args.directory / "firmware.bin").read_bytes():
-        raise ValueError("staged firmware differs from guarded image")
-    tag = f"orbitink-b{args.build}"
+    require_pair(args)
+    check_staged_notes(args.x4c_directory, head)
+    directories = {"x3": args.directory, "x4c": args.x4c_directory}
+    # Validate both boards completely before the key is written anywhere.
+    staged = {board: staged_firmware(board, directory, head, args.channel, args.build)
+              for board, directory in directories.items()}
+    if staged["x3"][1]["version"] != staged["x4c"][1]["version"]:
+        raise ValueError("X3 and X4C images carry different runtime versions")
+    require_versions({board: item[1]["version"] for board, item in staged.items()}, head)
     with tempfile.TemporaryDirectory() as temporary:
         key = Path(temporary) / "signing.pem"
         # The secret is supplied to this step only, never to the build, PRs, artifacts or argv.
@@ -150,23 +261,26 @@ def package(args):
         with os.fdopen(fd, "w") as output:
             output.write(key_data)
         del key_data
-        manifest.cmd_sign(SimpleNamespace(
-            firmware=str(args.directory / "firmware.bin"), key=str(key), tag=tag,
-            repo=LEGACY_REPOSITORY, out=str(args.directory / "manifest.json"),
-            pubkey_header=str(manifest.PUBKEY_HEADER)))
-    assembler.assemble(SimpleNamespace(
-        release_record=signing_record, head=head, manifest=args.directory / "manifest.json",
-        source=args.directory / "corresponding-source.tar.gz", readme=ROOT / "docs/OrbitInk-README-zh-TW.md",
-        implementation=ROOT / "docs/contributing/orbitink-channels.md",
-        out=args.directory / "orbitink.zip"))
-    names = ["firmware.bin", "manifest.json", "corresponding-source.tar.gz", "orbitink.zip"]
-    readme = (ROOT / "docs/OrbitInk-README-zh-TW.md").read_text()
-    readme = readme.replace("@HEAD@", head).replace("@BUILD@", str(args.build)).replace(
-        "@SHA256@", hashlib.sha256(firmware).hexdigest())
-    (args.directory / "README-zh-TW.md").write_text(readme)
-    names.append("README-zh-TW.md")
-    (args.directory / "SHA256SUMS").write_text("".join(
-        f"{hashlib.sha256((args.directory / name).read_bytes()).hexdigest()}  {name}\n" for name in names))
+        for board, directory in directories.items():
+            manifest.cmd_sign(SimpleNamespace(
+                firmware=str(directory / "firmware.bin"), key=str(key),
+                tag=BOARDS[board]["tag"].format(args.build), repo=BOARDS[board]["repo"],
+                out=str(directory / "manifest.json"), pubkey_header=str(manifest.PUBKEY_HEADER)))
+    for board, directory in directories.items():
+        spec, (firmware, _, signing_record, lucide) = BOARDS[board], staged[board]
+        assembler.assemble(SimpleNamespace(
+            release_record=signing_record, head=head, manifest=directory / "manifest.json",
+            source=directory / "corresponding-source.tar.gz", readme=ROOT / spec["readme"],
+            implementation=ROOT / "docs/contributing/orbitink-channels.md",
+            out=directory / spec["zip"], repo=spec["repo"], extra_files=lucide,
+            required_notices=x4c_source.REQUIRED_NOTICES if board == "x4c" else assembler.REQUIRED_NOTICES))
+        readme = (ROOT / spec["readme"]).read_text()
+        readme = readme.replace("@HEAD@", head).replace("@BUILD@", str(args.build)).replace(
+            "@SHA256@", hashlib.sha256(firmware).hexdigest())
+        (directory / "README-zh-TW.md").write_text(readme)
+        names = [name.format(zip=spec["zip"]) for name in STAGED_ASSETS]
+        (directory / "SHA256SUMS").write_text("".join(
+            f"{hashlib.sha256((directory / name).read_bytes()).hexdigest()}  {name}\n" for name in names))
 
 
 def gh(*args):
@@ -174,9 +288,9 @@ def gh(*args):
 
 
 def assert_new_build(number, releases):
-    # Immutable tags bind build ordering across BOTH channels, including older workflow reruns.
-    builds = [int(m.group(1)) for item in releases
-              if (m := re.fullmatch(r"orbitink-b([0-9]+)", item["tagName"]))]
+    # Immutable tags (drafts included) bind build ordering across both channels and both boards,
+    # including older workflow reruns and a pair whose publication failed halfway.
+    builds = [int(m.group(1)) for item in releases if (m := IMMUTABLE_TAG.fullmatch(item["tagName"]))]
     if builds and number <= max(builds):
         raise ValueError("stale/repeated workflow cannot publish or move a channel pointer backwards")
 
@@ -229,43 +343,211 @@ def publish(args):
         # Latest also serves manifest-x4c.json; this job has only the X3 half of the pair.
         raise ValueError("automated X3-only stable cannot advance the shared Latest release; "
                          f"stage a verified X3+X4C pair instead: {PAIRED_STABLE_COMMAND}")
-    check_staged_notes(args.directory, os.environ["GITHUB_SHA"])
+    head = os.environ["GITHUB_SHA"]
+    check_staged_notes(args.directory, head)
+    require_pair(args)
+    check_staged_notes(args.x4c_directory, head)
+    # Re-read and re-verify every byte that will be published before any GitHub call.
+    point = manifest.header_point(manifest.PUBKEY_HEADER.read_text())
+    staged = {board: publishable(board, directory, head, args.channel, args.build, point)
+              for board, directory in (("x3", args.directory), ("x4c", args.x4c_directory))}
+    if staged["x3"]["signed"]["version"] != staged["x4c"]["signed"]["version"]:
+        raise ValueError("X3 and X4C manifests carry different runtime versions")
+    require_versions({board: item["signed"]["version"] for board, item in staged.items()}, head)
     # gh list paginates up to this explicit bound; refuse at the limit rather than silently omit.
     releases = json.loads(gh("release", "list", "--repo", REPOSITORY, "--limit", "10000",
                             "--json", "tagName"))
     if len(releases) >= 10000:
         raise ValueError("release inventory limit reached; parent must archive/adjust safely")
     assert_new_build(args.build, releases)
-    tag = f"orbitink-b{args.build}"
-    assets = [str(args.directory / name) for name in (
-        "firmware.bin", "manifest.json", "corresponding-source.tar.gz", "orbitink.zip",
-        "README-zh-TW.md", "SHA256SUMS")]
-    # Publish the immutable release completely before advancing a channel endpoint.
-    gh("release", "create", tag, *assets, "--repo", REPOSITORY, "--target", os.environ["GITHUB_SHA"],
-       # Display only: nightly is titled exactly "nightly"; the unique tag carries the build.
-       "--title", "nightly" if args.channel == "nightly" else f"OrbitInk {args.channel} build {args.build}",
-       "--notes-file", str(args.directory / "RELEASE-NOTES.md"),
-       "--prerelease" if args.channel == "nightly" else "--latest",
-       *(["--latest=false"] if args.channel == "nightly" else []))
-    if args.channel == "nightly":
-        if not any(item["tagName"] == "nightly" for item in releases):
-            gh("release", "create", "nightly", "--repo", REPOSITORY, "--target", os.environ["GITHUB_SHA"],
-               "--title", "OrbitInk nightly channel", "--notes-file", str(args.directory / "RELEASE-NOTES.md"),
-               "--prerelease", "--latest=false")
-        gh("release", "upload", "nightly", str(args.directory / "manifest.json"), "--clobber",
-           "--repo", REPOSITORY)
-        gh("release", "edit", "nightly", "--repo", REPOSITORY,
-           "--notes-file", str(args.directory / "RELEASE-NOTES.md"))
+    existing = {item["tagName"] for item in releases}
+    previous = read_pointers(existing, args.build)
+    notes = args.directory / "RELEASE-NOTES.md"
+    publish_immutable(staged, head, notes)
+    update_pointers(staged, existing, previous, head, notes)
+
+
+def publishable(board, directory, head, channel, build, point):
+    """One board's staged release: checksums, pinned-key signature and exact signed identity."""
+    spec = BOARDS[board]
+    names = [name.format(zip=spec["zip"]) for name in STAGED_ASSETS]
+    sums = {}
+    for line in (directory / "SHA256SUMS").read_text().splitlines():
+        digest, _, name = line.partition("  ")
+        sums[name] = digest
+    if list(sums) != names or any(hashlib.sha256((directory / name).read_bytes()).hexdigest() != digest
+                                  for name, digest in sums.items()):
+        raise ValueError(f"{board} staged assets do not match SHA256SUMS")
+    firmware = (directory / "firmware.bin").read_bytes()
+    raw = (directory / "manifest.json").read_bytes()
+    if len(raw) > manifest.MAX_MANIFEST_BYTES:
+        raise ValueError(f"{board} manifest exceeds the device's {manifest.MAX_MANIFEST_BYTES}-byte limit")
+    signed = json.loads(raw)
+    if not isinstance(signed, dict):
+        raise ValueError(f"{board} manifest is not a JSON object")
+    manifest.verify_manifest(signed, firmware, point)
+    tag = spec["tag"].format(build)
+    if ((signed["target"], signed["channel"], signed["build"], signed["url"])
+            != (spec["target"], spec["channels"][channel], build, manifest.release_url(spec["repo"], tag))):
+        raise ValueError(f"{board} manifest is not the {channel} build {build} at {tag}")
+    if firmware.count(f"CrossFade-HEAD:{head}".encode() + b"\0") != 1:
+        raise ValueError(f"{board} firmware is not built from {head}")
+    lucide = lucide_files(board, directory, head)
+    with zipfile.ZipFile(directory / spec["zip"]) as archive:
+        names_in_zip = set(archive.namelist())
+        if (not {"firmware.bin", "manifest.json", *lucide} <= names_in_zip
+                or archive.read("firmware.bin") != firmware or archive.read("manifest.json") != raw
+                or any(archive.read(name) != data for name, data in lucide.items())):
+            raise ValueError(f"{board} delivery archive differs from the staged firmware/manifest/Lucide files")
+    return {"tag": tag, "title": spec["title"], "firmware": firmware, "raw": raw, "signed": signed,
+            "assets": [directory / name for name in [*names, "SHA256SUMS"]]}
+
+
+def download(tag, name):
+    with tempfile.TemporaryDirectory() as temporary:
+        gh("release", "download", tag, "--repo", REPOSITORY, "--pattern", name, "--dir", temporary)
+        return (Path(temporary) / name).read_bytes()
+
+
+def release_view(tag):
+    return json.loads(gh("release", "view", tag, "--repo", REPOSITORY,
+                         "--json", "assets,isDraft,isPrerelease,tagName,targetCommitish"))
+
+
+def check_release(item, head, draft):
+    info = release_view(item["tag"])
+    if (info["tagName"], info["isDraft"], info["isPrerelease"], info["targetCommitish"]) != (
+            item["tag"], draft, True, head):
+        raise ValueError(f"{item['tag']} is not the expected {'draft ' if draft else ''}prerelease at {head}")
+    if {a["name"]: a["size"] for a in info["assets"]} != {p.name: p.stat().st_size for p in item["assets"]}:
+        raise ValueError(f"{item['tag']} assets differ from the staged files")
+    if not draft and (download(item["tag"], "firmware.bin") != item["firmware"]
+                      or download(item["tag"], "manifest.json") != item["raw"]):
+        raise ValueError(f"{item['tag']} published firmware/manifest read-back mismatch")
+
+
+def publish_immutable(staged, head, notes):
+    """Upload both boards as drafts, verify, then publish X4C before X3. No pointer moves here.
+
+    A draft has no tag and no public asset, so a failure before publication deletes it. Once
+    published, a release is never deleted; the next run uses a higher build."""
+    order = ("x4c", "x3")
+    drafts, published = [], []
+    try:
+        for board in order:
+            item = staged[board]
+            drafts.append(item["tag"])  # before create: a failed asset upload can leave a draft
+            gh("release", "create", item["tag"], *map(str, item["assets"]), "--repo", REPOSITORY,
+               "--target", head, "--title", item["title"], "--notes-file", str(notes),
+               "--draft", "--prerelease", "--latest=false")
+            check_release(item, head, draft=True)
+        for board in order:
+            item = staged[board]
+            gh("release", "edit", item["tag"], "--repo", REPOSITORY, "--draft=false", "--prerelease",
+               "--latest=false")
+            published.append(item["tag"])
+            check_release(item, head, draft=False)
+    except Exception as error:
+        for tag in drafts:
+            # Delete only what is still an unpublished draft; never a public release.
+            with contextlib.suppress(Exception):
+                if release_view(tag)["isDraft"]:
+                    gh("release", "delete", tag, "--repo", REPOSITORY, "--yes")
+        raise ValueError(f"immutable nightly publication failed ({error}); published: {published or 'none'}; "
+                         "no channel pointer was changed") from error
+
+
+def pointer_build(data, where):
+    try:
+        current = json.loads(data)
+        number = current["build"]
+        if isinstance(number, bool) or not isinstance(number, int):
+            raise TypeError
+    except (ValueError, KeyError, TypeError) as error:
+        raise ValueError(f"existing {where} is not a readable manifest; parent must inspect it") from error
+    return number
+
+
+def put_pointer(tag, name, data, temporary):
+    path = Path(tempfile.mkdtemp(dir=temporary)) / name
+    path.write_bytes(data)
+    gh("release", "upload", tag, str(path), "--clobber", "--repo", REPOSITORY)
+    if download(tag, name) != data:
+        raise ValueError(f"{tag}/{name} read-back mismatch")
+
+
+def asset_names(tag):
+    return {asset["name"] for asset in release_view(tag)["assets"]}
+
+
+def read_pointers(existing, build):
+    """Current pointer bytes (None if absent). Runs before any write: a pointer at or above this
+    build means a stale or repeated run, refused before anything is published."""
+    previous = {}
+    for tag, name, _ in NIGHTLY_POINTERS:
+        data = download(tag, name) if tag in existing and name in asset_names(tag) else None
+        if data is not None and pointer_build(data, f"{tag}/{name}") >= build:
+            raise ValueError("stale/repeated workflow cannot move a channel pointer backwards")
+        previous[(tag, name)] = data
+    return previous
+
+
+def restore_target(data):
+    """Unambiguous manual restore instruction for one pointer's previous state."""
+    if data is None:
+        return "absent (delete the asset; keep the release)"
+    digest = hashlib.sha256(data).hexdigest()
+    try:
+        tag = manifest.manifest_tag(json.loads(data)["url"])
+    except (ValueError, KeyError, TypeError, manifest.ManifestError):
+        return f"the previous bytes with sha256 {digest}"
+    return f"a copy of {tag}/manifest.json (sha256 {digest})"
+
+
+def update_pointers(staged, existing, previous, head, notes):
+    """Move all three nightly pointers or restore the previous bytes, verified by read-back."""
+    for tag, title in NIGHTLY_RELEASES.items():
+        if tag not in existing:
+            gh("release", "create", tag, "--repo", REPOSITORY, "--target", head, "--title", title,
+               "--notes-file", str(notes), "--prerelease", "--latest=false")
+    with tempfile.TemporaryDirectory() as temporary:
+        touched = []
+        try:
+            for tag, name, board in NIGHTLY_POINTERS:
+                touched.append((tag, name))
+                put_pointer(tag, name, staged[board]["raw"], temporary)
+        except Exception as error:
+            failed = []
+            for tag, name in reversed(touched):
+                try:
+                    if previous[(tag, name)] is not None:
+                        put_pointer(tag, name, previous[(tag, name)], temporary)
+                    else:
+                        if name in asset_names(tag):
+                            gh("release", "delete-asset", tag, name, "--repo", REPOSITORY, "--yes")
+                        if name in asset_names(tag):
+                            raise ValueError("asset still present")
+                except Exception:
+                    failed.append(f"{tag}/{name} must be {restore_target(previous[(tag, name)])}")
+            state = (f"RESTORE FAILED: {'; '.join(failed)}. Set exactly these by hand before the next run"
+                     if failed else "previous nightly pointers restored and verified")
+            raise ValueError(f"nightly pointer update failed ({error}); {state}") from error
+    for tag in NIGHTLY_RELEASES:
+        gh("release", "edit", tag, "--repo", REPOSITORY, "--notes-file", str(notes))
 
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("command", choices=["configure", "stage", "package", "publish", "notes-hash", "stage-latest"])
+    parser.add_argument("command", choices=["configure", "stage", "stage-x4c", "package", "publish",
+                                            "notes-hash", "stage-latest"])
     parser.add_argument("--channel", choices=CHANNELS, default="nightly")
+    parser.add_argument("--board", choices=BOARDS, default="x3", help="configure: board of this build job")
     parser.add_argument("--build", type=int)
+    parser.add_argument("--x4c-build", type=int, help="package/publish: the X4C job's allocated build")
     parser.add_argument("--version", default="")
     parser.add_argument("--confirm", default="")
     parser.add_argument("--directory", type=Path, default=ROOT / "dist/ci")
+    parser.add_argument("--x4c-directory", type=Path, default=ROOT / "dist/ci-x4c")
     for board in ("x3", "x4c"):
         parser.add_argument(f"--{board}-firmware", type=Path)
         parser.add_argument(f"--{board}-manifest", type=Path)
@@ -278,7 +560,8 @@ def main():
                                                         args.x4c_firmware, args.x4c_manifest):
             raise ValueError(f"stage-latest needs both signed inputs: {PAIRED_STABLE_COMMAND}")
         globals()[args.command.replace("-", "_")](args)
-    except (ValueError, KeyError, OSError, subprocess.CalledProcessError, manifest.ManifestError) as error:
+    except (ValueError, KeyError, OSError, subprocess.CalledProcessError, manifest.ManifestError,
+            release.ReleaseError, zipfile.BadZipFile, tarfile.TarError, configparser.Error) as error:
         print(f"orbitink_ci: {error}", file=sys.stderr)
         return 1
     return 0
