@@ -1,4 +1,4 @@
-# zh-TW images with an embedded font (opt-in, local test images)
+# zh-TW images with an embedded font (opt-in)
 
 The standard X3 and X4C zh-TW images read Chinese only with the seven
 `GuanKiapTsingKhai_{14,18,20,22,24,26,28}.cpfont` files on the SD card (see
@@ -6,11 +6,31 @@ The standard X3 and X4C zh-TW images read Chinese only with the seven
 the image instead. A blank SD card boots straight into the Traditional Chinese UI and
 reads Chinese EPUBs: no fonts folder, network, copy or download is needed.
 
-This variant is never built by CI or offered over OTA: the release scripts refuse the build
-variable, CI does not set it, and no signed manifest names it. The owner may publish an X4C
-embedded image built locally from a tagged commit as an **independent GitHub release for SD-card
-installation** (Settings → SD card firmware update, or the X4C recovery screen), as was done for
-the embedded build of `9f4f4c3`. Such a release carries, next to `firmware.bin` and its SHA-256:
+## Who builds and signs it
+
+- **Ordinary builders and CI never build or sign it.** The release scripts refuse the build
+  variable, CI does not set it, and the ordinary nightly and stable jobs never sign a manifest
+  for it. Standard X3 and X4C builds stay without the font.
+- **SD-card releases.** The owner may publish an embedded image built locally from a tagged
+  commit as an independent GitHub release for SD-card installation (Settings → SD card firmware
+  update, or the X4C recovery screen), as was done for the embedded build of `9f4f4c3`.
+- **Reviewed stable exceptions.** An embedded image gets a signed OTA manifest only from a
+  one-shot job in `.github/workflows/orbitink.yml` written for that exact image after review.
+  The job pins each image's SHA-256 and runs only when SemonCat dispatches it on main with the
+  exact version and `RELEASE`, in the protected `orbitink-stable` environment with read-only
+  access. It checks every digest before the signing key is available and uploads only the
+  signed manifests as an Actions artifact. It never publishes a release or moves a channel;
+  the owner does that afterwards. The exceptions are:
+  - X4C b2: `firmware.bin` of release `orbitink-x4c-b2` (the earlier `x4c-stable-b2` job);
+  - the proposed dual 1.4.0 stable (`dual-stable-140`): X3 `orbitink-b3501` and X4C
+    `orbitink-x4c-b3`.
+
+  Any other image, including a rebuild with a different digest, needs its own review and job.
+
+## Shipping the notices
+
+Every GitHub release that carries an embedded image, whether for SD installation or behind a
+signed manifest, carries next to `firmware.bin` and its SHA-256:
 
 - `OrbitInkKai-OFL.txt` (from `licenses/`): the SIL Open Font License 1.1 text with the copyright
   and Reserved Font Name notices of GuanKiapTsingKhai, and the statement that OrbitInk Kai is a
@@ -18,8 +38,20 @@ the embedded build of `9f4f4c3`. Such a release carries, next to `firmware.bin` 
 - a note that the font is OrbitInk Kai (not GuanKiapTsingKhai) and that the font may be used,
   modified and redistributed only under that licence, never sold by itself.
 
-Nothing in the CI or OTA release gates changes for it; the standard X3 and X4C releases stay
-without the font.
+An OTA install downloads only the manifest and `firmware.bin`, so these files must be on the
+release before any channel points at it.
+
+## Where a signed manifest takes effect
+
+Signing changes nothing on devices. Publishing does, and the two devices read different places:
+
+- **X3 stable** reads `manifest.json` from the release GitHub marks **Latest**
+  (`…/BookOrbit-X3/releases/latest/download/manifest.json`, redirected to SemonCat/OrbitInk).
+  Marking the X3 release Latest offers it to every X3 stable device. Never mark an X4C release
+  Latest: X3 devices would then find an X4C manifest, reject it, and get no stable update.
+- **X4C stable** reads `manifest.json` from the fixed `x4c-stable` release
+  (`…/OrbitInk/releases/download/x4c-stable/manifest.json`). Uploading the X4C manifest there
+  offers it to X4C stable devices; Latest has no effect on them.
 
 ## The font
 
