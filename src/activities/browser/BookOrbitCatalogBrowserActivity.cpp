@@ -197,6 +197,13 @@ void BookOrbitCatalogBrowserActivity::onEnter() {
   consumeConfirm = false;
   consumeBack = false;
   backReleasePending = true;
+  confirmReleasePending = true;
+  confirmDown = false;
+  confirmDownAt = 0;
+  coverPaintPending = optionalInterrupted = false;
+  coverBatchAt = 0;
+  coverMemo.fill(COVER_UNKNOWN);  // nothing of this activity has been drawn yet
+  coverMemoFirst = -1;
   errorMessage.clear();
   offline = false;
   offlineSavedDate.clear();
@@ -218,8 +225,7 @@ void BookOrbitCatalogBrowserActivity::onEnter() {
   localSearch.clear();
   localOrder.release();
   localOrderStale = true;
-  searchingLocal = selecting = fromSnapshot = dashboardTried = bulkStop = bulkLowBattery = false;
-  dashboardAttempts = 0;
+  searchingLocal = selecting = fromSnapshot = bulkStop = bulkLowBattery = false;
   bulkLoadTried = bulkJobPresent = bulkJobResumable = bulkPlanComplete = false;
   pendingScope = BookOrbitBulk::Scope{};
   selectedIds.clear();
@@ -365,8 +371,9 @@ void BookOrbitCatalogBrowserActivity::moveSelection(int delta) {
   const auto move = BookOrbitCatalogBrowserPolicy::moveInList(currentPage, selectorIndex,
       static_cast<int>(displayCount()), currentPageHasNext, delta);
   if (!move.fetch || listKind == ListKind::ROOT) {
+    if (move.index == selectorIndex) return;  // at a list bound: nothing changes, no redraw
     selectorIndex = move.index;
-    requestUpdate();
+    repaint();
     return;
   }
   paging = true;
@@ -393,8 +400,15 @@ void BookOrbitCatalogBrowserActivity::loop() {
     if (millis() - pendingPrepareAt >= 250) runPendingPrepare();
     return;
   }
+  // Confirm's press is tracked only while the book browse sees both of its edges.
+  if (state != BrowserState::BROWSING || !isBookBrowse()) confirmDown = false;
   if (state == BrowserState::WIFI_SELECTION || state == BrowserState::SEARCH_INPUT) return;
   if (InputReleaseGuard::consumeInitialRelease(mappedInput, MappedInputManager::Button::Back, backReleasePending)) {
+    return;
+  }
+  // The Confirm that opened the library (Home, Settings) is not a book activation here.
+  if (InputReleaseGuard::consumeInitialRelease(mappedInput, MappedInputManager::Button::Confirm,
+                                               confirmReleasePending)) {
     return;
   }
 
@@ -581,35 +595,16 @@ void BookOrbitCatalogBrowserActivity::loop() {
 
   if (state == BrowserState::BROWSING) {
     if (isBookBrowse()) {
-      if (mappedInput.wasReleased(MappedInputManager::Button::Back)) { openTools(); return; }
-      if (mappedInput.wasReleased(MappedInputManager::Button::Confirm)) {
-        if (browseFocus == 4) openTools();
-        else if (browseFocus >= 0) changeTab(browseFocus);
-        else if (selecting && listKind == ListKind::BOOKS && selectorIndex < static_cast<int>(books.size()))
-          toggleSelected(books[selectorIndex].id);  // 選取多本: Confirm marks instead of opening
-        else activateSelected();
-        return;
+      // Input first; optional cover work only in an idle turn, one bounded step at a time. A key
+      // edge read inside that step (the transfer's abort poll) is handled in this same turn, so
+      // no press is lost to the optional work.
+      handleBrowseInput();
+      if (state != BrowserState::BROWSING || !isBookBrowse()) return;
+      optionalCoverStep();
+      if (optionalInterrupted) {
+        optionalInterrupted = false;
+        handleBrowseInput();
       }
-      // Front arrows select; side buttons page. NavNext combines both and must not be used here.
-      if (mappedInput.wasReleased(MappedInputManager::Button::Down)) { pageBrowse(1); return; }
-      if (mappedInput.wasReleased(MappedInputManager::Button::Up)) { pageBrowse(-1); return; }
-      if (mappedInput.wasReleased(MappedInputManager::Button::Right)) {
-        if (browseFocus >= 0) { browseFocus = browseFocus == 4 ? -1 : browseFocus + 1; requestUpdate(); }
-        else moveSelection(1);
-        browseIdleAt = millis();
-        return;
-      }
-      if (mappedInput.wasReleased(MappedInputManager::Button::Left)) {
-        if (browseFocus >= 0) browseFocus = std::max(0, browseFocus - 1);
-        else if (selectorIndex == 0) browseFocus = 4;
-        else { moveSelection(-1); return; }
-        browseIdleAt = millis();
-        requestUpdate();
-        return;
-      }
-      fetchVisibleCover();
-      deriveVisibleLocalCover();
-      maybeRefreshDashboard();
       return;
     }
     if (mappedInput.wasReleased(MappedInputManager::Button::Confirm)) {

@@ -1,6 +1,7 @@
 #pragma once
 #include <BookOrbitCatalogClient.h>
 
+#include <array>
 #include <memory>
 #include <string>
 #include <vector>
@@ -34,7 +35,8 @@
  * owner-scoped SD index offline; an optional catalog snapshot lists 僅有書目 books offline; books
  * can be selected (or a whole series/collection/smart scope/list taken) for a resumable foreground
  * bulk download with a storage preflight; and the Journal Home's dashboard cache is refreshed
- * here, once online, without blocking navigation. Highlights/annotations are out of scope.
+ * only when the reader opens 閱讀動態 from the tools, never while browsing. Highlights/annotations
+ * are out of scope.
  */
 class BookOrbitCatalogBrowserActivity final : public Activity {
  public:
@@ -108,7 +110,41 @@ class BookOrbitCatalogBrowserActivity final : public Activity {
   std::vector<std::string> localCoverThumbs;
   std::vector<uint8_t> localCoverAttempts;
   void resetLocalCovers(size_t count);
-  void deriveVisibleLocalCover();
+  bool deriveVisibleLocalCover();  // true when it used this turn's one optional parse/decode
+
+  // Catalog thumbnail validity for the visible page only (at most six bytes), so a selection
+  // redraw does not re-read every cached BMP. Written and read only under the RenderLock: the
+  // render task holds it while drawing, the loop task takes it briefly. Reset whenever the rows or
+  // the visible page change; a successful fetch marks its own slot.
+  static constexpr int MAX_VISIBLE = 6;
+  enum : uint8_t { COVER_UNKNOWN = 0, COVER_CATALOG = 1, COVER_NONE = 2 };
+  std::array<uint8_t, MAX_VISIBLE> coverMemo{};
+  int coverMemoFirst = -1;
+  bool catalogCoverLocked(int index, int first, const std::string& id);  // caller holds the RenderLock
+  bool catalogCover(int index, int first, const std::string& id);        // takes the RenderLock
+
+  // Optional cover work is batched: covers that arrive during one idle stretch are shown with
+  // one repaint when the visible page has nothing left to try, or after COVER_FLUSH_MS on a slow
+  // link. Any input ends the stretch; its own redraw shows what has arrived.
+  bool coverPaintPending = false;
+  unsigned long coverBatchAt = 0;
+  bool optionalInterrupted = false;  // a key edge was read inside optional work: handle it now
+  bool optionalWorkAllowed() const;
+  bool fetchVisibleCover();
+  bool visibleCoverWorkLeft() const;
+  void optionalCoverStep();
+  void repaint();  // a navigation redraw; it also shows any batched cover
+
+  bool confirmReleasePending = true;  // a Confirm still held from the previous activity is not ours
+  // The mapped Confirm's own press, seen by the book browse: a long press is measured from this
+  // edge, never from the aggregate GPIO held time (which another key can start). Cleared on its
+  // release, on entry, whenever another browse key acts, and whenever the book browse is not the
+  // current screen, so a release whose press was not seen here does nothing.
+  bool confirmDown = false;
+  unsigned long confirmDownAt = 0;
+  void handleBrowseInput();
+  void moveBrowseFocus(int direction);
+  void backFromBrowse();
   unsigned long browseIdleAt = 0;
   uint32_t totalBooks = 0;
   uint32_t localBookCount = 0;
@@ -197,11 +233,9 @@ class BookOrbitCatalogBrowserActivity final : public Activity {
   void finishBulk(const std::string& message);
   void renderBulk();
 
-  // Dashboard: refreshed once per online session after the first list, shown from tools.
+  // Dashboard: refreshed only by the explicit 閱讀動態 tool, when the cached rows are stale.
   std::unique_ptr<BookOrbitDashboard::Cache> dashboardCache;
   BookOrbitDashboard::Data dashboardData;
-  bool dashboardTried = false;
-  uint8_t dashboardAttempts = 0;  // aborted refreshes are retried on the next idle, at most 3 times
   struct DashboardRow {
     std::string label;
     std::string value;
@@ -209,7 +243,7 @@ class BookOrbitCatalogBrowserActivity final : public Activity {
     size_t index = 0;
   };
   std::vector<DashboardRow> dashboardRows;
-  void maybeRefreshDashboard();
+  void refreshDashboard();
   void openDashboard();
   void openDashboardBook(const BookOrbitCatalogClient::DashboardBook& book);
 
@@ -240,10 +274,9 @@ class BookOrbitCatalogBrowserActivity final : public Activity {
   void pageBrowse(int direction);
   void changeTab(int tab);
   void openTools();
-  void fetchVisibleCover();
   void renderLibrary();
-  void renderCover(const BookOrbitCatalogClient::BookSummary& book, const std::string& localThumb, int x, int y,
-                   int width, int height);
+  void renderCover(const std::string& bookId, const std::string& title, const std::string& localThumb, bool catalog,
+                   int x, int y, int width, int height);
   void applyChoice();
   void returnFromDetail();
 

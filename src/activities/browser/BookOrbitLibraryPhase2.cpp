@@ -720,22 +720,22 @@ void BookOrbitCatalogBrowserActivity::refreshSnapshot() {
 
 // ---- Dashboard ----------------------------------------------------------------------------------
 
-constexpr uint8_t MAX_DASHBOARD_ATTEMPTS = 3;
-
-void BookOrbitCatalogBrowserActivity::maybeRefreshDashboard() {
-  if (dashboardTried || offline || !dashboardCache || state != BrowserState::BROWSING || !linkUp() ||
-      millis() - browseIdleAt < 1500 || mappedInput.isPressed(MappedInputManager::Button::Back)) {
-    return;
-  }
-  dashboardTried = true;  // once per online session, unless a key press aborts it (below)
-  BookOrbitDashboard::Data cached;
-  dashboardCache->load(cached);
+// Only from the explicit 閱讀動態 tool, never while browsing: the cached rows (also the Journal
+// Home's) are refreshed when they are stale or came from a failed sign-in. Offline, or on any
+// failure or key press, the cached rows -- or, without any, the local reading totals -- are shown.
+void BookOrbitCatalogBrowserActivity::refreshDashboard() {
+  if (!dashboardCache) return;
+  if (dashboardData.savedAt == 0 && dashboardData.attemptAt == 0) dashboardCache->load(dashboardData);
   constexpr uint32_t MAX_AGE_SECONDS = 15 * 60;
-  if (!BookOrbitDashboard::stale(cached, nowSeconds(), MAX_AGE_SECONDS) && !cached.authFailed()) {
-    dashboardData = std::move(cached);
+  if (offline || !linkUp() ||
+      (!BookOrbitDashboard::stale(dashboardData, nowSeconds(), MAX_AGE_SECONDS) && !dashboardData.authFailed())) {
     return;
   }
-  // Bounded single-row requests; any button press ends the refresh at once and keeps the old rows.
+  state = BrowserState::LOADING;
+  statusMessage = tr(STR_LOADING);
+  requestUpdate(true);
+  // Bounded single-row requests; any key edge ends the refresh at once and keeps the old rows. The
+  // tool ran on Confirm's release, so only a new press or release can stop it.
   class Source final : public BookOrbitDashboard::Source {
    public:
     explicit Source(BookOrbitCatalogBrowserActivity& a) : a_(a) {}
@@ -746,20 +746,21 @@ void BookOrbitCatalogBrowserActivity::maybeRefreshDashboard() {
       return a_.catalogSession().fetchDashboardSection(type, out, [this] { return pressed(); });
     }
     bool shouldStop() override { return pressed(); }
+    bool stopped = false;
 
    private:
     bool pressed() {
+      if (stopped) return true;  // keep the edge that stopped it for the dashboard screen
       gpio.update();
-      return a_.mappedInput.wasAnyPressed();
+      stopped = a_.mappedInput.wasAnyPressed() || a_.mappedInput.wasAnyReleased();
+      return stopped;
     }
     BookOrbitCatalogBrowserActivity& a_;
   } source(*this);
   const BOClient::Error e = BookOrbitDashboard::refresh(*dashboardCache, source, nowSeconds(), dashboardData);
   if (e == BOClient::NETWORK_ERROR) catalogSessionCache.clear();
-  // A key press is not a failure: try again at the next idle period, a few times per session,
-  // so an active reader still gets fresh rows (review finding #5).
-  if (e == BOClient::ABORTED && ++dashboardAttempts < MAX_DASHBOARD_ATTEMPTS) dashboardTried = false;
-  browseIdleAt = millis();
+  // The press that stopped the refresh must not also pick a row when it is released.
+  if (source.stopped) consumeConfirm = mappedInput.isPressed(MappedInputManager::Button::Confirm);
   LOG_INF("BOCatalog", "Dashboard refresh: %s", BOClient::errorString(e));
 }
 
@@ -784,6 +785,7 @@ void BookOrbitCatalogBrowserActivity::openDashboardBook(const BOClient::Dashboar
 }
 
 void BookOrbitCatalogBrowserActivity::openDashboard() {
+  refreshDashboard();
   if (dashboardCache && dashboardData.savedAt == 0 && dashboardData.attemptAt == 0) dashboardCache->load(dashboardData);
   dashboardRows.clear();
   char buf[96];

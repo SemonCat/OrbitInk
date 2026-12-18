@@ -208,26 +208,69 @@ TEST(CoverThumbWiring, CatalogLookupForHomeIsReadOnlyAndOwnerScoped) {
   EXPECT_NE(dir.find("BookOrbitLibrary::ownerKey(owner, bookOrbitFirmwareSha256())"), std::string::npos);
 }
 
+size_t occurrences(const std::string& text, const std::string& needle) {
+  size_t n = 0;
+  for (size_t at = text.find(needle); at != std::string::npos; at = text.find(needle, at + 1)) ++n;
+  return n;
+}
+
 TEST(CoverThumbWiring, BookOrbitListsUseTheDownloadedEpubWithoutNetworkAndBounded) {
   const auto view = source("/src/activities/browser/BookOrbitLibraryView.cpp");
-  const auto derive = braced(view, view.find("void BookOrbitCatalogBrowserActivity::deriveVisibleLocalCover()"));
+  const auto activity = source("/src/activities/browser/BookOrbitCatalogBrowserActivity.cpp");
+  // bool: whether this turn's one optional parse/decode was used.
+  const auto derive = braced(view, view.find("bool BookOrbitCatalogBrowserActivity::deriveVisibleLocalCover()"));
   ASSERT_FALSE(derive.empty());
-  EXPECT_NE(derive.find("millis() - browseIdleAt < 350"), std::string::npos) << "same idle gate as the fetch";
+  EXPECT_NE(source("/src/activities/browser/BookOrbitCatalogBrowserActivity.h").find("bool deriveVisibleLocalCover();"),
+            std::string::npos);
+  EXPECT_NE(derive.find("millis() - browseIdleAt < BROWSE_IDLE_MS) return false;"), std::string::npos)
+      << "same idle gate as the fetch";
   EXPECT_NE(derive.find("downloadedPresent[i]"), std::string::npos) << "Downloaded: only present files";
   EXPECT_NE(derive.find("booksDownloaded[i] && library"), std::string::npos);
   EXPECT_NE(derive.find("Storage.exists(e.path.c_str())"), std::string::npos);
   EXPECT_NE(derive.find("localCoverAttempts[i] = 1;"), std::string::npos);
-  EXPECT_NE(derive.find("result == cover_thumb::Result::Built || result == cover_thumb::Result::Failed) return;"),
+  EXPECT_NE(derive.find("result == cover_thumb::Result::Built || result == cover_thumb::Result::Failed) return true;"),
             std::string::npos)
-      << "one decode per loop pass";
-  for (const char* never : {"offline ||", "|| offline", "(offline", "!offline", "catalogSession", "fetch("}) {
+      << "one decode per loop turn";
+  EXPECT_EQ(occurrences(derive, "cover_thumb::ensureEpub("), 1u);
+  for (const char* never : {"offline ||", "|| offline", "(offline", "!offline", "catalogSession", "fetch(", "gpio."}) {
     EXPECT_EQ(derive.find(never), std::string::npos) << never << ": works offline, never downloads";
   }
+
+  // Ownership: both optional steps run only from optionalCoverStep(), the fetch first, the local
+  // decode only when the fetch did nothing and no key interrupted it.
+  EXPECT_EQ(occurrences(view, "deriveVisibleLocalCover();"), 1u);
+  EXPECT_EQ(occurrences(activity, "deriveVisibleLocalCover("), 0u);
+  EXPECT_EQ(occurrences(activity, "fetchVisibleCover("), 0u);
+  const auto step = braced(view, view.find("void BookOrbitCatalogBrowserActivity::optionalCoverStep()"));
+  ASSERT_FALSE(step.empty());
+  EXPECT_LT(step.find("if (!optionalWorkAllowed()) return;"), step.find("fetchVisibleCover()"));
+  EXPECT_NE(step.find("const bool worked = fetchVisibleCover();"), std::string::npos);
+  EXPECT_NE(step.find("if (!worked && !optionalInterrupted) deriveVisibleLocalCover();"), std::string::npos);
+  // Idle gate: every navigation key edge restarts it, and a held key (Left included) blocks it.
+  const auto allowed = braced(view, view.find("bool BookOrbitCatalogBrowserActivity::optionalWorkAllowed() const"));
+  ASSERT_FALSE(allowed.empty());
+  EXPECT_NE(allowed.find("millis() - browseIdleAt < BROWSE_IDLE_MS"), std::string::npos);
+  EXPECT_NE(allowed.find("{B::Back, B::Confirm, B::Left, B::Right, B::Up, B::Down}"), std::string::npos);
+  EXPECT_NE(allowed.find("mappedInput.isPressed(b)"), std::string::npos);
+  const auto input = braced(view, view.find("void BookOrbitCatalogBrowserActivity::handleBrowseInput()"));
+  EXPECT_NE(input.find("if (mappedInput.wasAnyPressed() || mappedInput.wasAnyReleased()) browseIdleAt = now;"),
+            std::string::npos);
+  // Interruption: the transfer's abort poll stops on the first key edge, keeps it for the browse
+  // handler (no second GPIO update), and a reader-stopped request is retried later.
+  const auto fetch = braced(view, view.find("bool BookOrbitCatalogBrowserActivity::fetchVisibleCover()"));
+  ASSERT_FALSE(fetch.empty());
+  EXPECT_NE(fetch.find("if (interrupted) return true;"), std::string::npos);
+  EXPECT_LT(fetch.find("if (interrupted) return true;"), fetch.find("gpio.update();"));
+  EXPECT_NE(fetch.find("interrupted = mappedInput.wasAnyPressed() || mappedInput.wasAnyReleased();"),
+            std::string::npos);
+  EXPECT_NE(fetch.find("optionalInterrupted = true;"), std::string::npos);
+  EXPECT_NE(fetch.find("if (!fetched) coverAttempts[i] = 0;"), std::string::npos);
+  EXPECT_EQ(occurrences(fetch, "coverCache->fetch("), 1u) << "one network request per loop turn";
+
   const auto render = braced(view, view.find("void BookOrbitCatalogBrowserActivity::renderCover("));
   EXPECT_NE(render.find("cover_thumb::pick(catalog, !localThumb.empty(), /*preferLocal=*/false)"), std::string::npos);
   EXPECT_EQ(render.find("ensureEpub"), std::string::npos) << "never decodes on the paint path";
-  const auto activity = source("/src/activities/browser/BookOrbitCatalogBrowserActivity.cpp");
-  EXPECT_NE(activity.find("fetchVisibleCover();\n      deriveVisibleLocalCover();"), std::string::npos);
+  EXPECT_EQ(render.find("->available("), std::string::npos) << "validity comes from the visible-page memo";
   EXPECT_NE(activity.find("resetLocalCovers(books.size());\n  browseIdleAt"), std::string::npos);
   EXPECT_NE(activity.find("resetLocalCovers(downloaded.size());"), std::string::npos);
   EXPECT_NE(activity.find("resetLocalCovers(books.size());  // rows moved"), std::string::npos);
@@ -354,25 +397,70 @@ TEST(CoverThumbCrop, CallersPassTheBoxKindTheGeneratorUsed) {
 
 TEST(CoverThumbLocking, ListThumbPathsArePublishedUnderAShortRenderLockNeverDuringDecode) {
   const auto view = source("/src/activities/browser/BookOrbitLibraryView.cpp");
-  const auto derive = braced(view, view.find("void BookOrbitCatalogBrowserActivity::deriveVisibleLocalCover()"));
+  const auto derive = braced(view, view.find("bool BookOrbitCatalogBrowserActivity::deriveVisibleLocalCover()"));
+  ASSERT_FALSE(derive.empty());
+  const auto memo = derive.find("catalogCover(static_cast<int>(i), static_cast<int>(first), id)");
   const auto decode = derive.find("cover_thumb::ensureEpub(");
   const auto lock = derive.find("RenderLock lock(*this);");
   const auto publish = derive.find("localCoverThumbs[i] = std::move(thumb);");
-  const auto update = derive.find("requestUpdate();");
+  const auto pending = derive.find("coverPaintPending = true;");
+  ASSERT_NE(memo, std::string::npos);
   ASSERT_NE(decode, std::string::npos);
   ASSERT_NE(lock, std::string::npos);
   ASSERT_NE(publish, std::string::npos);
+  ASSERT_NE(pending, std::string::npos);
+  // The loop task reads the memo through the locking accessor, before (never inside) the publish lock.
+  EXPECT_LT(memo, decode);
+  EXPECT_EQ(derive.find("catalogCoverLocked("), std::string::npos) << "the unlocked accessor is the render task's";
   EXPECT_LT(decode, lock) << "the decode runs without the lock";
   EXPECT_LT(lock, publish);
-  EXPECT_LT(publish, update);
+  EXPECT_LT(publish, pending) << "publish under the lock, then mark the batch pending";
   const auto scope = braced(derive, derive.rfind('{', lock));
   EXPECT_NE(scope.find("localCoverThumbs[i] = std::move(thumb);"), std::string::npos);
-  EXPECT_EQ(scope.find("ensureEpub"), std::string::npos);
-  EXPECT_EQ(scope.find("requestUpdate"), std::string::npos) << "lock released before the render request";
+  for (const char* never : {"ensureEpub", "coverPaintPending", "repaint", "requestUpdate"}) {
+    EXPECT_EQ(scope.find(never), std::string::npos) << never << ": the lock only covers the publication";
+  }
   EXPECT_EQ(derive.find("localCoverThumbs[i] = cover_thumb"), std::string::npos) << "no unlocked publication";
+  // Neither optional step paints; the batch is flushed by optionalCoverStep() alone.
+  EXPECT_EQ(derive.find("requestUpdate"), std::string::npos);
+  EXPECT_EQ(derive.find("repaint"), std::string::npos);
+  const auto fetch = braced(view, view.find("bool BookOrbitCatalogBrowserActivity::fetchVisibleCover()"));
+  ASSERT_FALSE(fetch.empty());
+  EXPECT_EQ(fetch.find("requestUpdate"), std::string::npos);
+  EXPECT_EQ(fetch.find("repaint"), std::string::npos);
+  const auto fetchLock = fetch.find("RenderLock lock(*this);");
+  ASSERT_NE(fetchLock, std::string::npos);
+  const auto fetchScope = braced(fetch, fetch.rfind('{', fetchLock));
+  EXPECT_NE(fetchScope.find("coverMemo[slot] = COVER_CATALOG;"), std::string::npos);
+  EXPECT_EQ(fetchScope.find("coverPaintPending"), std::string::npos);
+  EXPECT_EQ(fetchScope.find("coverCache->fetch("), std::string::npos) << "the transfer runs without the lock";
+  EXPECT_GT(fetch.find("coverPaintPending = true;"), fetchLock);
+  // Flush: once when the visible screen has nothing left to try (also after a failed last attempt),
+  // or after COVER_FLUSH_MS on a slow link; never while a key's own redraw is due.
+  const auto step = braced(view, view.find("void BookOrbitCatalogBrowserActivity::optionalCoverStep()"));
+  ASSERT_FALSE(step.empty());
+  EXPECT_NE(step.find("if (optionalInterrupted || !coverPaintPending) return;"), std::string::npos);
+  EXPECT_NE(step.find("if (!visibleCoverWorkLeft() || millis() - coverBatchAt >= COVER_FLUSH_MS) repaint();"),
+            std::string::npos);
+  EXPECT_EQ(step.find("RenderLock"), std::string::npos) << "no repaint under the lock";
+  const auto repaint = braced(view, view.find("void BookOrbitCatalogBrowserActivity::repaint()"));
+  ASSERT_FALSE(repaint.empty());
+  EXPECT_NE(repaint.find("coverPaintPending = false;"), std::string::npos);
+  EXPECT_NE(repaint.find("requestUpdate();"), std::string::npos);
+  EXPECT_EQ(repaint.find("RenderLock"), std::string::npos);
+  // The memo itself is guarded the same way: locking accessor for the loop task, locked variant for
+  // render() (which already holds the lock), reset with the rows.
+  const auto locked = braced(view, view.find("bool BookOrbitCatalogBrowserActivity::catalogCover("));
+  EXPECT_NE(locked.find("RenderLock lock(*this);"), std::string::npos);
+  const auto library = braced(view, view.find("void BookOrbitCatalogBrowserActivity::renderLibrary()"));
+  EXPECT_NE(library.find("catalogCoverLocked(i, first, *s.id)"), std::string::npos);
+  EXPECT_EQ(library.find("RenderLock lock"), std::string::npos)
+      << "render() already holds it; the mutex is not recursive";
+  EXPECT_EQ(library.find("catalogCover("), std::string::npos) << "only the non-locking variant on the render task";
 
   const auto reset = braced(view, view.find("void BookOrbitCatalogBrowserActivity::resetLocalCovers("));
   EXPECT_LT(reset.find("RenderLock lock(*this);"), reset.find("localCoverThumbs.assign("));
+  EXPECT_LT(reset.find("RenderLock lock(*this);"), reset.find("coverMemo.fill(COVER_UNKNOWN);"));
   // The mutex is not recursive: no caller of resetLocalCovers() may hold RenderLock.
   const auto activity = source("/src/activities/browser/BookOrbitCatalogBrowserActivity.cpp");
   for (const char* caller : {"void BookOrbitCatalogBrowserActivity::loadBooks(",
