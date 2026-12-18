@@ -907,6 +907,20 @@ def phase2_flows(args, fx, run, need, steps, enter, tool, shots):
         index2 = d / 'index2.bin' if d else None
         return (index2.stat().st_size - 512) // 512 if index2 and index2.exists() else -1
 
+    # Cards copied from p2-bulk hold downloaded books but no dashboard cache (the dashboard is only
+    # fetched by its tool), so Home has no shelf picks: focus is hero -> 書庫 -> search -> settings.
+    # One DOWN reaches 書庫 whatever the hero shows; Confirm on the hero could resume a book.
+    def home_library():
+        return Flow().press('DOWN', 400).press('ENTER').wait(1400)
+
+    def entered_library_only(name, log):
+        activities = [ln.split('Entering activity:', 1)[1].strip()
+                      for ln in log.splitlines() if 'Entering activity:' in ln]
+        need(activities.count('BookOrbitCatalogBrowser') == 1,
+             f'{name}: expected exactly one BookOrbitCatalogBrowser entry, got {activities}')
+        need(not any('Settings' in a for a in activities),
+             f'{name}: Home navigation reached a settings screen ({activities})')
+
     # Dashboard: never refreshed by browsing idle. Idle browsing then a short Back to Home sends no
     # dashboard request and writes no dashboard cache.
     f = enter().wait(4000).press('BACK').wait(1500).shot('home.bmp', 'phase 2: Home after idle browsing')
@@ -997,12 +1011,11 @@ def phase2_flows(args, fx, run, need, steps, enter, tool, shots):
                           files={p.name: p.read_bytes() for p in cache.iterdir()},
                           epub=(work / 'fs_' / path.lstrip('/')).read_bytes())
 
-    # Books are on the card now, so Home's hero (the first ENTER) would resume one: go to 書庫
-    # through the focus order hero -> recent 1 -> recent 2 -> 書庫 instead.
-    f = series(Flow().press('DOWN', 400).press('DOWN', 400).press('DOWN', 400).press('ENTER').wait(1400))
+    f = series(home_library())
     tool(f, 9).wait(1500).shot('edition-confirm.bmp', 'phase 2: confirmation: 1 replacement, 1 kept for reading state')
     f.press('ENTER').wait(3000).shot('edition-summary.bmp', 'phase 2: summary with the kept book needing attention')
-    _, routes = run('p2-edition', f, fixture=edition, make=edition_sd)
+    log, routes = run('p2-edition', f, fixture=edition, make=edition_sd)
+    entered_library_only('p2-edition', log)
     if kept_state:
         root = keep / 'p2-edition/fs_'
         need((root / kept_state['path'].lstrip('/')).read_bytes() == kept_state['epub'],
@@ -1024,9 +1037,11 @@ def phase2_flows(args, fx, run, need, steps, enter, tool, shots):
         d = next((work / 'fs_/.crosspoint/bookorbit').glob('lib_*'))
         legacy['bytes'] = write_legacy_index(d)
 
-    f = enter().wait(2500)
+    # Same p2-bulk card (books, no dashboard cache): reach 書庫 the same way, not via the hero.
+    f = home_library().wait(2500)
     tool(f, 3).wait(900).shot('migrated-local.bmp', 'phase 2: downloaded view after the v1 -> v2 index migration')
     log, _ = run('p2-migration', f, {'offline': True}, p2, legacy_sd)
+    entered_library_only('p2-migration', log)
     if legacy:
         d = lib_dir('p2-migration')
         need(d is not None and (d / 'index.bin').read_bytes() == legacy['bytes'], 'p2-migration: legacy index.bin changed')
