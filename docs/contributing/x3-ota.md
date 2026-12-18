@@ -42,11 +42,15 @@ acceptance.
 
 `platformio.ini` configures the HTTPS manifest URL and allowed release URL prefix
 for `x3_zh_tw_custom`. An unconfigured custom build reports no update and never
-falls back to the stock feed. The current endpoint is:
+falls back to the stock feed. Firmware from the next release onward reads:
 
 ```text
-https://github.com/SemonCat/BookOrbit-X3/releases/latest/download/manifest.json
+https://github.com/SemonCat/OrbitInk/releases/latest/download/manifest.json
 ```
+
+Installed 1.4.0 and older firmware keeps reading
+`https://github.com/SemonCat/BookOrbit-X3/releases/latest/download/manifest.json`,
+the same release. See `orbitink-channels.md` for the shared X3/X4C Latest release.
 
 The monotonic `crosspoint.x3_ota_build` orders releases independently of runtime
 version 1.3.3. Increment it before each new release; do not reuse a published build.

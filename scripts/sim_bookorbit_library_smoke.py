@@ -14,7 +14,11 @@ account) served by scripts/sim_bookorbit_fixture_bridge.py, which never opens a 
 
 `--flows after` (the default) also asserts navigation/request behaviour from the fixture request
 log: which catalog routes and query parameters each step sent, that sort/filter survive detail and
-Back, and that no request goes anywhere but the fixture's BookOrbit routes.
+Back, and that no request goes anywhere but the fixture's BookOrbit routes. It also covers the
+key map (long Confirm tools, rail/tab Back, short Back up/Home) and the idle redraw regression:
+
+    python3 scripts/sim_bookorbit_library_smoke.py --no-build \\
+        --only idle-redraw,idle-redraw-320ms,burst-320ms,long-confirm,rail-tabs-back,search-cancel,home-search-cancel
 """
 
 import argparse
@@ -36,6 +40,24 @@ from sim_smoke import EXPECTED_HEIGHT, EXPECTED_WIDTH, REPO_ROOT, bmp_size, laun
 
 PIOENV = home.PIOENV
 STEP = 1100
+# Library key map: on the books, front LEFT/RIGHT select and side UP/DOWN page; a short Back goes up
+# (or Home at the top level); a long Confirm (ENTER held, then released) opens tools without
+# activating the focused book. LEFT from the first book focuses the tools rail (Confirm there also
+# opens tools), LEFT again the last fixed tab; Back from the rail or a tab returns to the books, and
+# Confirm on a tab applies it and returns straight to the books.
+LONG_CONFIRM_MS = home.LONG_CONFIRM_MS
+
+# Idle redraw regression (six real-cover books, cold, Home -> library -> idle -> short Back -> Home).
+# Counted: simulator log lines carrying DISPLAY_BUFFER_MARKER between "Entering activity:
+# BookOrbitCatalogBrowser" and the next "Entering activity: Home" (the short Back).
+# Before this change the fast fixture measured 9; the target is <= 4. The allowance covers only
+# scheduling: +1 when fast (thumbnail completions can straddle one redraw coalescing tick), +2 at
+# 320 ms per response (responses then arrive slower than that tick, so covers can land in up to
+# three batches). Both bounds stay well under 9, so the old behaviour still fails.
+DISPLAY_BUFFER_MARKER = "displayBuffer"
+IDLE_FRAME_BASELINE = 9
+IDLE_FRAME_TARGET = 4
+IDLE_FRAME_BOUND = {"idle-redraw": IDLE_FRAME_TARGET + 1, "idle-redraw-320ms": IDLE_FRAME_TARGET + 2}
 # The real server's root, titles included (English): the device must localize known sections.
 ROOT = [
     {"id": "continue-reading", "section": "continue-reading", "title": "Continue reading"},
@@ -313,12 +335,20 @@ def after_suite(args, fx, state, flog, failures):
         return Flow().press('ENTER').wait(1400)
 
     def tool(f, index):
-        return steps(f.press('BACK'), 'DOWN', index).press('ENTER').wait(500)
+        # Long Confirm on the books opens tools (same order as before) without activating a book.
+        return steps(f.hold('ENTER', LONG_CONFIRM_MS), 'DOWN', index).press('ENTER').wait(500)
 
     def tab(f, index):
-        # First book -> tools rail -> last tab -> chosen tab; Confirm then back to books.
-        steps(f, 'LEFT', 5-index).press('ENTER').wait(650)
-        return steps(f, 'RIGHT', 5-index)
+        # First book -> tools rail -> last tab -> chosen tab; Confirm applies it and returns
+        # directly to the books (no RIGHT presses back).
+        return steps(f, 'LEFT', 5-index).press('ENTER').wait(650)
+
+    def left_library(log):
+        """Log after the (single) library entry; Home appearing here means the library was left."""
+        return log.split('Entering activity: BookOrbitCatalogBrowser', 1)[-1]
+
+    def errors(log):
+        return [ln.strip() for ln in log.splitlines() if '[ERR]' in ln]
 
     def sort_author(f):
         return tool(f, 2).press('DOWN').press('ENTER').wait(650)
@@ -351,11 +381,11 @@ def after_suite(args, fx, state, flog, failures):
                 Image.open(path).save(path.with_suffix('.png'))
         return log, routes
 
-    def check(name, filename, mode, count=6, selected=0):
+    def check(name, filename, mode, count=6, selected=0, downloaded=False):
         if active:
             path = Path(args.keep)/name/'shots'/filename
             try:
-                geometry.append(assert_composition(path, mode, count, selected))
+                geometry.append(assert_composition(path, mode, count, selected, downloaded=downloaded))
             except (AssertionError, OSError) as e:
                 failures.append(f'{name}: {e}')
 
@@ -394,15 +424,176 @@ def after_suite(args, fx, state, flog, failures):
     f.shot('03-reading.bmp', 'C: actual firmware, two downloaded Reading cards with progress and offline availability')
     f.press('LEFT').shot('04-tools-focus.bmp', 'explicit tools rail focus')
     f.press('LEFT').shot('05-tab-focus.bmp', 'explicit fixed tab focus')
-    f.press('BACK').shot('06-tools.bmp', 'reachable tools and Exit')
+    f.press('BACK').wait(300).shot('05b-tab-back.bmp', 'Back from the tab returns to the Reading books')
+    f.hold('ENTER', LONG_CONFIRM_MS).wait(300).shot('06-tools.bmp', 'long Confirm: reachable tools and Exit')
     _, routes = run('visual', f, fixture=visual)
     check('visual', '01-cover-library.bmp', 'covers')
     check('visual', '02-title-library.bmp', 'titles')
     check('visual', '03-reading.bmp', 'reading', 2)
+    check('visual', '05b-tab-back.bmp', 'reading', 2)
     need(len([r for r in routes if r[1].endswith('/thumbnail')]) == 6, 'visual: cover/title/filter change re-fetched cached images')
     if active:
         cache = list((Path(args.keep)/'visual/fs_/.crosspoint/bookorbit').glob('lib_*/covers/*.bmp'))
         need(len(cache) == 6 and all(p.stat().st_size <= 3000 for p in cache), 'visual: bounded decoded cover cache missing')
+
+    # Idle redraw regression on the same six real-cover books, cold, with a dashboard-capable
+    # server (same books/covers as `visual`, plus the phase 2 capabilities and dashboard payload),
+    # so "no dashboard request while browsing idle" is meaningful: the dashboard is refreshed only
+    # when its tool opens. Home -> library -> idle -> short Back -> Home; nothing else is pressed.
+    # The 320 ms variant delays every fixture response (parent benchmark: fast vs 320 ms).
+    visual_dash = fx.parent/'visual-dashboard'
+    shutil.copytree(visual, visual_dash, dirs_exist_ok=True)
+    (visual_dash/'catalog.json').write_text(json.dumps({
+        'root': ROOT, 'books': visual_books[:6], 'capabilities': P2_CAPS,
+        'dashboard': {'readingGoal': {'goalBooks': 24, 'completedBooks': 7, 'year': 2026},
+                      'readingStreak': {'currentStreak': 5, 'longestStreak': 12,
+                                        'lastSevenDays': [True, False, True, True, True, True, True]}}},
+        ensure_ascii=False))
+    for name, faults, idle in (('idle-redraw', None, 5000), ('idle-redraw-320ms', {'delay_ms': 320}, 7000)):
+        f = enter().wait(idle).shot('idle.bmp', name + ': six covers settled, first book selected')
+        f.press('BACK').wait(1500).shot('home.bmp', name + ': short Back from the top-level books returns Home')
+        log, routes = run(name, f, faults, visual_dash)
+        check(name, 'idle.bmp', 'covers', 6, 0)
+        if not active:
+            continue
+        window = left_library(log).split('Entering activity: Home', 1)[0]
+        frames = sum(1 for ln in window.splitlines() if DISPLAY_BUFFER_MARKER in ln)
+        bound = IDLE_FRAME_BOUND[name]
+        print(f'  [{name}] library frames entry->Back: {frames} (bound {bound}, target {IDLE_FRAME_TARGET}, '
+              f'old baseline {IDLE_FRAME_BASELINE})')
+        need(frames > 0, f'{name}: no "{DISPLAY_BUFFER_MARKER}" log lines in the library window; cannot measure frames')
+        need(frames <= bound, f'{name}: {frames} library frames from entry to Back (bound {bound}, '
+             f'target {IDLE_FRAME_TARGET}, old baseline {IDLE_FRAME_BASELINE})')
+        need(not any(r[1].startswith('/plugin/catalog/dashboard') for r in routes),
+             f'{name}: dashboard requested while browsing idle ({[r[1] for r in routes if "dashboard" in r[1]]})')
+        thumbs = [r for r in routes if r[1].endswith('/thumbnail')]
+        need(len(thumbs) == 6 and len({r[1] for r in thumbs}) == 6 and all(r[3] == 200 for r in thumbs),
+             f'{name}: expected each of the six visible thumbnails fetched once ({[(r[1], r[3]) for r in thumbs]})')
+        need(not details(routes), f'{name}: idle browsing requested a book detail')
+        need(not any(r[1].endswith('/download') for r in routes), f'{name}: idle browsing downloaded a file')
+        covers = list((Path(args.keep)/name/'fs_/.crosspoint/bookorbit').glob('lib_*/covers/*.bmp'))
+        need(len(covers) == 6, f'{name}: {len(covers)} cached thumbnails, expected all 6 visible')
+        need(log.count('Entering activity: BookOrbitCatalogBrowser') == 1, f'{name}: library entered more than once')
+        need('Entering activity: Home' in left_library(log), f'{name}: short Back on the books did not return Home')
+        need(not errors(log), f'{name}: firmware errors {errors(log)[:3]}')
+
+    # Burst regression: three front RIGHT presses 320 ms apart while 320 ms responses (books and
+    # cover fetches) are in flight. Every press must land: the fourth book stays focused and the
+    # one short Confirm opens exactly it. The old build dropped the presses and opened books/4 (the
+    # first title) in all five parent trials. Interrupted cover fetches may be retried, so the
+    # thumbnail requests are deliberately not counted here (idle-redraw-320ms counts them).
+    # Fixture sort: `title` is plain code-point order, so the six visual titles come out as
+    # 人類大歷史(4) 原子習慣(3) 小王子(1) 深度工作力(2) 被討厭的勇氣(6) 解憂雜貨店(5): index 3 is book 2.
+    # Without sort=title the fixture would fall back to recently_added (ids 1..6, index 3 = book 4),
+    # so the requested sort is asserted too.
+    burst_order = [b['id'] for b in sorted(visual_books[:6], key=lambda b: b['title'])]
+    f = (Flow().press('ENTER', 1300).press('RIGHT', 320).press('RIGHT', 320).press('RIGHT', 320)
+         .shot('moved.bmp', 'selection after three presses').wait(3000).shot('final.bmp', 'last selection')
+         .press('ENTER', 1500).shot('detail.bmp', 'verify detail'))
+    log, routes = run('burst-320ms', f, {'delay_ms': 320}, visual_dash)
+    check('burst-320ms', 'final.bmp', 'covers', 6, 3)
+    need(burst_order[3] == 2, f'burst-320ms: fixture title order changed ({burst_order}); expected book 2 fourth')
+    sorts = [q.get('sort') for q, s in gets(routes)]
+    need(bool(sorts) and all(s == 'title' for s in sorts),
+         f'burst-320ms: library did not request the title sort ({sorts}); fourth-book expectation invalid')
+    opened = [r[1] for r in details(routes)]
+    need(opened == ['/plugin/catalog/books/2'],
+         f'burst-320ms: expected exactly one detail /plugin/catalog/books/2 (fourth book), got {opened}')
+    need(not any(r[1].endswith('/download') for r in routes), 'burst-320ms: a press reached the download action')
+    need(not any(r[1].startswith('/plugin/catalog/dashboard') for r in routes),
+         f'burst-320ms: dashboard requested while browsing ({[r[1] for r in routes if "dashboard" in r[1]]})')
+    need(log.count('Entering activity: BookOrbitCatalogBrowser') == 1, 'burst-320ms: library entered more than once')
+
+    # Long Confirm opens tools from the books and never activates the focused book; the first
+    # tool (view) keeps the second book selected; only the later short Confirm opens one detail.
+    f = enter().press('RIGHT').wait(300).shot('focused.bmp', 'second book focused')
+    f.hold('ENTER', LONG_CONFIRM_MS).wait(300).shot('tools.bmp', 'long Confirm: tools, no book opened')
+    f.press('ENTER').wait(650).shot('titles.bmp', 'view tool from long Confirm: titles, same book selected')
+    f.press('ENTER').wait(800).shot('detail.bmp', 'short Confirm opens the focused book')
+    f.press('BACK').wait(600).press('BACK').wait(1500).shot('home.bmp', 'short Back from the books returns Home')
+    log, routes = run('long-confirm', f, fixture=visual)
+    check('long-confirm', 'focused.bmp', 'covers', 6, 1)
+    check('long-confirm', 'titles.bmp', 'titles', 6, 1)
+    need(len(details(routes)) == 1 and details(routes)[0][3] == 200,
+         f'long-confirm: expected exactly one detail (the short Confirm), got {[r[1] for r in details(routes)]}')
+    need(not any(r[1].endswith('/download') for r in routes), 'long-confirm: a Confirm reached the download action')
+    need('Entering activity: EpubReader' not in log, 'long-confirm: a book was opened in the reader')
+    need(log.count('Entering activity: BookOrbitCatalogBrowser') == 1, 'long-confirm: library entered more than once')
+    need('Entering activity: Home' in left_library(log), 'long-confirm: short Back on the books did not return Home')
+
+    # LEFT from the first book -> rail (Confirm there opens tools); Back from the rail and from a
+    # tab returns to the books without leaving the library or applying the tab.
+    f = enter().press('LEFT').wait(300).shot('rail.bmp', 'LEFT from the first book: tools rail')
+    f.press('ENTER').wait(500).shot('rail-tools.bmp', 'Confirm on the rail opens tools')
+    f.press('ENTER').wait(650).shot('titles.bmp', 'view tool from the rail: titles, back on the books')
+    tool(f, 0)
+    f.press('LEFT').press('BACK').wait(300).shot('rail-back.bmp', 'Back from the rail returns to the books')
+    f.press('LEFT').press('LEFT').press('BACK').wait(300).shot('tab-back.bmp', 'Back from the last tab returns to the books')
+    f.press('ENTER').wait(800).shot('detail.bmp', 'still in the books: Confirm opens the first book')
+    f.press('BACK').wait(600).press('BACK').wait(1500).shot('home.bmp', 'short Back from the books returns Home')
+    log, routes = run('rail-tabs-back', f, fixture=visual)
+    check('rail-tabs-back', 'titles.bmp', 'titles', 6, 0)
+    check('rail-tabs-back', 'rail-back.bmp', 'covers', 6, 0)
+    check('rail-tabs-back', 'tab-back.bmp', 'covers', 6, 0)
+    need(all(q.get('readStatus', '') == '' for q, s in gets(routes)),
+         f'rail-tabs-back: Back on a tab applied it ({[q.get("readStatus") for q, s in gets(routes)]})')
+    need(len(details(routes)) == 1, f'rail-tabs-back: expected one detail after the Backs, got {len(details(routes))}')
+    need(log.count('Entering activity: BookOrbitCatalogBrowser') == 1, 'rail-tabs-back: a Back left the library early')
+    need('Entering activity: Home' in left_library(log), 'rail-tabs-back: short Back on the books did not return Home')
+
+    # Search cancel: the keyboard cancels on Back's press, the library acts on releases. That one Back
+    # must only close the keyboard: back on the same books (first cover focused), no Home, and the
+    # next Confirm opens the first book (title order: 人類大歷史 = book 4) instead of re-entering the
+    # library from Home (which restarted Wi-Fi before the fix).
+    f = (Flow().press('ENTER', 2600).hold('ENTER', 900, 620).press('DOWN', 400).press('ENTER', 1250)
+         .shot('keyboard.bmp', 'Search').press('BACK', 1350).shot('cancel.bmp', 'Back from Search')
+         .press('ENTER', 1350).shot('detail.bmp', 'first detail'))
+    log, routes = run('search-cancel', f, fixture=visual)
+    check('search-cancel', 'cancel.bmp', 'covers', 6, 0)
+    if active:
+        after = left_library(log)
+        need(log.count('Entering activity: BookOrbitCatalogBrowser') == 1,
+             'search-cancel: the library was entered more than once (Back from Search left it)')
+        need(after.count('Entering activity: KeyboardEntry') == 1 and after.count('Exiting activity: KeyboardEntry') == 1,
+             'search-cancel: the search keyboard was not entered and exited exactly once inside the library')
+        need(after.find('Entering activity: KeyboardEntry') < after.find('Exiting activity: KeyboardEntry'),
+             'search-cancel: keyboard exit logged before its entry')
+        need('Entering activity: Home' not in after, 'search-cancel: Back from Search went Home')
+        opened = [r[1] for r in details(routes)]
+        need(opened == ['/plugin/catalog/books/4'],
+             f'search-cancel: expected exactly one detail /plugin/catalog/books/4 (first book), got {opened}')
+        need(not any(r[1].endswith('/download') for r in routes), 'search-cancel: a press reached the download action')
+        sorts = [q.get('sort') for q, s in gets(routes)]
+        need(bool(sorts) and all(s == 'title' for s in sorts) and all('q' not in q for q, s in gets(routes)),
+             f'search-cancel: unexpected book requests ({[q for q, s in gets(routes)]}); the cancel must not search')
+
+    # Home search cancel (fresh visual SD): Home focus hero -> 書庫 -> search, so two DOWNs reach the
+    # search tile and Confirm opens the library straight into its keyboard, before the library's
+    # loop has run once. The first Back cancels the keyboard (its release still belongs to the
+    # library's entry guard); the second Back, on the top-level books, must return Home. Before the
+    # fix both guards claimed the first Back, the second was swallowed and the library stayed open.
+    f = (Flow().press('DOWN', 400).press('DOWN', 400).press('ENTER', 3100).shot('keyboard.bmp', 'Search')
+         .press('BACK', 1500).shot('cancel.bmp', 'Back from Search')
+         .press('BACK', 1800).shot('home.bmp', 'Home'))
+    log, routes = run('home-search-cancel', f, fixture=visual)
+    # 1.35 s after the cancel: past the idle gate, so the six covers have arrived on the fast fixture.
+    check('home-search-cancel', 'cancel.bmp', 'covers', 6, 0)
+    if active:
+        need(log.count('Entering activity: BookOrbitCatalogBrowser') == 1,
+             'home-search-cancel: the library was entered more than once')
+        after = left_library(log)
+        enter_kb = after.find('Entering activity: KeyboardEntry')
+        exit_kb = after.find('Exiting activity: KeyboardEntry')
+        need(after.count('Entering activity: KeyboardEntry') == 1 and after.count('Exiting activity: KeyboardEntry') == 1,
+             'home-search-cancel: the search keyboard was not entered and exited exactly once inside the library')
+        need(0 <= enter_kb < exit_kb, 'home-search-cancel: keyboard exit not logged after its entry')
+        home_at = after.find('Entering activity: Home', exit_kb if exit_kb >= 0 else 0)
+        need(exit_kb >= 0 and home_at > exit_kb,
+             'home-search-cancel: the second Back did not return Home after the keyboard closed')
+        need(not details(routes), f'home-search-cancel: a book detail was opened ({[r[1] for r in details(routes)]})')
+        need(not any(r[1].endswith('/download') for r in routes), 'home-search-cancel: a press reached the download action')
+        need(all('q' not in q for q, s in gets(routes)),
+             f'home-search-cancel: the cancel searched ({[q for q, s in gets(routes)]})')
 
     # 0 / 1 / 6 / 7 cardinalities; side key must reach the seventh, never manufacture empty slots.
     for cardinality in (0, 1, 6, 7):
@@ -447,8 +638,13 @@ def after_suite(args, fx, state, flog, failures):
     # Numeric series, all 60 facets and drill Retry must use page1, not parent page2.
     f = steps(tool(enter(),4),'DOWN',6).press('ENTER').wait(600).shot('series.bmp','series facets')
     f.press('ENTER').wait(600).shot('series-books.bmp','numeric series drill-in')
-    _, routes = run('series', f)
+    # Short Back on drilled books goes up, not Home: a Confirm afterwards stays in this library visit.
+    f.press('BACK').wait(600).shot('series-up.bmp','short Back from series books goes up')
+    f.press('ENTER').wait(600)
+    log, routes = run('series', f)
     need(any(q.get('seriesId','').isdigit() and s==200 for q,s in gets(routes)), 'series id is not numeric')
+    need(log.count('Entering activity: BookOrbitCatalogBrowser') == 1 and 'Entering activity: Home' not in left_library(log),
+         'series: short Back on drilled books left the library instead of going up')
     many = fx.parent/'many-authors'
     many.mkdir(exist_ok=True)
     shutil.copy2(fx/'book.epub', many/'book.epub')
@@ -476,6 +672,26 @@ def after_suite(args, fx, state, flog, failures):
     _, routes = run('scoped-search',f)
     need(any(q.get('q')=='1' and q.get('sort')=='author' and q.get('readStatus')=='reading' for q,s in gets(routes)),'scoped search lost filters')
     need(bool(gets(routes)) and 'q' not in gets(routes)[-1][0] and gets(routes)[-1][0].get('readStatus')=='reading','search parent lost scope')
+
+    # Same scoped search, but leaving the results with a short Back: it goes up to the filtered
+    # parent books (still this library visit), and only the next short Back on them goes Home.
+    f = tool(tab(sort_author(enter()),1),1)
+    f.press('ENTER')
+    steps(f,'DOWN',4)
+    steps(f,'RIGHT',2).press('ENTER').wait(650).shot('search-results.bmp','scoped search')
+    f.press('BACK').wait(650).shot('search-up.bmp','short Back from results goes up to the filtered parent')
+    f.press('ENTER').wait(600).press('BACK').wait(600)
+    f.press('BACK').wait(1500).shot('home.bmp','short Back from the top-level books returns Home')
+    log, routes = run('search-back-up',f)
+    g = gets(routes)
+    searched = [i for i, (q, s) in enumerate(g) if q.get('q') == '1']
+    need(bool(searched) and g[searched[0]][0].get('readStatus') == 'reading', 'search-back-up: scoped search lost filters')
+    after_search = g[searched[-1]+1:] if searched else []
+    need(all('q' not in q and q.get('readStatus') == 'reading' and q.get('sort') == 'author'
+             for q, s in after_search), 'search-back-up: going up lost the parent scope')
+    need(len(details(routes)) == 1, 'search-back-up: short Back from results did not land on the parent books')
+    need(log.count('Entering activity: BookOrbitCatalogBrowser') == 1, 'search-back-up: short Back from results left the library')
+    need('Entering activity: Home' in left_library(log), 'search-back-up: short Back on the top-level books did not return Home')
 
     # Download detail is the confirmation; a second Confirm downloads. Rating is one write:
     # ten half-step rows down from No rating is 5/5.
@@ -541,8 +757,12 @@ def after_suite(args, fx, state, flog, failures):
     tab(f,2).shot('unread.bmp','fixed Unread tab')
     tab(f,3).shot('finished.bmp','fixed Finished tab')
     tab(f,0).shot('all.bmp','fixed All tab')
+    # Confirm on a tab returns straight to the books: the next Confirm opens the first book.
+    f.press('ENTER').wait(600).shot('all-detail.bmp','Confirm after a tab opens the first book')
     _,routes=run('status-tabs',f)
     need([q.get('readStatus','') for q,s in gets(routes)]==['','reading','unread','finished',''],'fixed tabs did not send the exact status filters')
+    check('status-tabs','all.bmp','covers')
+    need(len(details(routes))==1,'status-tabs: tab Confirm did not return focus directly to the books')
 
     # Downloaded has no authoritative status filter: entering it from Reading must
     # still render six grid cells, rather than inheriting the two-card page size.
@@ -557,8 +777,9 @@ def after_suite(args, fx, state, flog, failures):
     _, routes = run('downloaded-after-reading', f, fixture=visual)
     need(len([r for r in routes if r[1].endswith('/download') and r[3] == 200]) == 6,
          'downloaded-after-reading: fixture did not download all six books')
-    check('downloaded-after-reading', 'covers.bmp', 'covers')
-    check('downloaded-after-reading', 'titles.bmp', 'titles')
+    # 已下載: no active tab, no availability/status/progress for present files, notice may be empty.
+    check('downloaded-after-reading', 'covers.bmp', 'covers', downloaded=True)
+    check('downloaded-after-reading', 'titles.bmp', 'titles', downloaded=True)
 
     # Existing repository image assets are extracted byte-for-byte, never normalized.
     original=fx.parent/'original-media';shutil.copytree(visual,original,dirs_exist_ok=True)
@@ -740,10 +961,35 @@ def phase2_flows(args, fx, run, need, steps, enter, tool, shots):
         index2 = d / 'index2.bin' if d else None
         return (index2.stat().st_size - 512) // 512 if index2 and index2.exists() else -1
 
-    # Dashboard: refreshed by the idle library (widgets + three single-section rows), shown by its
-    # tool, then Home draws the cached shelf and summary without any request of its own.
+    # Cards copied from p2-bulk hold downloaded books but no dashboard cache (the dashboard is only
+    # fetched by its tool), so Home has no shelf picks: focus is hero -> 書庫 -> search -> settings.
+    # One DOWN reaches 書庫 whatever the hero shows; Confirm on the hero could resume a book.
+    def home_library():
+        return Flow().press('DOWN', 400).press('ENTER').wait(1400)
+
+    def entered_library_only(name, log):
+        activities = [ln.split('Entering activity:', 1)[1].strip()
+                      for ln in log.splitlines() if 'Entering activity:' in ln]
+        need(activities.count('BookOrbitCatalogBrowser') == 1,
+             f'{name}: expected exactly one BookOrbitCatalogBrowser entry, got {activities}')
+        need(not any('Settings' in a for a in activities),
+             f'{name}: Home navigation reached a settings screen ({activities})')
+
+    # Dashboard: never refreshed by browsing idle. Idle browsing then a short Back to Home sends no
+    # dashboard request and writes no dashboard cache.
+    f = enter().wait(4000).press('BACK').wait(1500).shot('home.bmp', 'phase 2: Home after idle browsing')
+    log, routes = run('p2-dashboard-idle', f, fixture=p2)
+    need(not any(path.startswith('/plugin/catalog/dashboard') for m, path, q, st in routes),
+         'p2-dashboard-idle: dashboard requested while browsing idle')
+    need(not (lib_dir('p2-dashboard-idle') and (lib_dir('p2-dashboard-idle') / 'dashboard.bin').exists()),
+         'p2-dashboard-idle: dashboard cache written without opening the dashboard')
+    need('Entering activity: Home' in log.split('BookOrbitCatalogBrowser', 1)[-1],
+         'p2-dashboard-idle: short Back on the books did not return Home')
+
+    # Opening the dashboard tool refreshes it (widgets + three single-section rows) and shows it,
+    # then Home draws the cached shelf and summary without any request of its own.
     f = enter().wait(2600)
-    tool(f, 9).wait(400).shot('dashboard.bmp', 'phase 2: dashboard (goal, streak, continue, up next, recent, want)')
+    tool(f, 9).wait(2600).shot('dashboard.bmp', 'phase 2: dashboard (goal, streak, continue, up next, recent, want)')
     f.press('BACK').wait(500)
     tool(f, 7).wait(1500).shot('home-shelf.bmp', 'phase 2: Home shelf from the cached dashboard')
     log, routes = run('p2-dashboard', f, fixture=p2)
@@ -761,7 +1007,8 @@ def phase2_flows(args, fx, run, need, steps, enter, tool, shots):
     f = series(enter())
     tool(f, 9).wait(1500).shot('bulk-confirm.bmp', 'phase 2: bulk confirmation (books, size, free space)')
     f.press('ENTER').wait(6000).shot('bulk-summary.bmp', 'phase 2: bulk summary after the run')
-    f.press('BACK').wait(500).press('BACK').wait(400).shot('bulk-tools.bmp', 'phase 2: tools with the finished job')
+    # Back from the summary returns to the series books; a long Confirm there opens tools.
+    f.press('BACK').wait(500).hold('ENTER', LONG_CONFIRM_MS).wait(400).shot('bulk-tools.bmp', 'phase 2: tools with the finished job')
     _, routes = run('p2-bulk', f, fixture=p2)
     m = manifests(routes)
     need(bool(m) and all(q.get('format') == 'epub' and q.get('seriesId') == str(series_ids[0]) for q, st in m),
@@ -818,12 +1065,11 @@ def phase2_flows(args, fx, run, need, steps, enter, tool, shots):
                           files={p.name: p.read_bytes() for p in cache.iterdir()},
                           epub=(work / 'fs_' / path.lstrip('/')).read_bytes())
 
-    # Books are on the card now, so Home's hero (the first ENTER) would resume one: go to 書庫
-    # through the focus order hero -> recent 1 -> recent 2 -> 書庫 instead.
-    f = series(Flow().press('DOWN', 400).press('DOWN', 400).press('DOWN', 400).press('ENTER').wait(1400))
+    f = series(home_library())
     tool(f, 9).wait(1500).shot('edition-confirm.bmp', 'phase 2: confirmation: 1 replacement, 1 kept for reading state')
     f.press('ENTER').wait(3000).shot('edition-summary.bmp', 'phase 2: summary with the kept book needing attention')
-    _, routes = run('p2-edition', f, fixture=edition, make=edition_sd)
+    log, routes = run('p2-edition', f, fixture=edition, make=edition_sd)
+    entered_library_only('p2-edition', log)
     if kept_state:
         root = keep / 'p2-edition/fs_'
         need((root / kept_state['path'].lstrip('/')).read_bytes() == kept_state['epub'],
@@ -845,9 +1091,11 @@ def phase2_flows(args, fx, run, need, steps, enter, tool, shots):
         d = next((work / 'fs_/.crosspoint/bookorbit').glob('lib_*'))
         legacy['bytes'] = write_legacy_index(d)
 
-    f = enter().wait(2500)
+    # Same p2-bulk card (books, no dashboard cache): reach 書庫 the same way, not via the hero.
+    f = home_library().wait(2500)
     tool(f, 3).wait(900).shot('migrated-local.bmp', 'phase 2: downloaded view after the v1 -> v2 index migration')
     log, _ = run('p2-migration', f, {'offline': True}, p2, legacy_sd)
+    entered_library_only('p2-migration', log)
     if legacy:
         d = lib_dir('p2-migration')
         need(d is not None and (d / 'index.bin').read_bytes() == legacy['bytes'], 'p2-migration: legacy index.bin changed')

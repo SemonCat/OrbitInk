@@ -15,14 +15,17 @@ OrbitInk 衍生自 [CrossFade](https://github.com/Chuckthe5th/crossfade) 與
 | | Xteink X3 | Xteink X4 Classic（X4C） |
 |---|---|---|
 | 晶片 | ESP32-C3 | ESP32-S3，8 MB PSRAM |
-| 穩定版下載 | [Latest](https://github.com/SemonCat/OrbitInk/releases/latest) | 在 [Releases](https://github.com/SemonCat/OrbitInk/releases) 選最新的正式（非預先發行）`orbitink-x4c-b<編號>` 版本，不要使用 Latest |
-| 線上更新來源 | Latest 版本附帶的 `manifest.json` | [x4c-stable](https://github.com/SemonCat/OrbitInk/releases/tag/x4c-stable) 指標版本中的 `manifest.json`，它不是韌體本身 |
-| 每夜版 | 實驗性，只在 Releases 有發布時可選 | 無 |
+| 穩定版下載 | [Latest](https://github.com/SemonCat/OrbitInk/releases/latest) 的 `OrbitInk-<版本>-x3.bin` | 同一個 [Latest](https://github.com/SemonCat/OrbitInk/releases/latest) 的 `OrbitInk-<版本>-x4c.bin` |
+| 線上更新來源（下一版韌體起） | Latest 的 `manifest.json` | Latest 的 `manifest-x4c.json` |
+| 線上更新來源（已安裝的 1.4.0 與更早版本） | 舊網址 `SemonCat/BookOrbit-X3` 的 Latest `manifest.json`，指向同一個版本 | [x4c-stable](https://github.com/SemonCat/OrbitInk/releases/tag/x4c-stable) 中的 `manifest.json`，持續與 `manifest-x4c.json` 同步 |
+| 每夜版 | 實驗性，只在 Releases 有發布時可選 | 尚未發佈。下一版韌體起會查詢 nightly 的 `manifest-x4c.json`，目前沒有這個檔案，所以不會提供更新 |
 | 電量計 | BQ27220 | CW2017 |
 | 建置環境 | `x3_zh_tw_custom` | `x4c_zh_tw_custom` |
 
 - 不支援標準版 Xteink X4、X4 Pro 或其他機型。請不要把 OrbitInk 安裝到這些裝置上。
 - X3 與 X4C 的映像不能互換。韌體寫入前會檢查晶片，X4C 另外檢查板卡標記，所以會拒絕另一種機型的映像。
+- Latest 上沒有機型名稱的 `firmware.bin` 與 `manifest.json` 只屬於 X3，保留給舊版 X3 與既有簽章網址使用。
+  X4C 請下載檔名含 `x4c` 的檔案。
 
 ## 功能
 
@@ -36,7 +39,7 @@ OrbitInk 衍生自 [CrossFade](https://github.com/Chuckthe5th/crossfade) 與
 
 ## 繁體中文字型
 
-1.4.0 的兩款穩定版映像均內嵌 OrbitInk Kai。請以各機型發布頁確認可下載版本。
+1.4.0 的兩款穩定版映像均內嵌 OrbitInk Kai，都在 Latest 發布頁下載。
 內嵌映像在空白 SD 卡上也能直接顯示繁中介面與中文書。
 
 - X3 預設使用 28 pt 的 1 位元字形，文字反鋸齒關閉。
@@ -49,7 +52,8 @@ CI 產生的一般版本與自行建置的映像不含中文字型。開機前�
 才會套用繁中介面與閱讀字型。缺少任何一個尺寸時介面維持英文，下次開機再試。
 本專案不散布這些字型檔，更新韌體也不會刪除它們。
 
-1.4.0 穩定版發布頁上的 `firmware.bin` 是維護者另行建置並逐一審查的內嵌映像，發布頁另附
+1.4.0 穩定版的 `OrbitInk-1.4.0-x3.bin`（與 Latest 上的 X3 `firmware.bin` 相同）和 `OrbitInk-1.4.0-x4c.bin`
+是維護者另行建置並逐一審查的內嵌映像，發布頁另附
 `OrbitInkKai-OFL.txt` 與字型說明。一般 CI 版本附的 `orbitink.zip` 與 `corresponding-source.tar.gz`
 對應不含字型的一般建置。
 
@@ -88,28 +92,32 @@ OrbitInk 的書庫與閱讀進度同步需要你自己的 BookOrbit 伺服器，
 
 - 備份整張 SD 卡，包括書籍、`/fonts` 與 `.crosspoint` 資料夾。
 - 先充飽電，或接上電源再安裝。X4C 沒有 X3 的低電量保護，復原模式也不檢查電量。
-- 只安裝對應機型的 app 映像 `firmware.bin`。不要使用包含 bootloader 或分割區表的完整 flash 映像。
+- 只安裝對應機型的 app 映像（`OrbitInk-<版本>-x3.bin` 或 `OrbitInk-<版本>-x4c.bin`）。不要使用包含 bootloader 或分割區表的完整 flash 映像。
 - 安裝期間不要斷電、拔出 SD 卡或強制重開。
-- 手動下載的檔案請與該版本附帶的 `SHA256SUMS` 比對。手動安裝會檢查映像格式與機型，但不會確認映像的來源。
+- 手動下載的檔案請與該版本附帶的 `OrbitInk-<版本>-SHA256SUMS`（或 `SHA256SUMS`）比對。手動安裝會檢查映像格式與機型，但不會確認映像的來源。
 
 ### 線上更新
 
 「檢查更新」會以韌體內建的公鑰驗證更新清單的簽章，只接受機型與頻道相符、且 build 比同一頻道目前版本新的更新。
 下載後會再核對大小與 SHA-256，安裝前會要求你在裝置上確認。
 
+X3 與 X4C 現在共用同一個 Latest 版本，各自讀取自己的更新清單，讀不到時不會改用另一機型的檔案。
+已安裝的 1.4.0 與更早版本繼續使用原本內建的網址，這些網址會持續保留；新的網址從下一版韌體開始使用。
+兩種機型的 build 編號各自獨立（目前 X3 為 3501、X4C 為 3），只和同機型、同頻道的版本比較。
+
 X3 也可以選每夜版（實驗性），但只在 Releases 有對應版本時可用，而且可能不穩定。
 切換到另一個頻道的較舊版本時會另外確認，預設為取消。選擇頻道本身不會下載或安裝任何東西。
 
 ### SD 卡安裝
 
-1. 依[支援機型](#支援機型)表格下載對應機型的 `firmware.bin`，並與 `SHA256SUMS` 比對。
+1. 依[支援機型](#支援機型)表格下載對應機型的映像，並與 `OrbitInk-<版本>-SHA256SUMS` 比對。
 2. 把檔案複製到 SD 卡根目錄。
 3. 在「設定 → 系統 → SD 卡韌體更新」選取檔案，在裝置上確認後安裝。
 
 ### 網頁上傳
 
 1. 在裝置上開啟「檔案傳輸」，用同一網路的手機或電腦開啟畫面上的網址。
-2. 進入網頁的 Firmware 頁面，上傳 `firmware.bin`。
+2. 進入網頁的 Firmware 頁面，上傳對應機型的映像。
 3. 核對網頁顯示的 SHA-256，送出安裝後在裝置上確認。預設選項是取消。
 
 ### 發生問題時
@@ -167,7 +175,10 @@ ctest --test-dir /tmp/orbitink-host --output-on-failure
 
 ## 參與開發
 
-- main 分支受保護。推送到 main 的程式變更會建置 X3 每夜版，穩定版只在維護者手動觸發並核准後建立。
+- main 分支受保護。推送到 main 的程式變更會建置 X3 每夜版。
+- 穩定版必須同時備妥各自簽章的 X3 與 X4C 映像，由維護者以 `python3 scripts/orbitink_ci.py stage-latest`
+  驗證配對後手動發佈。自動流程只建置 X3，所以手動觸發的穩定版在通過擁有者與 `RELEASE` 檢查後、
+  配置 build 編號之前就會被拒絕，不會建置、簽章，也不會只用 X3 推進 Latest。
 - 提交程式變更後，要用 `python3 scripts/orbitink_ci.py notes-hash` 重新產生 `docs/release-notes.md`
   第一行的來源雜湊。條列維持 1 到 4 點簡短說明。
 - 發版、頻道與簽章規則見下方文件中的 OrbitInk 更新頻道與 CI。

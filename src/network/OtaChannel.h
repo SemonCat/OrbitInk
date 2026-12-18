@@ -13,8 +13,9 @@
 // also permits an older signed build after physical confirmation.
 //
 // Every per-target value below defaults to the X3 identity, so the X3 image is unchanged. The X4C
-// env overrides target, both channel names and the nightly endpoint; its signed target
-// (x4c-zh-TW) never matches an X3 manifest and vice versa.
+// env overrides target, both channel names and the nightly endpoint (manifest-x4c.json in the
+// same nightly release as the X3's manifest.json); its signed target (x4c-zh-TW) never matches
+// an X3 manifest and vice versa.
 
 #ifndef CROSSFADE_OTA_BUILD
 #define CROSSFADE_OTA_BUILD 0

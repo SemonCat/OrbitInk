@@ -43,15 +43,22 @@ release before any channel points at it.
 
 ## Where a signed manifest takes effect
 
-Signing changes nothing on devices. Publishing does, and the two devices read different places:
+Signing changes nothing on devices. Publishing does. Both boards' stable manifests now sit on
+one shared release that GitHub marks **Latest**, staged as a verified pair by
+`scripts/orbitink_ci.py stage-latest` (see
+[orbitink-channels.md](contributing/orbitink-channels.md#shared-latest-release-x3-and-x4c)):
+`manifest.json` for the X3, `manifest-x4c.json` for the X4C. Marking a release Latest offers
+it to both boards, so promote only a release that carries both manifests. Never mark an
+X4C-only release Latest: X3 devices would find no X3 manifest and get no stable update.
 
-- **X3 stable** reads `manifest.json` from the release GitHub marks **Latest**
-  (`…/BookOrbit-X3/releases/latest/download/manifest.json`, redirected to SemonCat/OrbitInk).
-  Marking the X3 release Latest offers it to every X3 stable device. Never mark an X4C release
-  Latest: X3 devices would then find an X4C manifest, reject it, and get no stable update.
-- **X4C stable** reads `manifest.json` from the fixed `x4c-stable` release
-  (`…/OrbitInk/releases/download/x4c-stable/manifest.json`). Uploading the X4C manifest there
-  offers it to X4C stable devices; Latest has no effect on them.
+- **X3 stable** reads `manifest.json` from Latest. Firmware from the next release onward uses
+  `…/OrbitInk/releases/latest/download/manifest.json`; installed 1.4.0 and older keep using
+  `…/BookOrbit-X3/releases/latest/download/manifest.json`, redirected to the same release.
+- **X4C stable**, firmware from the next release onward, reads `manifest-x4c.json` from Latest.
+  Installed X4C 1.4.0 and older keep reading only the fixed `x4c-stable` release
+  (`…/OrbitInk/releases/download/x4c-stable/manifest.json`), where Latest has no effect.
+  Upload the same signed X4C manifest there as well; the staged `x4c-stable/manifest.json` is
+  that copy.
 
 ## The font
 

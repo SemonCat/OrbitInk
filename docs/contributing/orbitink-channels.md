@@ -43,11 +43,14 @@ support necessarily permits this, with size/hash/signature and confirmation
 still mandatory. Signed manifests authenticate downloads; existing TLS peer
 verification remains disabled and is not claimed as authentication.
 
-Stable endpoint remains
-`https://github.com/SemonCat/BookOrbit-X3/releases/latest/download/manifest.json`.
-Nightly endpoint is
+X3 firmware from the next release onward reads stable from
+`https://github.com/SemonCat/OrbitInk/releases/latest/download/manifest.json`;
+installed 1.4.0 and older keep reading
+`https://github.com/SemonCat/BookOrbit-X3/releases/latest/download/manifest.json`,
+the same Latest release through the rename redirect (see "Shared Latest
+release" below). Nightly endpoint is
 `https://github.com/SemonCat/OrbitInk/releases/download/nightly/manifest.json`.
-All newly signed firmware URLs intentionally retain
+All newly signed X3 firmware URLs intentionally retain
 `https://github.com/SemonCat/BookOrbit-X3/releases/download/<tag>/firmware.bin`.
 Installed build 1 accepts only that legacy URL prefix. A repository rename
 redirect stays on the supported github.com/asset-host path; it does not
@@ -79,6 +82,95 @@ repository configuration. Owner release requests which change the runtime
 version first commit that version normally; CI never silently edits it.
 Nightly releases are prereleases and explicitly not latest. Only deliberate
 stable releases advance latest, keeping build 1 available until then.
+This workflow builds only the X3 half of the shared Latest release, so its
+single-board stable path is obsolete. `orbitink_ci.py configure` rejects a
+stable request right after the owner/`RELEASE`/version checks pass, before it
+allocates a build number or writes step outputs. The guarded build and signing
+jobs therefore never run for it. `publish --channel stable` keeps the same
+refusal before any GitHub call. Both errors name the `stage-latest` command
+below. Stable releases use that paired manual staging; nightly is unchanged.
+
+## Shared Latest release (X3 and X4C)
+
+Following CrossPoint 2.1 (`src/network/OtaUpdater.cpp` at tag `2.1.0`), both
+boards read one Latest release and pick a board-specific file from it. There
+is no universal binary and no fallback from one board's file to the other's.
+
+| | X3 | X4C |
+|---|---|---|
+| Stable, next firmware onward | `…/OrbitInk/releases/latest/download/manifest.json` | `…/OrbitInk/releases/latest/download/manifest-x4c.json` |
+| Nightly, next firmware onward | `…/OrbitInk/releases/download/nightly/manifest.json` | `…/OrbitInk/releases/download/nightly/manifest-x4c.json` |
+| Stable, installed 1.4.0 and older | `…/BookOrbit-X3/releases/latest/download/manifest.json` | `…/OrbitInk/releases/download/x4c-stable/manifest.json` |
+| Signed firmware URL prefix (unchanged) | `…/BookOrbit-X3/releases/download/` | `…/OrbitInk/releases/download/` |
+
+- The new routes start with the next firmware built from this source. The
+  shared Latest release can hold both manifests now, but installed devices keep
+  their compiled URLs until they install newer firmware. Keep both old stable
+  URLs working with no planned end date.
+- `firmware.bin` and `manifest.json` on the shared Latest release are X3 only.
+  X4C images appear there only as `OrbitInk-<version>-x4c.bin`. Each X4C
+  manifest keeps pointing at its own immutable `orbitink-x4c-b<N>` release,
+  which must stay published.
+- Signed channels, targets, key, payload format and build sequences are
+  unchanged. Each board orders builds only against its own channel: the
+  current stable builds stay X3 3501 and X4C 3.
+- No X4C nightly is published. Next-release X4C firmware gets a 404 for
+  `nightly/manifest-x4c.json` and reports no update.
+
+### Staging a stable release
+
+Sign each board's stable image separately (`make_ota_manifest.py sign`; X3
+with `--repo SemonCat/BookOrbit-X3`), then stage both offline:
+
+```sh
+python3 scripts/orbitink_ci.py stage-latest --version <version> \
+  --x3-firmware <x3 firmware.bin> --x3-manifest <x3 manifest.json> \
+  --x4c-firmware <x4c firmware.bin> --x4c-manifest <x4c manifest.json> \
+  --directory dist/latest-<version>
+```
+
+The command reads each input once and verifies those bytes with
+`verify_manifest` against the committed `OtaPublicKey.h`. It requires the
+stable channel and target of each board, the same `--version` in both
+manifests, the board's signed repository prefix, and different release tags
+for the two firmware URLs. All of these checks run on both inputs before the
+output directory is created, so a rejected pair creates no directory and
+writes no file. An existing output directory is refused rather than reused.
+A filesystem error while writing can still leave a partial directory; delete
+it and stage again. It never signs, downloads or publishes. Output, all copies
+of verified bytes:
+
+- `firmware.bin`, `manifest.json`, `OrbitInk-<version>-x3.bin` (X3)
+- `OrbitInk-<version>-x4c.bin`, `manifest-x4c.json` (X4C)
+- `OrbitInk-<version>-SHA256SUMS` for the five files above
+- `x4c-stable/manifest.json`, identical to `manifest-x4c.json`
+
+Promote a release to Latest only with all five files attached. A Latest
+release without `manifest-x4c.json` leaves newer X4C firmware with no update
+feed. The X3 manifest's URL must name a release whose `firmware.bin` holds the
+staged X3 bytes; verify both anonymous downloads (signature, size, hash) after
+upload.
+
+Order of operations, because GitHub moves Latest to the newest release unless
+told otherwise:
+
+1. Publish the separate X4C firmware release (`orbitink-x4c-b<N>`) with
+   `--latest=false`. It must never own Latest; if it does, every
+   `releases/latest/download/` feed resolves to a release without the X3 files
+   or `manifest-x4c.json`.
+2. Publish and promote the paired release, with all five staged files, to Latest.
+3. Verify the old and new feeds anonymously (signature, size, hash):
+   `BookOrbit-X3/releases/latest/download/manifest.json`, `x4c-stable/manifest.json`,
+   and `OrbitInk/releases/latest/download/` `manifest.json` and `manifest-x4c.json`.
+
+### x4c-stable compatibility mirror
+
+X4C firmware 1.4.0 and older reads only `x4c-stable/manifest.json`. For every
+X4C stable release, upload the staged `x4c-stable/manifest.json` to the
+`x4c-stable` release as `manifest.json`, so both X4C manifests carry the same
+signed bytes. Never delete that release or mark it Latest, never upload an X3
+manifest to it, and never replace it with a lower build (devices would reject
+it, but updates would stall).
 
 Linux runner bootstrap uses pinned PlatformIO 6.1.18 and the pinned
 pioarduino 55.03.37 platform from platformio.ini. `pio pkg install` seeds the

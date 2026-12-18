@@ -197,6 +197,13 @@ void BookOrbitCatalogBrowserActivity::onEnter() {
   consumeConfirm = false;
   consumeBack = false;
   backReleasePending = true;
+  confirmReleasePending = true;
+  confirmDown = false;
+  confirmDownAt = 0;
+  coverPaintPending = optionalInterrupted = false;
+  coverBatchAt = 0;
+  coverMemo.fill(COVER_UNKNOWN);  // nothing of this activity has been drawn yet
+  coverMemoFirst = -1;
   errorMessage.clear();
   offline = false;
   offlineSavedDate.clear();
@@ -218,8 +225,7 @@ void BookOrbitCatalogBrowserActivity::onEnter() {
   localSearch.clear();
   localOrder.release();
   localOrderStale = true;
-  searchingLocal = selecting = fromSnapshot = dashboardTried = bulkStop = bulkLowBattery = false;
-  dashboardAttempts = 0;
+  searchingLocal = selecting = fromSnapshot = bulkStop = bulkLowBattery = false;
   bulkLoadTried = bulkJobPresent = bulkJobResumable = bulkPlanComplete = false;
   pendingScope = BookOrbitBulk::Scope{};
   selectedIds.clear();
@@ -365,8 +371,9 @@ void BookOrbitCatalogBrowserActivity::moveSelection(int delta) {
   const auto move = BookOrbitCatalogBrowserPolicy::moveInList(currentPage, selectorIndex,
       static_cast<int>(displayCount()), currentPageHasNext, delta);
   if (!move.fetch || listKind == ListKind::ROOT) {
+    if (move.index == selectorIndex) return;  // at a list bound: nothing changes, no redraw
     selectorIndex = move.index;
-    requestUpdate();
+    repaint();
     return;
   }
   paging = true;
@@ -393,8 +400,15 @@ void BookOrbitCatalogBrowserActivity::loop() {
     if (millis() - pendingPrepareAt >= 250) runPendingPrepare();
     return;
   }
+  // Confirm's press is tracked only while the book browse sees both of its edges.
+  if (state != BrowserState::BROWSING || !isBookBrowse()) confirmDown = false;
   if (state == BrowserState::WIFI_SELECTION || state == BrowserState::SEARCH_INPUT) return;
   if (InputReleaseGuard::consumeInitialRelease(mappedInput, MappedInputManager::Button::Back, backReleasePending)) {
+    return;
+  }
+  // The Confirm that opened the library (Home, Settings) is not a book activation here.
+  if (InputReleaseGuard::consumeInitialRelease(mappedInput, MappedInputManager::Button::Confirm,
+                                               confirmReleasePending)) {
     return;
   }
 
@@ -581,35 +595,16 @@ void BookOrbitCatalogBrowserActivity::loop() {
 
   if (state == BrowserState::BROWSING) {
     if (isBookBrowse()) {
-      if (mappedInput.wasReleased(MappedInputManager::Button::Back)) { openTools(); return; }
-      if (mappedInput.wasReleased(MappedInputManager::Button::Confirm)) {
-        if (browseFocus == 4) openTools();
-        else if (browseFocus >= 0) changeTab(browseFocus);
-        else if (selecting && listKind == ListKind::BOOKS && selectorIndex < static_cast<int>(books.size()))
-          toggleSelected(books[selectorIndex].id);  // 選取多本: Confirm marks instead of opening
-        else activateSelected();
-        return;
+      // Input first; optional cover work only in an idle turn, one bounded step at a time. A key
+      // edge read inside that step (the transfer's abort poll) is handled in this same turn, so
+      // no press is lost to the optional work.
+      handleBrowseInput();
+      if (state != BrowserState::BROWSING || !isBookBrowse()) return;
+      optionalCoverStep();
+      if (optionalInterrupted) {
+        optionalInterrupted = false;
+        handleBrowseInput();
       }
-      // Front arrows select; side buttons page. NavNext combines both and must not be used here.
-      if (mappedInput.wasReleased(MappedInputManager::Button::Down)) { pageBrowse(1); return; }
-      if (mappedInput.wasReleased(MappedInputManager::Button::Up)) { pageBrowse(-1); return; }
-      if (mappedInput.wasReleased(MappedInputManager::Button::Right)) {
-        if (browseFocus >= 0) { browseFocus = browseFocus == 4 ? -1 : browseFocus + 1; requestUpdate(); }
-        else moveSelection(1);
-        browseIdleAt = millis();
-        return;
-      }
-      if (mappedInput.wasReleased(MappedInputManager::Button::Left)) {
-        if (browseFocus >= 0) browseFocus = std::max(0, browseFocus - 1);
-        else if (selectorIndex == 0) browseFocus = 4;
-        else { moveSelection(-1); return; }
-        browseIdleAt = millis();
-        requestUpdate();
-        return;
-      }
-      fetchVisibleCover();
-      deriveVisibleLocalCover();
-      maybeRefreshDashboard();
       return;
     }
     if (mappedInput.wasReleased(MappedInputManager::Button::Confirm)) {
@@ -924,8 +919,9 @@ void BookOrbitCatalogBrowserActivity::renderDetail(const int pageWidth, const in
 }
 void BookOrbitCatalogBrowserActivity::reportSessionError(const BOClient::Error error) {
   if (paging) {
-    state = BrowserState::BROWSING;
+    // The kept rows are drawn again from BROWSING on: write their notice first.
     listNotice = localizedError(error);
+    state = BrowserState::BROWSING;
   } else {
     state = BrowserState::ERROR;
     errorMessage = localizedError(error);
@@ -943,6 +939,18 @@ void BookOrbitCatalogBrowserActivity::prepareCatalogHeap(void* activity) {
   auto* self = static_cast<BookOrbitCatalogBrowserActivity*>(activity);
   RenderLock lock;
   if (auto* fcm = self->renderer.getFontCacheManager()) fcm->forceReleaseTransientCaches();
+}
+
+void BookOrbitCatalogBrowserActivity::beginRowChange() {
+  // render() reads the rows only in BROWSING (renderLibrary() keeps pointers into books and
+  // downloaded; the plain list indexes sections and facets). requestUpdate(true) only notifies the
+  // render task, so a render started earlier can still be drawing them: taking the lock waits it
+  // out, and LOADING keeps every later render off the rows until the caller commits them and sets
+  // BROWSING. Released at once: the caller's SD/HTTP work and resetLocalCovers() (which locks
+  // again; the mutex is not recursive) run without it.
+  RenderLock lock(*this);
+  if (state != BrowserState::LOADING) statusMessage = tr(STR_LOADING);
+  state = BrowserState::LOADING;
 }
 
 BOClient::Session& BookOrbitCatalogBrowserActivity::catalogSession() {
@@ -1007,6 +1015,7 @@ void BookOrbitCatalogBrowserActivity::loadRoot() {
     }
     return;
   }
+  beginRowChange();  // listKind and every row vector change below
   listKind = ListKind::ROOT;
   requestedPage = 0;
   retryDetail = false;
@@ -1074,6 +1083,7 @@ void BookOrbitCatalogBrowserActivity::markDownloadedBooks() {
 }
 
 void BookOrbitCatalogBrowserActivity::loadBooks(const int page) {
+  beginRowChange();  // before listKind, the rows and their fields change; a failure sets BROWSING or ERROR
   requestedPage = page;
   retryNetworkIfLinkUp();
   // Retry uses the requested page; the visible page commits only after a successful load.
@@ -1164,6 +1174,7 @@ bool BookOrbitCatalogBrowserActivity::loadSnapshotPage(const BOClient::BookQuery
 }
 
 void BookOrbitCatalogBrowserActivity::loadFacets(const int page) {
+  beginRowChange();  // see loadBooks()
   requestedPage = page;
   retryNetworkIfLinkUp();
   listKind = ListKind::FACETS;  // see loadBooks(): Retry must reload this request
@@ -1237,6 +1248,7 @@ void BookOrbitCatalogBrowserActivity::invalidateLocalOrder() {
 }
 
 void BookOrbitCatalogBrowserActivity::loadDownloaded(const int page) {
+  beginRowChange();  // before the order, the rows and their presence flags change
   requestedPage = page;
   listKind = ListKind::DOWNLOADED;
   localBookCount = library ? library->count() : 0;
@@ -1714,6 +1726,8 @@ void BookOrbitCatalogBrowserActivity::returnFromDetail() {
     selectorIndex = std::max(0, std::min(savedIndex, static_cast<int>(displayCount()) - 1));
     // Cached rows predate the confirmed edit, just like rows retained after a failed refresh.
     if (offline || !listNotice.empty()) {
+      const BrowserState shown = state;  // BROWSING: loadBooks() kept or replaced the rows
+      beginRowChange();  // the rows below are edited and erased while the library may be drawing them
       for (auto& book : books) if (book.id == detail.id) {
         book.readStatus = detail.readStatus;
         book.progressPercent = detail.progressPercent;
@@ -1726,6 +1740,7 @@ void BookOrbitCatalogBrowserActivity::returnFromDetail() {
       markDownloadedBooks();
       resetLocalCovers(books.size());  // rows moved: per-row cover state no longer lines up
       selectorIndex = std::max(0, std::min(selectorIndex, static_cast<int>(displayCount()) - 1));
+      state = shown;
     }
   }
   detailChanged = false;
@@ -1770,6 +1785,11 @@ void BookOrbitCatalogBrowserActivity::launchSearch() {
       performSearch(std::get<KeyboardResult>(result.data).text);
     } else {
       searchingLocal = false;
+      // The keyboard cancels on Back's press; that Back's release must not also leave the books.
+      // Home search opens the keyboard before loop() has run once, so the entry guard
+      // (backReleasePending) still owns the first Back release: arming consumeBack too would
+      // swallow the next Back as well.
+      if (!backReleasePending) consumeBackIfHeld();
       requestUpdate();
     }
   });

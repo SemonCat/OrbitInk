@@ -1,5 +1,6 @@
 // Built ONLY into FirmwareUpdateX4cTest, with the exact OTA/target defines of
-// [env:x4c_zh_tw_custom] (see CMakeLists.txt; scripts/test_release_x4c_target.py keeps both in sync).
+// [env:x4c_zh_tw_custom] (see CMakeLists.txt; scripts/test_release_x4c_target.py keeps both in sync
+// and checks the X3 env's URLs).
 // Exercises the X4C configuration through the same production code the firmware links.
 #include <gtest/gtest.h>
 
@@ -67,15 +68,17 @@ TEST(X4cTarget, OtaIdentityIsIsolatedFromX3) {
   EXPECT_STREQ(ota_channel::CHANNEL, "orbitink-x4c");
   EXPECT_STREQ(ota_channel::IDENTITY, "CrossFade-OTA/orbitink-x4c/x4c-zh-TW/build=1");
   EXPECT_TRUE(ota_channel::CONFIGURED);
+  // Shared Latest / nightly releases with the X3, board-specific file (CrossPoint 2.1 scheme).
   EXPECT_STREQ(ota_channel::manifestUrl(0),
-               "https://github.com/SemonCat/OrbitInk/releases/download/x4c-stable/manifest.json");
+               "https://github.com/SemonCat/OrbitInk/releases/latest/download/manifest-x4c.json");
   EXPECT_STREQ(ota_channel::manifestUrl(1),
-               "https://github.com/SemonCat/OrbitInk/releases/download/x4c-nightly/manifest.json");
+               "https://github.com/SemonCat/OrbitInk/releases/download/nightly/manifest-x4c.json");
   EXPECT_STREQ(ota_channel::RELEASE_PREFIX, PREFIX);
-  // No X3 endpoint is reachable from either selection.
+  // Neither selection requests the X3 file or an X3 endpoint; there is no fallback between them.
   for (uint8_t sel : {0, 1}) {
-    EXPECT_EQ(std::string(ota_channel::manifestUrl(sel)).find("BookOrbit-X3"), std::string::npos);
-    EXPECT_EQ(std::string(ota_channel::manifestUrl(sel)).find("/nightly/"), std::string::npos);
+    const std::string url = ota_channel::manifestUrl(sel);
+    EXPECT_EQ(url.find("BookOrbit-X3"), std::string::npos);
+    EXPECT_EQ(url.find("/manifest.json"), std::string::npos);
   }
   EXPECT_STREQ(ota_channel::displayVersion("orbitink-x4c-nightly", "1.3.3"), "nightly");
   EXPECT_STREQ(ota_channel::displayVersion("orbitink-x3-nightly", "1.3.3"), "1.3.3");
@@ -91,6 +94,24 @@ TEST(X4cTarget, X3ManifestsAreRejectedOnEveryChannel) {
     EXPECT_EQ(ota_manifest::checkPolicy(manifest("orbitink-x3-nightly", "x4c-zh-TW", 9000), policy(sel, 1)),
               Result::WRONG_CHANNEL);
   }
+}
+
+TEST(X4cTarget, SharedReleaseFilesAreNotInterchangeable) {
+  // manifest.json (X3) and manifest-x4c.json sit in the same release. A misrouted file of the other
+  // board fails the policy even when its signature is valid.
+  constexpr char X3_PREFIX[] = "https://github.com/SemonCat/BookOrbit-X3/releases/download/";
+  const ota_manifest::Policy x3 = {"bookorbit-x3", "x3-zh-TW", 1, esp_image::StreamingValidator::MIN_IMAGE_SIZE,
+                                   0x640000, X3_PREFIX, "bookorbit-x3", "bookorbit-x3", "orbitink-x3-nightly"};
+  auto x3Manifest = manifest("bookorbit-x3", "x3-zh-TW", 9000);
+  std::strcpy(x3Manifest.url, "https://github.com/SemonCat/BookOrbit-X3/releases/download/orbitink-b9000/firmware.bin");
+  EXPECT_EQ(ota_manifest::checkPolicy(x3Manifest, x3), Result::OK);  // the X3 policy itself is satisfiable
+  // Each board's genuine file read by the other board (channel, target and URL prefix all differ).
+  EXPECT_NE(ota_manifest::checkPolicy(x3Manifest, policy(0, 1)), Result::OK);
+  EXPECT_NE(ota_manifest::checkPolicy(manifest("orbitink-x4c", "x4c-zh-TW", 9000), x3), Result::OK);
+  // Only the signed target differs: an X4C manifest relabelled onto the X3 channel and URL prefix.
+  auto relabelled = manifest("bookorbit-x3", "x4c-zh-TW", 9000);
+  std::strcpy(relabelled.url, x3Manifest.url);
+  EXPECT_EQ(ota_manifest::checkPolicy(relabelled, x3), Result::WRONG_TARGET);
 }
 
 TEST(X4cTarget, ChannelOrderingAndSwitchingUseX4cChannelsOnly) {

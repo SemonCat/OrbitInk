@@ -77,7 +77,12 @@ def zh_tw_fonts() -> Path:
     return root
 
 # Keys: ENTER=Confirm, BACK=Back, DOWN/UP side buttons (next/previous), SLEEP, QUIT.
+# "KEY:<ms>" holds KEY for <ms> then releases it. In the BookOrbit library a short Back on the
+# books goes up (or Home at the top level); tools open with a long Confirm on the books, which
+# never activates the focused book.
 STEP = 1300
+LONG_CONFIRM_MS = 850
+LONG_CONFIRM = f"ENTER:{LONG_CONFIRM_MS}"
 
 
 def script(*actions: str, start: int = 1500, quit_after: int = 3000) -> "tuple[str, int]":
@@ -88,7 +93,8 @@ def script(*actions: str, start: int = 1500, quit_after: int = 3000) -> "tuple[s
             t += int(a[4:])
             continue
         items.append(f"{t}:{a}")
-        t += STEP
+        _, _, held = a.partition(":")
+        t += STEP + (int(held) if held else 0)
     items.append(f"{t + quit_after}:QUIT")
     return ";".join(items), t
 
@@ -353,25 +359,34 @@ def main() -> int:
     state_f, log_f = root / "state-transient.json", root / "requests-transient.jsonl"
     set_faults(state_f, {"fail_once": "/plugin/catalog/books"})
     env_f = fixture_env(fx, state_f, log_f)
-    acts, _ = script("ENTER", "BACK", "DOWN", "DOWN", "DOWN", "DOWN", "DOWN", "DOWN", "ENTER", "wait1500")
+    # Tools via long Confirm (ENTER@2800 held 850 ms); Retry is the same seventh tool. Timeline:
+    # DOWNs 4950..11450, Retry ENTER@12750, short BACK@15550 -> Home.
+    acts, _ = script("ENTER", LONG_CONFIRM, "DOWN", "DOWN", "DOWN", "DOWN", "DOWN", "DOWN", "ENTER", "wait1500",
+                     "BACK", "wait1500")
     log_f1 = run.go("F1", wf, env_f, acts, [
         (2600, "F1-transient-error.bmp", "Uncached offline visit: local books and reachable tools"),
-        (13500, "F1-retried-list.bmp", "Same visit, after Retry: the list loaded from the server"),
+        (14350, "F1-retried-list.bmp", "Same visit, after Retry: the list loaded from the server"),
+        (17500, "F1-back-home.bmp", "Short Back from the top-level books returned Home"),
     ])
     no_tofu("F1", log_f1)
     books_calls = [r for r in requests(log_f) if r["path"].endswith("/plugin/catalog/books")]
     need(failures, len(books_calls) >= 2 and books_calls[0].get("injected") == "fail_once" and
          books_calls[-1]["status"] == 200, f"F1: Retry did not re-request and succeed ({[r['status'] for r in books_calls]})")
     need(failures, entered(log_f1, "BookOrbitCatalogBrowser") == 1, "F1: recovery left the library (needs one visit)")
+    need(failures, "Entering activity: Home" in log_f1.split("Entering activity: BookOrbitCatalogBrowser", 1)[-1],
+         "F1: short Back on the top-level books did not return Home")
     # F2 cached-offline: the ROOT fails once, so the library opens on its cached root in offline
     # mode; opening a section must reach the server again (without leaving the library) and recover.
     set_faults(state_f, {"fail_once": "/plugin/catalog/books"})
     n_before = len(requests(log_f))
-    acts, _ = script("ENTER", "BACK", "DOWN", "DOWN", "DOWN", "DOWN", "DOWN", "DOWN", "ENTER", "BACK", "DOWN", "DOWN", "DOWN", "DOWN", "ENTER", "wait1500")
+    # Both tool openings are long Confirms. Timeline: Retry ENTER@12750, second long Confirm@14550
+    # (the recovered-list shot at 14350 precedes it), DOWNs 16700..20600, section ENTER@21900.
+    acts, _ = script("ENTER", LONG_CONFIRM, "DOWN", "DOWN", "DOWN", "DOWN", "DOWN", "DOWN", "ENTER", "wait500",
+                     LONG_CONFIRM, "DOWN", "DOWN", "DOWN", "DOWN", "ENTER", "wait1500")
     log_f2 = run.go("F2", wf, env_f, acts, [
         (2600, "F2-cached-offline-root.bmp", "Cached books after transport failure: offline banner"),
-        (13500, "F2-recovered-list.bmp", "Same visit: opening a section went back online"),
-        (21300, "F2-root-online-again.bmp", "Back to the root: online again, no offline banner"),
+        (14350, "F2-recovered-list.bmp", "Same visit: opening a section went back online"),
+        (23500, "F2-root-online-again.bmp", "Back to the root: online again, no offline banner"),
     ])
     no_tofu("F2", log_f2)
     seq = [(r["path"].rsplit("/koreader", 1)[1], r["status"]) for r in requests(log_f)[n_before:]]
@@ -386,12 +401,14 @@ def main() -> int:
     state_c = root / "state-offline.json"
     set_faults(state_c, {"offline": True})
     env_c = fixture_env(fx, state_c, root / "requests-offline.jsonl")
-    # Home focus: hero, (no also-reading row), 書庫 tile -> DOWN once.
-    acts, _ = script("DOWN", "ENTER", "wait1500", "BACK", "DOWN", "DOWN", "DOWN", "ENTER", "ENTER", "ENTER", "wait3500")
+    # Home focus: hero, (no also-reading row), 書庫 tile -> DOWN once. Tools open with a long
+    # Confirm (@5600, +850 ms hold), so every later press and shot is 850 ms later than before.
+    acts, _ = script("DOWN", "ENTER", "wait1500", LONG_CONFIRM, "DOWN", "DOWN", "DOWN", "ENTER", "ENTER", "ENTER",
+                     "wait3500")
     log_c = run.go("C", wc, env_c, acts, [
         (4000, "C1-library-offline.bmp", "Library offline: banner, 已下載 and cached sections"),
-        (13000, "C2-downloaded-list.bmp", "已下載: the book, works offline"),
-        (14300, "C3-detail-offline.bmp", "Detail offline: 開啟閱讀 available"),
+        (13850, "C2-downloaded-list.bmp", "已下載: the book, works offline"),
+        (15150, "C3-detail-offline.bmp", "Detail offline: 開啟閱讀 available"),
     ])
     no_tofu("C", log_c)
     need(failures, entered(log_c, "EpubReader") >= 1, "C: the downloaded book did not open offline")

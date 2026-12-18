@@ -22,6 +22,16 @@ CHANNELS = {"stable": "bookorbit-x3", "nightly": "orbitink-x3-nightly"}
 REPOSITORY = "SemonCat/OrbitInk"
 LEGACY_REPOSITORY = "SemonCat/BookOrbit-X3"
 ROOT = Path(__file__).resolve().parent.parent
+# One shared Latest release, one signed manifest per board (CrossPoint 2.1 OtaUpdater scheme), no
+# cross-board fallback. Signed firmware URLs keep each board's existing repository prefix.
+LATEST_ROOT = f"https://github.com/{REPOSITORY}/releases/latest/download/"
+LATEST_MANIFESTS = {"x3-zh-TW": "manifest.json", "x4c-zh-TW": "manifest-x4c.json"}
+SIGNED_REPOSITORIES = {"x3-zh-TW": LEGACY_REPOSITORY, "x4c-zh-TW": REPOSITORY}
+# Compiled into X4C firmware 1.4.0 and older; must keep mirroring the current X4C stable manifest.
+X4C_LEGACY_MANIFEST_URL = f"https://github.com/{REPOSITORY}/releases/download/x4c-stable/manifest.json"
+PAIRED_STABLE_COMMAND = (
+    "python3 scripts/orbitink_ci.py stage-latest --version <version> --x3-firmware <x3.bin> "
+    "--x3-manifest <x3.json> --x4c-firmware <x4c.bin> --x4c-manifest <x4c.json> --directory <new dir>")
 NOTES_SOURCE = "docs/release-notes.md"
 # Keep in sync with orbitink.yml paths-ignore. None of these files enters the firmware.
 EDITORIAL_PATHS = {
@@ -81,6 +91,10 @@ def configure(args):
         if (os.environ.get("GITHUB_ACTOR") != "SemonCat" or args.confirm != "RELEASE"
                 or args.version != version):
             raise ValueError("stable requires owner dispatch, RELEASE, and the committed runtime version")
+        # Stop before a build number, runner build or signing is spent: this workflow builds only
+        # the X3 half of the shared Latest release. publish() keeps the same guard.
+        raise ValueError("automated X3-only stable is obsolete; sign X3 and X4C separately, then stage "
+                         f"the verified pair offline: {PAIRED_STABLE_COMMAND}")
     release_notes(os.environ["GITHUB_SHA"])
     number = build_number(int(os.environ["GITHUB_RUN_NUMBER"]), int(os.environ["GITHUB_RUN_ATTEMPT"]))
     local = ROOT / "platformio.local.ini"
@@ -167,11 +181,54 @@ def assert_new_build(number, releases):
         raise ValueError("stale/repeated workflow cannot publish or move a channel pointer backwards")
 
 
+def verified_stable(firmware_path, manifest_path, target, version, point):
+    """Read each input once and verify exactly those bytes against the pinned public key."""
+    firmware = Path(firmware_path).read_bytes()
+    raw = Path(manifest_path).read_bytes()
+    if len(raw) > manifest.MAX_MANIFEST_BYTES:
+        raise ValueError(f"{target} manifest exceeds the device's {manifest.MAX_MANIFEST_BYTES}-byte limit")
+    signed = json.loads(raw)
+    if not isinstance(signed, dict):
+        raise ValueError(f"{target} manifest is not a JSON object")
+    manifest.verify_manifest(signed, firmware, point)
+    stable = manifest.TARGETS[target]["channels"][0]
+    if (signed["target"], signed["channel"], signed["version"]) != (target, stable, version):
+        raise ValueError(f"{target} input must be the signed {stable} build of version {version}")
+    if manifest.manifest_repo(signed["url"]) != SIGNED_REPOSITORIES[target]:
+        raise ValueError(f"{target} firmware URL must stay under {SIGNED_REPOSITORIES[target]}")
+    return firmware, raw, signed
+
+
+def stage_latest(args):
+    """Stage the shared Latest assets from an independently signed X3 + X4C stable pair.
+
+    Offline: never signs, downloads or publishes. Writes only bytes that passed verification."""
+    point = manifest.header_point(manifest.PUBKEY_HEADER.read_text())
+    x3, x3_raw, x3_signed = verified_stable(args.x3_firmware, args.x3_manifest, "x3-zh-TW", args.version, point)
+    x4c, x4c_raw, x4c_signed = verified_stable(args.x4c_firmware, args.x4c_manifest, "x4c-zh-TW", args.version, point)
+    # Both repository names resolve to one release set, and a tag holds a single firmware.bin.
+    if manifest.manifest_tag(x3_signed["url"]) == manifest.manifest_tag(x4c_signed["url"]):
+        raise ValueError("X3 and X4C manifests must name different immutable release tags")
+    files = {"firmware.bin": x3, LATEST_MANIFESTS["x3-zh-TW"]: x3_raw,
+             f"OrbitInk-{args.version}-x3.bin": x3, f"OrbitInk-{args.version}-x4c.bin": x4c,
+             LATEST_MANIFESTS["x4c-zh-TW"]: x4c_raw}
+    args.directory.mkdir(parents=True, exist_ok=False)
+    for name, data in files.items():
+        (args.directory / name).write_bytes(data)
+    (args.directory / f"OrbitInk-{args.version}-SHA256SUMS").write_text("".join(
+        f"{hashlib.sha256(data).hexdigest()}  {name}\n" for name, data in files.items()))
+    # Same signed bytes for the x4c-stable release that older X4C firmware polls.
+    mirror = args.directory / X4C_LEGACY_MANIFEST_URL.rsplit("/", 2)[1]
+    mirror.mkdir()
+    (mirror / "manifest.json").write_bytes(x4c_raw)
+
+
 def publish(args):
     require_event(os.environ)
-    if args.channel == "stable" and (os.environ["GITHUB_EVENT_NAME"] != "workflow_dispatch"
-                                     or os.environ.get("GITHUB_ACTOR") != "SemonCat"):
-        raise ValueError("stable publication requires an owner dispatch")
+    if args.channel == "stable":
+        # Latest also serves manifest-x4c.json; this job has only the X3 half of the pair.
+        raise ValueError("automated X3-only stable cannot advance the shared Latest release; "
+                         f"stage a verified X3+X4C pair instead: {PAIRED_STABLE_COMMAND}")
     check_staged_notes(args.directory, os.environ["GITHUB_SHA"])
     # gh list paginates up to this explicit bound; refuse at the limit rather than silently omit.
     releases = json.loads(gh("release", "list", "--repo", REPOSITORY, "--limit", "10000",
@@ -203,18 +260,24 @@ def publish(args):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("command", choices=["configure", "stage", "package", "publish", "notes-hash"])
+    parser.add_argument("command", choices=["configure", "stage", "package", "publish", "notes-hash", "stage-latest"])
     parser.add_argument("--channel", choices=CHANNELS, default="nightly")
     parser.add_argument("--build", type=int)
     parser.add_argument("--version", default="")
     parser.add_argument("--confirm", default="")
     parser.add_argument("--directory", type=Path, default=ROOT / "dist/ci")
+    for board in ("x3", "x4c"):
+        parser.add_argument(f"--{board}-firmware", type=Path)
+        parser.add_argument(f"--{board}-manifest", type=Path)
     args = parser.parse_args()
     try:
         if args.command == "notes-hash":
             print(notes_hash())
             return 0
-        globals()[args.command](args)
+        if args.command == "stage-latest" and None in (args.x3_firmware, args.x3_manifest,
+                                                        args.x4c_firmware, args.x4c_manifest):
+            raise ValueError(f"stage-latest needs both signed inputs: {PAIRED_STABLE_COMMAND}")
+        globals()[args.command.replace("-", "_")](args)
     except (ValueError, KeyError, OSError, subprocess.CalledProcessError, manifest.ManifestError) as error:
         print(f"orbitink_ci: {error}", file=sys.stderr)
         return 1

@@ -170,8 +170,9 @@ python3 scripts/check_x4c_images.py \
 | 簽章 target | `x3-zh-TW` | `x4c-zh-TW` |
 | stable 通道 | `bookorbit-x3` | `orbitink-x4c` |
 | nightly 通道 | `orbitink-x3-nightly` | `orbitink-x4c-nightly` |
-| stable manifest | `…/BookOrbit-X3/releases/latest/download/manifest.json` | `…/OrbitInk/releases/download/x4c-stable/manifest.json`（**提議，尚未發佈**） |
-| nightly manifest | `…/OrbitInk/releases/download/nightly/manifest.json` | `…/OrbitInk/releases/download/x4c-nightly/manifest.json`（**提議，尚未發佈**） |
+| stable manifest（下一版韌體起） | `…/OrbitInk/releases/latest/download/manifest.json` | `…/OrbitInk/releases/latest/download/manifest-x4c.json`（與 X3 同一個 Latest 版本） |
+| stable manifest（已安裝的 1.4.0 與更早版本） | `…/BookOrbit-X3/releases/latest/download/manifest.json` | `…/OrbitInk/releases/download/x4c-stable/manifest.json`（持續同步的相容鏡像） |
+| nightly manifest（下一版韌體起） | `…/OrbitInk/releases/download/nightly/manifest.json` | `…/OrbitInk/releases/download/nightly/manifest-x4c.json`（尚未發佈，404 時不提供更新） |
 | 韌體 URL 前綴 | `…/BookOrbit-X3/releases/download/` | `…/OrbitInk/releases/download/` |
 | 公鑰 | 既有 `OtaPublicKey.h` | 同一把既有公鑰 |
 | chip_id | 0x0005（ESP32-C3） | 0x0009（ESP32-S3） |
@@ -179,6 +180,10 @@ python3 scripts/check_x4c_images.py \
 
 - 簽章格式（`crossfade-ota-v1`）、驗章、build 遞增規則、通道切換確認、回滾/復原流程
   **都未放寬**。X4C 只在既有檢查之上**增加**板卡標記檢查。
+- 兩種機型共用同一個 Latest 版本，各讀自己的 manifest 檔（同 CrossPoint 2.1 的 `OtaUpdater.cpp`），
+  不會改讀另一機型的檔案。Latest 上的 `firmware.bin` 只給 X3；X4C 的簽章網址仍指向自己的
+  `orbitink-x4c-b<N>` 版本。發佈步驟與 `x4c-stable` 鏡像的維護方式見
+  `docs/contributing/orbitink-channels.md`。
 
 **SD / 網頁安裝與簽章 OTA 的差別**
 
@@ -250,7 +255,8 @@ GPIO8/9 當前光 PWM 輸出，正好是 X4C 的確認/返回鍵——板卡標�
   使用的參數位元組相同（已比對確認）。這組參數**未經證實**適用於 X4 Classic 的電芯，因此百分比的準確度
   （尤其低電量區段）屬於未驗證項目；本專案沒有修改電池參數，也不做數值校正。
 - 讀取式閒置省電（ActivityManager 的 X3 快速輪詢）只在 X3 啟用。
-- `x4c-stable` / `x4c-nightly` 端點與 CI 尚未建立；CI 仍只建置 X3。
+- CI 仍只建置 X3。X4C 穩定版由維護者另行簽章，再用 `orbitink_ci.py stage-latest` 與 X3 配對後手動發佈；
+  X4C 每夜版尚未發佈。
 
 ## 9. 來源與授權
 
