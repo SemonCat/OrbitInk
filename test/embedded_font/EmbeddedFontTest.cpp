@@ -9,6 +9,7 @@
 #include <chrono>
 #include <cstdlib>
 #include <fstream>
+#include <iterator>
 #include <random>
 #include <regex>
 #include <set>
@@ -609,5 +610,238 @@ TEST(EmbeddedFontRealAsset, HostBenchmarkOfDecodeAndScale) {
     std::printf("[bench] %u pt: %.2f us per distinct Han glyph (decode + scale, host), %u slots x %zu B\n",
                 static_cast<unsigned>(pt), us / han.size(), static_cast<unsigned>(f.slotCount()), f.slotBytes());
     EXPECT_EQ(f.stats().decodes, han.size());
+  }
+}
+
+// ---- 2-bit reader glyphs (X4C) ------------------------------------------------------------------
+// The scaler keeps its coverage as four levels; "level >= 1" must be the 1-bit glyph bit for bit
+// (B/W pages, and text AA off, draw exactly what the 1-bit font drew), the gray levels must sit on
+// stroke edges, and the packing must be the one GfxRenderer's 2-bit glyph path reads.
+
+namespace {
+struct Rendered2 {
+  TargetBox box;
+  std::vector<uint8_t> bits;
+  // GfxRenderer::renderCharImpl's 2-bit read: 0 = white .. 3 = black.
+  uint8_t level(int x, int y) const {
+    const int pos = y * box.width + x;
+    return (bits[pos >> 2] >> ((3 - (pos & 3)) * 2)) & 0x3;
+  }
+};
+Rendered2 render2(const std::vector<uint8_t>& master, const GlyphRecord& r, const uint8_t pt, const uint16_t ppem = 44) {
+  const Scale s = makeScale(pt, ppem);
+  Rendered2 out;
+  out.box = targetBox(r, s, 1000);
+  out.bits.assign(out.box.bytes(2), 0xEE);
+  std::vector<int32_t> tab(2 * 256);
+  ScaleTables t{tab.data(), tab.data() + 256, 256};
+  EXPECT_TRUE(scaleGlyph(master.data(), r, s, out.box, t, out.bits.data(), 2));
+  return out;
+}
+GlyphRecord recordOf(const RawGlyph& g) {
+  GlyphRecord r;
+  r.width = g.w;
+  r.height = g.h;
+  r.left = g.left;
+  r.top = g.top;
+  r.advanceUnits = g.advance;
+  return r;
+}
+struct DepthComparison {
+  size_t pixels = 0, mismatched = 0, gray = 0, black = 0;
+};
+DepthComparison compareDepths(const std::vector<uint8_t>& master, const GlyphRecord& r, const uint8_t pt) {
+  DepthComparison c;
+  const Scale s = makeScale(pt, 44);
+  const TargetBox box = targetBox(r, s, 1000);
+  std::vector<uint8_t> one(box.bytes(), 0);
+  std::vector<int32_t> tab(2 * 256);
+  ScaleTables t{tab.data(), tab.data() + 256, 256};
+  EXPECT_TRUE(scaleGlyph(master.data(), r, s, box, t, one.data()));
+  const auto two = render2(master, r, pt);
+  for (int y = 0; y < box.height; ++y)
+    for (int x = 0; x < box.width; ++x) {
+      const size_t pos = static_cast<size_t>(y) * box.width + x;
+      const bool ink1 = (one[pos >> 3] >> (7 - (pos & 7))) & 1;
+      const uint8_t l = two.level(x, y);
+      ++c.pixels;
+      if (ink1 != (l >= 1)) ++c.mismatched;
+      if (l == 1 || l == 2) ++c.gray;
+      if (l == 3) ++c.black;
+    }
+  return c;
+}
+}  // namespace
+
+TEST(EmbeddedFontScaler2Bit, LevelOneIsTheOneBitGlyphBitForBitAtEverySize) {
+  for (const auto& g : sampleGlyphs()) {
+    if (g.w == 0) continue;
+    for (const uint8_t pt : POINT_SIZES) {
+      const auto c = compareDepths(g.bits, recordOf(g), pt);
+      EXPECT_EQ(c.mismatched, 0u) << "U+" << std::hex << g.cp << std::dec << " at " << int(pt);
+    }
+  }
+}
+
+TEST(EmbeddedFontScaler2Bit, StrokeEdgesGetGrayAndSolidInteriorsStayBlack) {
+  const auto glyphs = sampleGlyphs();
+  const auto& diagonal = glyphs[4];  // |x - y| < 3
+  const auto& ring = glyphs[3];
+  for (const uint8_t pt : {uint8_t{20}, uint8_t{24}, uint8_t{28}}) {  // downscale, upscale, upscale
+    EXPECT_GT(compareDepths(diagonal.bits, recordOf(diagonal), pt).gray, 0u) << "diagonal at " << int(pt);
+    EXPECT_GT(compareDepths(ring.bits, recordOf(ring), pt).gray, 0u) << "ring at " << int(pt);
+    const auto& square = glyphs[2];
+    const auto r = render2(square.bits, recordOf(square), pt);
+    for (int y = 2; y + 2 < r.box.height; ++y)
+      for (int x = 2; x + 2 < r.box.width; ++x) ASSERT_EQ(r.level(x, y), 3) << int(pt) << " " << x << "," << y;
+  }
+}
+
+TEST(EmbeddedFontScaler2Bit, LevelsFollowTheCpfontQuartersAndTheCentreThresholds) {
+  EXPECT_EQ(areaLevel(0, 100), 0);
+  EXPECT_EQ(areaLevel(24, 100), 0);
+  EXPECT_EQ(areaLevel(25, 100), 1) << "the 1-bit ink test";
+  EXPECT_EQ(areaLevel(49, 100), 1);
+  EXPECT_EQ(areaLevel(50, 100), 2);
+  EXPECT_EQ(areaLevel(74, 100), 2);
+  EXPECT_EQ(areaLevel(75, 100), 3);
+  EXPECT_EQ(areaLevel(100, 100), 3);
+  EXPECT_EQ(centreLevel(CENTRE_THRESHOLD - 1), 0);
+  EXPECT_EQ(centreLevel(CENTRE_THRESHOLD), 1) << "the 1-bit ink test";
+  EXPECT_EQ(centreLevel(CENTRE_LEVEL2), 2);
+  EXPECT_EQ(centreLevel(CENTRE_LEVEL3), 3);
+  EXPECT_EQ(centreLevel(65536), 3);
+  TargetBox b;
+  b.width = 13;
+  b.height = 7;
+  EXPECT_EQ(b.bytes(), (13u * 7u + 7u) / 8u);
+  EXPECT_EQ(b.bytes(2), (13u * 7u * 2u + 7u) / 8u);
+}
+
+TEST(EmbeddedFontScaler2Bit, PackingMatchesTheRenderersTwoBitRead) {
+  // The renderer reads byte pos >> 2, shift (3 - (pos & 3)) * 2, raw 0 white .. 3 black.
+  const auto gfx = [] {
+    std::ifstream in(std::string(REPO_ROOT) + "/lib/GfxRenderer/GfxRenderer.cpp");
+    return std::string(std::istreambuf_iterator<char>(in), {});
+  }();
+  EXPECT_NE(gfx.find("const uint8_t byte = bitmap[pixelPosition >> 2];"), std::string::npos);
+  EXPECT_NE(gfx.find("const uint8_t bit_index = (3 - (pixelPosition & 3)) * 2;"), std::string::npos);
+  EXPECT_NE(gfx.find("const uint8_t bmpVal = 3 - ((byte >> bit_index) & 0x3);"), std::string::npos);
+  EXPECT_NE(gfx.find("if (renderMode == GfxRenderer::BW && bmpVal < 3) {"), std::string::npos)
+      << "B/W draws every level >= 1";
+  // A one-pixel-tall strip: levels written at known positions read back through that formula.
+  std::vector<uint8_t> out(2, 0);
+  detail::setLevel(out.data(), 0, 3);
+  detail::setLevel(out.data(), 1, 1);
+  detail::setLevel(out.data(), 5, 2);
+  const auto read = [&](const int pos) { return (out[pos >> 2] >> ((3 - (pos & 3)) * 2)) & 0x3; };
+  const uint8_t expected[8] = {3, 1, 0, 0, 0, 2, 0, 0};
+  for (int pos = 0; pos < 8; ++pos) EXPECT_EQ(read(pos), expected[pos]) << pos;
+  EXPECT_EQ(out[0], 0xD0);  // 11 01 00 00
+  EXPECT_EQ(out[1], 0x20);  // 00 10 00 00
+}
+
+TEST(EmbeddedEpdFont, TwoBitReaderFontKeepsMetricsAndCacheCountAndOnlyAddsGray) {
+  const auto bytes = packSample();
+  Asset a;
+  ASSERT_EQ(a.parse(bytes.data(), bytes.size()), Asset::Error::None);
+  EmbeddedEpdFont one, two;
+  ASSERT_TRUE(one.load(a, 20, EmbeddedEpdFont::READER_CACHE_BYTES));
+  ASSERT_TRUE(two.load(a, 20, EmbeddedEpdFont::READER_CACHE_BYTES_2BIT, /*twoBit=*/true));
+  EXPECT_FALSE(one.twoBit());
+  EXPECT_TRUE(two.twoBit());
+  const EpdFontData* d1 = one.family().getData();
+  const EpdFontData* d2 = two.family().getData();
+  EXPECT_FALSE(d1->is2Bit);
+  EXPECT_TRUE(d2->is2Bit) << "the reader's text AA runs for it";
+  EXPECT_EQ(one.slotCount(), two.slotCount()) << "same glyph count at twice the bits";
+  EXPECT_GE(two.slotBytes(), 2 * one.slotBytes() - 1);
+  EXPECT_LE(two.slotBytes(), 2 * one.slotBytes());
+  // Layout metrics are depth-independent: same line metrics, boxes and advances (section caches
+  // and font ids stay valid).
+  EXPECT_EQ(d1->advanceY, d2->advanceY);
+  EXPECT_EQ(d1->ascender, d2->ascender);
+  EXPECT_EQ(d1->descender, d2->descender);
+  for (const uint32_t cp : {uint32_t{0x41}, uint32_t{0x4E00}, uint32_t{0x570B}, uint32_t{0x6587}, uint32_t{0x20000}}) {
+    const EpdGlyph* g1 = one.family().getGlyph(cp);
+    const EpdGlyph* g2 = two.family().getGlyph(cp);
+    ASSERT_NE(g1, nullptr);
+    ASSERT_NE(g2, nullptr);
+    EXPECT_EQ(g1->width, g2->width);
+    EXPECT_EQ(g1->height, g2->height);
+    EXPECT_EQ(g1->left, g2->left);
+    EXPECT_EQ(g1->top, g2->top);
+    EXPECT_EQ(g1->advanceX, g2->advanceX);
+    EXPECT_EQ(g2->dataLength, (g2->width * g2->height * 2 + 7) / 8);
+    const uint8_t* b1 = d1->vectorBitmapHandler(d1->glyphMissCtx, g1);
+    const uint8_t* b2 = d2->vectorBitmapHandler(d2->glyphMissCtx, g2);
+    ASSERT_NE(b1, nullptr);
+    ASSERT_NE(b2, nullptr);
+    for (int pos = 0; pos < g1->width * g1->height; ++pos) {
+      const bool ink = (b1[pos >> 3] >> (7 - (pos & 7))) & 1;
+      const uint8_t level = (b2[pos >> 2] >> ((3 - (pos & 3)) * 2)) & 3;
+      ASSERT_EQ(ink, level >= 1) << "U+" << std::hex << cp << std::dec << " pixel " << pos;
+    }
+  }
+  EXPECT_TRUE(EmbeddedEpdFont::owns(d1));
+  EXPECT_TRUE(EmbeddedEpdFont::owns(d2));
+  EpdFontData other{};
+  EXPECT_FALSE(EmbeddedEpdFont::owns(&other)) << "a FreeType face keeps its chapter prefetch";
+  EXPECT_FALSE(EmbeddedEpdFont::owns(nullptr));
+  EXPECT_EQ(EmbeddedEpdFont::READER_CACHE_BYTES_2BIT, 2 * EmbeddedEpdFont::READER_CACHE_BYTES);
+  EXPECT_FALSE(EmbeddedEpdFont::READER_TWO_BIT) << "host/X3/simulator builds stay 1-bit";
+}
+
+TEST(EmbeddedEpdFont, OnlyTheX4cReaderLoadsTwoBit) {
+  std::ifstream in(std::string(REPO_ROOT) + "/lib/EpdFont/SdCardFontManager.cpp");
+  const std::string mgr(std::istreambuf_iterator<char>(in), {});
+  EXPECT_NE(mgr.find("const bool twoBit = reader && EmbeddedEpdFont::READER_TWO_BIT;"), std::string::npos);
+  EXPECT_NE(mgr.find("font->load(*asset, file.pointSize, cacheBytes, twoBit)"), std::string::npos);
+  std::ifstream hin(std::string(REPO_ROOT) + "/lib/EpdFont/EmbeddedEpdFont.h");
+  const std::string header(std::istreambuf_iterator<char>(hin), {});
+  const auto x4c = header.find("#if defined(ORBITINK_TARGET_X4C) && ORBITINK_TARGET_X4C\n  static constexpr bool READER_TWO_BIT = true;");
+  EXPECT_NE(x4c, std::string::npos);
+  EXPECT_NE(header.find("static constexpr bool READER_TWO_BIT = false;", x4c), std::string::npos);
+  // The UI fallback sizes (SdCardFontSystem's embedded UI fonts) keep the 1-bit default.
+  std::ifstream sin(std::string(REPO_ROOT) + "/src/SdCardFontSystem.cpp");
+  const std::string sys(std::istreambuf_iterator<char>(sin), {});
+  EXPECT_NE(sys.find("font->load(*asset, ui.pointSize, EmbeddedEpdFont::UI_CACHE_BYTES)"), std::string::npos);
+  // The reader's FreeType chapter prefetch excludes the embedded font by identity, not depth.
+  std::ifstream rin(std::string(REPO_ROOT) + "/src/activities/reader/EpubReaderActivity.cpp");
+  const std::string reader(std::istreambuf_iterator<char>(rin), {});
+  EXPECT_NE(reader.find("!regular->is2Bit || EmbeddedEpdFont::owns(regular)) return;"), std::string::npos);
+}
+
+TEST(EmbeddedFontRealAsset, TwoBitGlyphsAreTheOneBitGlyphsPlusEdgeGrayAtEveryReaderSize) {
+  const char* path = std::getenv("ORBITINK_EMBEDDED_FONT_ASSET");
+  if (!path) GTEST_SKIP() << "ORBITINK_EMBEDDED_FONT_ASSET not set";
+  std::vector<uint8_t> bytes;
+  ASSERT_TRUE(readFile(path, bytes));
+  Asset a;
+  ASSERT_EQ(a.parse(bytes.data(), bytes.size(), false), Asset::Error::None);
+  std::vector<uint8_t> master(rowStride(a.maxMasterWidth()) * a.maxMasterHeight());
+  for (const uint8_t pt : {uint8_t{18}, uint8_t{20}, uint8_t{22}, uint8_t{24}, uint8_t{26}, uint8_t{28}}) {
+    size_t glyphs = 0, withGray = 0, mismatched = 0, pixels = 0, gray = 0, black = 0;
+    for (uint32_t i = 0; i < a.glyphCount(); ++i) {
+      GlyphRecord r;
+      ASSERT_TRUE(a.record(i, r));
+      if (r.width == 0) continue;
+      ASSERT_TRUE(decodeGlyph(a.stream() + r.streamBegin, r.streamEnd - r.streamBegin, r.width, r.height, a.probs(),
+                              master.data()));
+      const Scale s = makeScale(pt, a.masterPpem());
+      if (!targetBox(r, s, a.upem()).fits) continue;
+      const auto c = compareDepths(master, r, pt);
+      ++glyphs;
+      mismatched += c.mismatched;
+      pixels += c.pixels;
+      gray += c.gray;
+      black += c.black;
+      if (c.gray > 0) ++withGray;
+    }
+    EXPECT_EQ(mismatched, 0u) << int(pt) << " pt: B/W pixels must equal the 1-bit font";
+    EXPECT_GE(withGray * 100, glyphs * 95) << int(pt) << " pt: glyphs with anti-aliased edges";
+    std::printf("[real asset 2-bit] %u pt: %zu glyphs, %.1f%% with gray, gray/ink %.2f\n", static_cast<unsigned>(pt),
+                glyphs, 100.0 * withGray / std::max<size_t>(1, glyphs),
+                static_cast<double>(gray) / std::max<size_t>(1, gray + black));
   }
 }

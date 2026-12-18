@@ -19,6 +19,14 @@
 // the per-pixel work is integer multiply/compare only.
 // Integer arithmetic only (the X3 has no FPU). Output: one continuous MSB-first bit stream, pixel
 // (x, y) at bit y * width + x -- the layout GfxRenderer's 1-bit glyph path reads.
+//
+// Two bits per pixel (X4C reader, EmbeddedEpdFont::READER_TWO_BIT): the same coverage, kept as the
+// .cpfont converter's four levels instead of one threshold -- pixel (x, y) at 2-bit index
+// y * width + x, MSB first, 0 = white .. 3 = black, the layout of GfxRenderer's 2-bit glyph path.
+//   * Area: level 1 at >= 25% (exactly the 1-bit ink test), 2 at >= 50%, 3 at >= 75%.
+//   * Centre sample: level 1 at >= 0.30 (exactly the 1-bit ink test), 2 at >= 0.55, 3 at >= 0.80.
+// So "level >= 1" is bit-for-bit the 1-bit glyph: the B/W pass (and text AA off) draws exactly what
+// the 1-bit font drew, and the gray passes add the partial coverage along every stroke edge.
 
 #include <cstddef>
 #include <cstdint>
@@ -71,7 +79,10 @@ struct TargetBox {
   uint8_t height = 0;
   uint16_t advance12_4 = 0;
   bool fits = true;  // false: the scaled box exceeds 255 x 255 (never drawn)
-  size_t bytes() const { return (static_cast<size_t>(width) * height + 7) / 8; }
+  size_t bytes() const { return bytes(1); }
+  size_t bytes(const uint8_t bitsPerPixel) const {
+    return (static_cast<size_t>(width) * height * bitsPerPixel + 7) / 8;
+  }
 };
 
 // Box and advance of a glyph at this scale; no decoding needed.
@@ -109,16 +120,33 @@ namespace detail {
 // floor(v / 256) and the remainder, for signed 24.8 values (no reliance on >> of negatives).
 inline int32_t floor8(const int32_t v) { return v >= 0 ? v / 256 : -((-v + 255) / 256); }
 inline void setBit(uint8_t* out, const size_t pos) { out[pos >> 3] |= static_cast<uint8_t>(0x80 >> (pos & 7)); }
+inline void setLevel(uint8_t* out, const size_t pos, const uint8_t level) {
+  out[pos >> 2] |= static_cast<uint8_t>(level << ((3 - (pos & 3)) * 2));
+}
 }  // namespace detail
 
 // Thresholds: area coverage >= 1/4; centre sample >= 0.30 (of 65536).
 constexpr uint32_t CENTRE_THRESHOLD = 19661;
+// Two-bit levels 2 and 3 (level 1 is the threshold above).
+constexpr uint32_t CENTRE_LEVEL2 = 36045;  // 0.55
+constexpr uint32_t CENTRE_LEVEL3 = 52429;  // 0.80
 
-// `master`: the decoded w x h raster (rowStride(w) bytes per row). `out`: box.bytes() bytes.
-// Returns false (and leaves `out` blank) when the tables are too small for the box.
+// Coverage -> 2-bit level. Area: `covered` of `area` (same units). Level 1 is the 1-bit ink test.
+inline uint8_t areaLevel(const uint32_t covered, const uint32_t area) {
+  if (covered == 0 || covered * 4 < area) return 0;
+  return covered * 4 >= 3 * area ? 3 : covered * 4 >= 2 * area ? 2 : 1;
+}
+inline uint8_t centreLevel(const uint32_t v) {
+  return v >= CENTRE_LEVEL3 ? 3 : v >= CENTRE_LEVEL2 ? 2 : v >= CENTRE_THRESHOLD ? 1 : 0;
+}
+
+// `master`: the decoded w x h raster (rowStride(w) bytes per row). `out`: box.bytes(bitsPerPixel)
+// bytes. `bitsPerPixel`: 1 or 2. Returns false (and leaves `out` blank) when the tables are too small
+// for the box.
 inline bool scaleGlyph(const uint8_t* master, const GlyphRecord& r, const Scale& s, const TargetBox& box,
-                       const ScaleTables& tables, uint8_t* out) {
-  const size_t bytes = box.bytes();
+                       const ScaleTables& tables, uint8_t* out, const uint8_t bitsPerPixel = 1) {
+  const bool twoBit = bitsPerPixel == 2;
+  const size_t bytes = box.bytes(twoBit ? 2 : 1);
   for (size_t i = 0; i < bytes; ++i) out[i] = 0;
   if (!box.fits || box.width == 0 || r.width == 0) return true;
   if (tables.cols == nullptr || tables.rows == nullptr || tables.capacity < static_cast<size_t>(box.width) + 1 ||
@@ -169,8 +197,12 @@ inline bool scaleGlyph(const uint8_t* master, const GlyphRecord& r, const Scale&
           }
           covered += across * oy;
         }
-        if (covered != 0 && covered * 4 >= static_cast<uint32_t>(x1 - x0) * rowSpan) {
-          detail::setBit(out, static_cast<size_t>(ty) * box.width + tx);
+        const uint8_t level = areaLevel(covered, static_cast<uint32_t>(x1 - x0) * rowSpan);
+        const size_t pos = static_cast<size_t>(ty) * box.width + tx;
+        if (twoBit) {
+          if (level != 0) detail::setLevel(out, pos, level);
+        } else if (level != 0) {
+          detail::setBit(out, pos);
         }
       }
     }
@@ -190,8 +222,12 @@ inline bool scaleGlyph(const uint8_t* master, const GlyphRecord& r, const Scale&
       const uint32_t fx = static_cast<uint32_t>(u - x0 * 256);
       const uint32_t upper = ink(x0, y0) * (256 - fx) + ink(x0 + 1, y0) * fx;
       const uint32_t lower = ink(x0, y0 + 1) * (256 - fx) + ink(x0 + 1, y0 + 1) * fx;
-      if (upper * (256 - fy) + lower * fy >= CENTRE_THRESHOLD) {
-        detail::setBit(out, static_cast<size_t>(ty) * box.width + tx);
+      const uint8_t level = centreLevel(upper * (256 - fy) + lower * fy);
+      const size_t pos = static_cast<size_t>(ty) * box.width + tx;
+      if (twoBit) {
+        if (level != 0) detail::setLevel(out, pos, level);
+      } else if (level != 0) {
+        detail::setBit(out, pos);
       }
     }
   }

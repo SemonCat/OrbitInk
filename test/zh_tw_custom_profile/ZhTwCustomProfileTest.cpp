@@ -149,3 +149,82 @@ TEST(ZhTwCustomProfile, ExplicitFamilySelectionClearsTheProfilesEmbeddedMarker) 
   ASSERT_FALSE(applySize.empty());
   EXPECT_EQ(count(applySize, "zhTwEmbeddedFontAuto"), 0u);
 }
+
+// ---- X4C embedded reader quality (2-bit OrbitInk Kai, near-native size, CJK leading) ------------
+
+namespace {
+using CustomZhTwProfile::ReaderLook;
+using CustomZhTwProfile::x4cEmbeddedReaderMigration;
+constexpr ReaderLook OLD_DEFAULTS{CustomZhTwProfile::READER_POINT_SIZE, CustomZhTwProfile::LINE_SPACING_NORMAL, 0};
+// x4c, image has the font, font profile applied, not yet migrated, embedded chosen by the profile,
+// still the selection.
+auto step(const ReaderLook look, const bool x4c = true, const bool hasFont = true, const bool profile = true,
+          const bool done = false, const bool auto_ = true, const bool selected = true) {
+  return x4cEmbeddedReaderMigration(x4c, hasFont, profile, done, auto_, selected, look);
+}
+}  // namespace
+
+TEST(ZhTwCustomProfile, X4cEmbeddedReaderMovesUntouchedOldDefaultsOnce) {
+  const auto s = step(OLD_DEFAULTS);
+  EXPECT_TRUE(s.markApplied);
+  EXPECT_TRUE(s.change);
+  EXPECT_EQ(s.look.pointSize, 20);
+  EXPECT_EQ(s.look.lineSpacing, 5) << "VERY_WIDE: 1.35x the Kai's 1.0 em line advance";
+  EXPECT_EQ(s.look.textAntiAliasing, 1);
+  EXPECT_EQ(CustomZhTwProfile::READER_POINT_SIZE, 28) << "the X3 / SD package default is unchanged";
+  // Never reapplied.
+  const auto again = step(s.look, true, true, true, /*done=*/true);
+  EXPECT_FALSE(again.markApplied);
+  EXPECT_FALSE(again.change);
+  const auto restoredByUser = step(OLD_DEFAULTS, true, true, true, /*done=*/true);
+  EXPECT_FALSE(restoredByUser.change) << "a user who goes back to 28 pt keeps it";
+}
+
+TEST(ZhTwCustomProfile, X4cEmbeddedReaderKeepsEveryUserChoice) {
+  // Any value off the old defaults is the user's: recorded as done, nothing written.
+  for (const ReaderLook look : {ReaderLook{24, 2, 0}, ReaderLook{28, 3, 0}, ReaderLook{28, 2, 1}, ReaderLook{18, 2, 0}}) {
+    const auto s = step(look);
+    EXPECT_TRUE(s.markApplied);
+    EXPECT_FALSE(s.change) << int(look.pointSize) << "/" << int(look.lineSpacing) << "/" << int(look.textAntiAliasing);
+    EXPECT_EQ(s.look.pointSize, look.pointSize);
+  }
+  // The user picked OrbitInk Kai (marker cleared), or another font is the reader font.
+  EXPECT_FALSE(step(OLD_DEFAULTS, true, true, true, false, /*auto_=*/false).change);
+  EXPECT_FALSE(step(OLD_DEFAULTS, true, true, true, false, true, /*selected=*/false).change);
+  EXPECT_TRUE(step(OLD_DEFAULTS, true, true, true, false, false).markApplied);
+}
+
+TEST(ZhTwCustomProfile, X4cEmbeddedReaderNeverRunsOnX3OrWithoutTheFontOrBeforeTheProfile) {
+  for (const auto s : {step(OLD_DEFAULTS, /*x4c=*/false), step(OLD_DEFAULTS, true, /*hasFont=*/false),
+                       step(OLD_DEFAULTS, true, true, /*profile=*/false)}) {
+    EXPECT_FALSE(s.markApplied) << "not recorded, so a later embedded X4C image still applies it";
+    EXPECT_FALSE(s.change);
+  }
+}
+
+TEST(ZhTwCustomProfile, X4cEmbeddedReaderRunsAfterTheLatencyProfileAndReloadsTheReader) {
+  const auto begin = repoSource("src/SdCardFontSystem.cpp");
+  const auto latency = begin.find("SETTINGS.textAntiAliasing = CustomZhTwProfile::DEFAULT_TEXT_ANTI_ALIASING ? 1 : 0;");
+  const auto journal = begin.find("CustomZhTwProfile::journalMigration(");
+  const auto x4c = begin.find("CustomZhTwProfile::x4cEmbeddedReaderMigration(");
+  const auto uiFont = begin.find("applyUiFontImpl(renderer, SETTINGS.uiFontFamilyName);", x4c);
+  ASSERT_NE(latency, std::string::npos);
+  ASSERT_NE(x4c, std::string::npos);
+  EXPECT_LT(latency, x4c) << "a fresh install's AA-off latency step cannot undo it";
+  EXPECT_LT(journal, x4c);
+  EXPECT_LT(x4c, uiFont) << "the UI font and fallbacks are re-mapped after the reload";
+  const auto block = between(begin, "CustomZhTwProfile::x4cEmbeddedReaderMigration(", "\n  }\n#endif");
+  ASSERT_FALSE(block.empty());
+  EXPECT_NE(block.find("embedded_font::linkedAsset() != nullptr"), std::string::npos);
+  EXPECT_NE(block.find("SETTINGS.zhTwX4cReaderProfileApplied = 1;"), std::string::npos);
+  EXPECT_NE(block.find("if (step.change) ensureLoadedImpl(renderer);"), std::string::npos);
+  EXPECT_LT(block.find("SETTINGS.saveToFile();"), block.find("ensureLoadedImpl(renderer)"));
+  const auto settings = repoSource("src/CrossPointSettings.cpp");
+  EXPECT_NE(settings.find("doc[\"zhTwX4cReaderProfileApplied\"] = zhTwX4cReaderProfileApplied;"), std::string::npos);
+  EXPECT_NE(settings.find("zhTwX4cReaderProfileApplied = doc[\"zhTwX4cReaderProfileApplied\"] | static_cast<uint8_t>(0);"),
+            std::string::npos);
+  // The persisted line-spacing index the step writes is VERY_WIDE (1.35x for SD/embedded families).
+  const auto spacing = repoSource("src/ReaderLineSpacing.h");
+  EXPECT_NE(spacing.find("SERIF_MULTIPLIERS[COUNT] = {0.90f, 0.95f, 1.0f, 1.1f, 1.2f, 1.35f, 1.5f};"), std::string::npos);
+  EXPECT_NE(spacing.find("DEFAULT_INDEX = 2;"), std::string::npos);
+}

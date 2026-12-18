@@ -171,6 +171,7 @@ void CrossPointSettings::toJson(JsonDocument& doc) const {
   doc["zhTwHomeProfileApplied"] = zhTwHomeProfileApplied;
   doc["zhTwJournalProfileApplied"] = zhTwJournalProfileApplied;
   doc["zhTwEmbeddedFontAuto"] = zhTwEmbeddedFontAuto;
+  doc["zhTwX4cReaderProfileApplied"] = zhTwX4cReaderProfileApplied;
   doc["bookOrbitSetupGuideDismissed"] = bookOrbitSetupGuideDismissed;
   doc["bookOrbitWhenAhead"] = bookOrbitWhenAhead;
   doc["bookOrbitWhenBehind"] = bookOrbitWhenBehind;
@@ -347,6 +348,7 @@ bool CrossPointSettings::fromJson(JsonVariantConst doc) {
   zhTwHomeProfileApplied = doc["zhTwHomeProfileApplied"] | static_cast<uint8_t>(0);
   zhTwJournalProfileApplied = doc["zhTwJournalProfileApplied"] | static_cast<uint8_t>(0);
   zhTwEmbeddedFontAuto = doc["zhTwEmbeddedFontAuto"] | static_cast<uint8_t>(0);
+  zhTwX4cReaderProfileApplied = doc["zhTwX4cReaderProfileApplied"] | static_cast<uint8_t>(0);
   bookOrbitSetupGuideDismissed = doc["bookOrbitSetupGuideDismissed"] | static_cast<uint8_t>(0);
   // Parsed as the full JSON number (a corrupt 258 must not wrap to a valid 2); missing or invalid
   // reads as the default and is not resaved, so it stays the default until the user picks one.

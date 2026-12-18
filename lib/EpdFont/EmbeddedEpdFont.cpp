@@ -38,21 +38,27 @@ int EmbeddedEpdFont::fontId(const embedded_font::Asset& asset, const char* famil
   return id != 0 ? id : 1;
 }
 
-bool EmbeddedEpdFont::load(const embedded_font::Asset& asset, const uint8_t pointSize, const size_t cacheBytes) {
+bool EmbeddedEpdFont::owns(const EpdFontData* data) {
+  return data != nullptr && data->glyphMissHandler == &EmbeddedEpdFont::missThunk;
+}
+
+bool EmbeddedEpdFont::load(const embedded_font::Asset& asset, const uint8_t pointSize, const size_t cacheBytes,
+                           const bool twoBit) {
   asset_ = nullptr;
   releaseCache();
   if (!asset.valid() || pointSize == 0) return false;
   scale_ = embedded_font::makeScale(pointSize, asset.masterPpem());
   pointSize_ = pointSize;
+  bitsPerPixel_ = twoBit ? 2 : 1;
 
   // A slot holds an em-square glyph (plus a little bearing) at this size; anything larger takes
   // the oversize buffer, sized for the largest master glyph.
   const int64_t emDim = embedded_font::ceilDiv((static_cast<int64_t>(asset.masterPpem()) + 4) * scale_.tq, scale_.mq) + 1;
-  slotBytes_ = static_cast<size_t>((emDim * emDim + 7) / 8);
+  slotBytes_ = static_cast<size_t>((emDim * emDim * bitsPerPixel_ + 7) / 8);
   const int64_t maxW = embedded_font::ceilDiv(static_cast<int64_t>(asset.maxMasterWidth()) * scale_.tq, scale_.mq) + 2;
   const int64_t maxH = embedded_font::ceilDiv(static_cast<int64_t>(asset.maxMasterHeight()) * scale_.tq, scale_.mq) + 2;
   const int64_t capW = maxW > 255 ? 255 : maxW, capH = maxH > 255 ? 255 : maxH;
-  oversizeBytes_ = static_cast<size_t>((capW * capH + 7) / 8);
+  oversizeBytes_ = static_cast<size_t>((capW * capH * bitsPerPixel_ + 7) / 8);
   tableEntries_ = embedded_font::tableEntriesFor(static_cast<uint8_t>(capW > capH ? capW : capH));
   if (oversizeBytes_ < slotBytes_) oversizeBytes_ = slotBytes_;
   size_t slots = slotBytes_ ? cacheBytes / slotBytes_ : 0;
@@ -81,7 +87,7 @@ bool EmbeddedEpdFont::load(const embedded_font::Asset& asset, const uint8_t poin
   data_.advanceY = lm.advanceY;
   data_.ascender = lm.ascender;
   data_.descender = lm.descender;
-  data_.is2Bit = false;
+  data_.is2Bit = twoBit;
   data_.glyphMissHandler = &EmbeddedEpdFont::missThunk;
   data_.glyphMissCtx = this;
   data_.coverageHandler = &EmbeddedEpdFont::coverageThunk;
@@ -173,7 +179,7 @@ const EpdGlyph* EmbeddedEpdFont::fault(const uint32_t cp) {
     g.height = box.height;
     g.left = box.left;
     g.top = box.top;
-    const size_t bytes = box.bytes();
+    const size_t bytes = box.bytes(bitsPerPixel_);
     g.dataLength = static_cast<uint16_t>(bytes > 0xFFFF ? 0xFFFF : bytes);
     g.dataOffset = static_cast<uint32_t>(slot) * static_cast<uint32_t>(slotBytes_);
   }
@@ -215,7 +221,7 @@ const uint8_t* EmbeddedEpdFont::bitmap(const EpdGlyph* glyph) {
   tables.cols = tables_.get();
   tables.rows = tables_.get() + tableEntries_;
   tables.capacity = tableEntries_;
-  if (!embedded_font::scaleGlyph(scratch_.get(), rec, scale_, box, tables, dst)) return nullptr;
+  if (!embedded_font::scaleGlyph(scratch_.get(), rec, scale_, box, tables, dst, bitsPerPixel_)) return nullptr;
   ++stats_.decodes;
   if (oversize) oversizeOwner_ = glyph;
   else cellOwner_[slot % cells_] = slot;

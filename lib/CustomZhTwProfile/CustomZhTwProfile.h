@@ -112,4 +112,45 @@ constexpr JournalMigration journalMigration(const bool fontProfileApplied, const
   return {true, currentTheme == THEME_BOOKORBIT ? THEME_JOURNAL : currentTheme};
 }
 
+// X4C embedded-font reader quality (2-bit OrbitInk Kai with the X4C one-pass text AA). The zh-TW
+// profile's reader settings were made for the X3 and its SD package: 28 pt -- a 1.33x upscale of
+// the embedded 44 px master to 58 px, about 7.5 characters on a portrait X4C line -- with text AA
+// off and the font's own 1.0 em line advance. On the X4C the embedded font reads best near its
+// master size: 20 pt (41.7 px, a slight area downscale, about 10.5 characters per line), text AA on
+// (gray coverage on every stroke edge), and the 1.35x line spacing so CJK lines get leading.
+//
+// Applied once, after the font, latency, Home and Journal profiles, to fresh installs and existing
+// devices alike -- but only to settings still exactly at the old defaults: the profile chose the
+// embedded font, it is still the reader font, 28 pt, AA off, Normal spacing. Any other value is a
+// user choice: the step is then recorded as done and nothing changes. Never reapplied. X3 and
+// images without the embedded font never run it (and never record it, so a later embedded image
+// still can).
+inline constexpr uint8_t X4C_EMBEDDED_READER_POINT_SIZE = 20;
+inline constexpr uint8_t LINE_SPACING_NORMAL = 2;      // reader_line_spacing::DEFAULT_INDEX
+inline constexpr uint8_t X4C_EMBEDDED_LINE_SPACING = 5;  // reader_line_spacing VERY_WIDE (1.35x)
+
+struct ReaderLook {
+  uint8_t pointSize;
+  uint8_t lineSpacing;
+  uint8_t textAntiAliasing;
+};
+
+struct X4cReaderMigration {
+  bool markApplied;  // persist zhTwX4cReaderProfileApplied = 1
+  bool change;       // write `look` (and reload the reader font)
+  ReaderLook look;
+};
+
+constexpr X4cReaderMigration x4cEmbeddedReaderMigration(const bool x4cImage, const bool imageHasEmbeddedFont,
+                                                        const bool fontProfileApplied, const bool migrationApplied,
+                                                        const bool embeddedChosenByProfile,
+                                                        const bool selectionIsEmbedded, const ReaderLook current) {
+  if (!x4cImage || !imageHasEmbeddedFont || !fontProfileApplied || migrationApplied) return {false, false, current};
+  const bool untouched = embeddedChosenByProfile && selectionIsEmbedded && current.pointSize == READER_POINT_SIZE &&
+                         current.lineSpacing == LINE_SPACING_NORMAL &&
+                         current.textAntiAliasing == (DEFAULT_TEXT_ANTI_ALIASING ? 1 : 0);
+  if (!untouched) return {true, false, current};
+  return {true, true, ReaderLook{X4C_EMBEDDED_READER_POINT_SIZE, X4C_EMBEDDED_LINE_SPACING, 1}};
+}
+
 }  // namespace CustomZhTwProfile

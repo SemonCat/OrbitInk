@@ -118,8 +118,12 @@ pio run -e x3_zh_tw_custom
 `/fonts/GuanKiapTsingKhai/GuanKiapTsingKhai_{14,18,20,22,24,26,28}.cpfont` 必須在開機前已放在 SD 卡上，
 才會套用一次性的繁中移轉；缺少任一大小時 UI 維持英文，並在下次開機重試。本套件**不散布**這些字型
 （授權未確認），請沿用 X3 既有 SD 卡上的同一組檔案（見 `docs/x3-zh-tw-custom.md`）。
-另有僅供本機測試、可選擇建置的內嵌字型版本（OrbitInk Kai），空白 SD 卡也能顯示繁中；SD 上的字型檔仍優先，
-見 `docs/zh-tw-embedded-font.md`。
+另有可選擇建置的內嵌字型版本（OrbitInk Kai），空白 SD 卡也能顯示繁中；SD 上的字型檔仍優先，
+見 `docs/zh-tw-embedded-font.md`。它只以獨立的 GitHub release 提供、經 SD 卡韌體更新安裝（附
+`licenses/OrbitInkKai-OFL.txt` 的 OFL 授權與保留字型名稱聲明），CI 與 OTA 發佈流程都不變。
+X4C 內嵌版的閱讀字型改為 2 位元灰階覆蓋（文字反鋸齒開啟時筆畫邊緣有灰階；黑白頁面與原本 1 位元逐像素相同），
+預設 20 pt、行距 1.35 倍；仍是舊預設（28 pt、反鋸齒關、標準行距、由設定檔自動選用的內嵌字型）的既有裝置
+會在第一次開機時轉換一次，任何使用者自訂都保留、不再重套。UI 與 X3 不變。
 
 本環境刻意**不**使用 `extends = base`：pioarduino 只要環境「有」`custom_sdkconfig`
 （繼承或空值都算）就會重建整個 Arduino 核心；X4C 直接使用預建 S3 函式庫（已含

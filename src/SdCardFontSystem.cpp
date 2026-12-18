@@ -344,6 +344,35 @@ void SdCardFontSystem::begin(GfxRenderer& renderer) {
       LOG_INF("SDFS", "Applied X3 zh-TW Journal profile (theme %u)", SETTINGS.uiTheme);
     }
   }
+  // X4C embedded-font reader quality, once, after the latency profile above (which turns text AA
+  // off for the X3) so a fresh install and an existing device take the same step. Untouched old
+  // defaults only; see CustomZhTwProfile::x4cEmbeddedReaderMigration.
+  {
+#if defined(ORBITINK_TARGET_X4C) && ORBITINK_TARGET_X4C
+    constexpr bool x4cImage = true;
+#else
+    constexpr bool x4cImage = false;
+#endif
+    const auto step = CustomZhTwProfile::x4cEmbeddedReaderMigration(
+        x4cImage, embedded_font::linkedAsset() != nullptr, SETTINGS.zhTwCustomProfileApplied != 0,
+        SETTINGS.zhTwX4cReaderProfileApplied != 0, SETTINGS.zhTwEmbeddedFontAuto != 0,
+        std::strcmp(SETTINGS.sdFontFamilyName, CustomZhTwProfile::EMBEDDED_FONT_FAMILY) == 0,
+        CustomZhTwProfile::ReaderLook{SETTINGS.fontPointSize, SETTINGS.lineSpacing, SETTINGS.textAntiAliasing});
+    if (step.markApplied) {
+      if (step.change) {
+        SETTINGS.fontPointSize = step.look.pointSize;
+        SETTINGS.lineSpacing = step.look.lineSpacing;
+        SETTINGS.textAntiAliasing = step.look.textAntiAliasing;
+      }
+      SETTINGS.zhTwX4cReaderProfileApplied = 1;
+      SETTINGS.saveToFile();
+      // The reader font loaded above at the old size: reload it at the new one (as a size change
+      // in Settings does); the UI font and fallbacks are re-mapped below.
+      if (step.change) ensureLoadedImpl(renderer);
+      LOG_INF("SDFS", "X4C embedded reader profile %s (pt=%u spacing=%u AA=%u)", step.change ? "applied" : "recorded",
+              SETTINGS.fontPointSize, SETTINGS.lineSpacing, SETTINGS.textAntiAliasing);
+    }
+  }
 #endif
 
   // The saved UI font, after the reader font it may share (an absent or failing one leaves the

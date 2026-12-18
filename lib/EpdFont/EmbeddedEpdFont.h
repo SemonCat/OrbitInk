@@ -19,6 +19,11 @@
 //     next draw decodes again.
 //
 // One style: bold and italic resolve to regular, as for the one-style .cpfont files.
+//
+// Depth: 1 bit everywhere, except the X4C reader size (READER_TWO_BIT), which keeps the scaler's
+// coverage as four levels (EmbeddedFontScaler.h) so the reader's text AA draws real gray edges. Its
+// "level >= 1" is the 1-bit glyph bit for bit, so B/W pages are unchanged. Metrics, and therefore
+// font ids and section caches, do not depend on the depth.
 
 #include <cstddef>
 #include <cstdint>
@@ -35,6 +40,15 @@ class EmbeddedEpdFont {
   // Bitmap cache budgets (internal RAM, allocated lazily on the first draw).
   static constexpr size_t READER_CACHE_BYTES = 24 * 1024;
   static constexpr size_t UI_CACHE_BYTES = 8 * 1024;
+  // Same glyph count at twice the bits. Above the S3's 4 KiB malloc threshold, so with
+  // CONFIG_SPIRAM_USE_MALLOC it lands in PSRAM when present and falls back to internal RAM (and
+  // then to the halving below) when not.
+  static constexpr size_t READER_CACHE_BYTES_2BIT = 2 * READER_CACHE_BYTES;
+#if defined(ORBITINK_TARGET_X4C) && ORBITINK_TARGET_X4C
+  static constexpr bool READER_TWO_BIT = true;
+#else
+  static constexpr bool READER_TWO_BIT = false;  // X3, simulator: unchanged 1-bit reader
+#endif
   static constexpr uint16_t MIN_SLOTS = 8;
   static constexpr uint16_t MAX_SLOTS = 255;
 
@@ -43,8 +57,13 @@ class EmbeddedEpdFont {
   EmbeddedEpdFont(const EmbeddedEpdFont&) = delete;
   EmbeddedEpdFont& operator=(const EmbeddedEpdFont&) = delete;
 
-  // False when the asset is invalid or the slot tables cannot be allocated.
-  bool load(const embedded_font::Asset& asset, uint8_t pointSize, size_t cacheBytes);
+  // False when the asset is invalid or the slot tables cannot be allocated. `twoBit`: 2-bit coverage
+  // glyphs (EpdFontData::is2Bit) instead of 1-bit.
+  bool load(const embedded_font::Asset& asset, uint8_t pointSize, size_t cacheBytes, bool twoBit = false);
+  bool twoBit() const { return bitsPerPixel_ == 2; }
+  // True for an EpdFontData this class serves (as opposed to a FreeType face, which shares the
+  // on-demand bitmap hook): the reader's chapter prefetch is for FreeType caches only.
+  static bool owns(const EpdFontData* data);
   EpdFontFamily family() const { return EpdFontFamily(&font_); }
   uint8_t pointSize() const { return pointSize_; }
   bool loaded() const { return asset_ != nullptr; }
@@ -84,6 +103,7 @@ class EmbeddedEpdFont {
   const embedded_font::Asset* asset_ = nullptr;
   embedded_font::Scale scale_{};
   uint8_t pointSize_ = 0;
+  uint8_t bitsPerPixel_ = 1;
   uint16_t slots_ = 0;
   size_t slotBytes_ = 0;
   size_t oversizeBytes_ = 0;

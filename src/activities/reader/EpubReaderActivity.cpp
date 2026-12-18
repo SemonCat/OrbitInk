@@ -1,6 +1,7 @@
 #include "EpubReaderActivity.h"
 
 #include <BlePageTurner.h>
+#include <EmbeddedEpdFont.h>
 
 #include <Epub/Page.h>
 #include <Epub/blocks/TextBlock.h>
@@ -1016,8 +1017,9 @@ void EpubReaderActivity::vectorGlyphPrefetchTick() {
   const EpdFontFamily& family = it->second;
   const EpdFontData* regular = family.getData(EpdFontFamily::REGULAR);
   // Only FreeType faces gain: TtfEpdFont caches a chapter's glyphs (PSRAM, 1 MB). The embedded
-  // OrbitInk Kai (1-bit, also vectorBitmapHandler) keeps a small FIFO that prefetching would churn.
-  if (!regular || !regular->vectorBitmapHandler || !regular->is2Bit) return;
+  // OrbitInk Kai (also vectorBitmapHandler; 2-bit on the X4C reader) keeps a small FIFO that
+  // prefetching would churn, so it is excluded by identity, not by depth.
+  if (!regular || !regular->vectorBitmapHandler || !regular->is2Bit || EmbeddedEpdFont::owns(regular)) return;
   if (vectorPrefetchSpine != currentSpineIndex || vectorPrefetchPage != section->currentPage) {
     vectorPrefetchSpine = currentSpineIndex;
     vectorPrefetchPage = section->currentPage;

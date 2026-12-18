@@ -435,6 +435,9 @@ class CrossPointSettings : public PersistableStore<CrossPointSettings> {
   // complete SD copy at the time). A complete SD GuanKiapTsingKhai found later then replaces it
   // once; any user choice afterwards is kept (SdCardFontSystem::begin).
   uint8_t zhTwEmbeddedFontAuto = 0;
+  // X4C embedded-font images only: the one-time reader quality step ran (CustomZhTwProfile::
+  // x4cEmbeddedReaderMigration). Set once, never cleared; later choices are the user's.
+  uint8_t zhTwX4cReaderProfileApplied = 0;
   // The first-run BookOrbit setup guide was handled: the user chose "Later", or BookOrbit was seen fully
   // configured once. Set once, never cleared (clearing credentials does not reset it); separate from the
   // credentials. See BookOrbitSetupPolicy.h and BookOrbitSetupGuideActivity::recordHandledIfConfigured.

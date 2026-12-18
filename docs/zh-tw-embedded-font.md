@@ -6,8 +6,20 @@ The standard X3 and X4C zh-TW images read Chinese only with the seven
 the image instead. A blank SD card boots straight into the Traditional Chinese UI and
 reads Chinese EPUBs: no fonts folder, network, copy or download is needed.
 
-This variant is for local owner test images. It is never a release: the release scripts
-refuse the build variable, and CI does not set it.
+This variant is never built by CI or offered over OTA: the release scripts refuse the build
+variable, CI does not set it, and no signed manifest names it. The owner may publish an X4C
+embedded image built locally from a tagged commit as an **independent GitHub release for SD-card
+installation** (Settings → SD card firmware update, or the X4C recovery screen), as was done for
+the embedded build of `9f4f4c3`. Such a release carries, next to `firmware.bin` and its SHA-256:
+
+- `OrbitInkKai-OFL.txt` (from `licenses/`): the SIL Open Font License 1.1 text with the copyright
+  and Reserved Font Name notices of GuanKiapTsingKhai, and the statement that OrbitInk Kai is a
+  modified, renamed version;
+- a note that the font is OrbitInk Kai (not GuanKiapTsingKhai) and that the font may be used,
+  modified and redistributed only under that licence, never sold by itself.
+
+Nothing in the CI or OTA release gates changes for it; the standard X3 and X4C releases stay
+without the font.
 
 ## The font
 
@@ -21,7 +33,8 @@ refuse the build variable, and CI does not set it.
   - one 1-bit master at 44 px per em, compressed to about 1.09 MB;
   - a per-glyph scaler on the device for all seven sizes, with no SD or PSRAM needed.
 - The bitmap cache is about 24 KB for the reader size and 8 KB for the UI size, in internal
-  RAM. It is freed with the other font caches before TLS, and it shrinks to a single glyph
+  RAM (on the X4C reader size: 48 KB of 2-bit glyphs, which malloc places in PSRAM when present,
+  see below). It is freed with the other font caches before TLS, and it shrinks to a single glyph
   under memory pressure.
 - To make room, the built-in Noto Serif and Noto Sans lose their italic and bold-italic
   styles. Italic text uses the upright styles; every family and size stays.
@@ -46,6 +59,36 @@ ORBITINK_EMBEDDED_ZH_TW_FONT_ASSET=... PLATFORMIO_BUILD_FLAGS='-Wno-narrowing -l
 - Only `x3_zh_tw_custom`, `x4c_zh_tw_custom` and `simulator_x3_zh_tw` honour the variable.
 - Without the variable, the images behave exactly as before.
 - Partitions, the size cap, the OTA board identity and the SDK pins are unchanged.
+
+## X4C reader: 2-bit glyphs, 20 pt, line spacing
+
+The X3 profile's reader settings (28 pt, text AA off, the font's own line advance) were made for
+the X3 and the SD package. On the X4C they enlarge the 44 px master 1.33x to 58 px, about 7.5
+characters on a portrait line, thresholded to one bit: ragged strokes on cramped lines (the Kai's
+line advance is exactly 1.0 em). The X4C embedded image now reads like this instead:
+
+- **Real coverage.** The X4C reader size keeps the scaler's coverage as 2-bit levels (the `.cpfont`
+  converter's 25/50/75% quarters for the area downscale; 0.30/0.55/0.80 for the bilinear upscale)
+  and reports `is2Bit`, so the reader's text AA -- the X4C one-pass base + gray refresh ported from
+  CrossPoint 2.1.0, the same pipeline CrossPoint uses for its 2-bit fonts -- draws gray along every
+  stroke edge. Level 1 is exactly the old 1-bit ink test, so the B/W pass, and every page with text
+  AA off, is pixel-identical to the 1-bit font: a crisp fallback, never bolder or thinner. Over the
+  real asset, every glyph at every reader size matches bit for bit, and about 38% of its inked
+  pixels become gray. The UI sizes, the X3 and the simulator stay 1-bit; metrics, font ids and
+  section caches do not depend on the depth.
+- **Near-native size.** 20 pt is 41.7 px, a slight area downscale of the 44 px master, about 10.5
+  characters per line. All sizes 18-28 stay selectable.
+- **Leading.** Line spacing 1.35x (the "very wide" step), since the Kai has no built-in leading.
+- **Memory.** The reader cache holds the same glyph count at twice the bits (48 KB). Above the S3's
+  4 KiB malloc threshold, `CONFIG_SPIRAM_USE_MALLOC` puts it in PSRAM when present and falls back to
+  internal RAM, then to the existing halving down to one glyph.
+- **Existing devices.** Once, on the first X4C embedded boot after this change (and on a fresh
+  install, after the latency profile): only when every value is still the old profile default --
+  the profile chose OrbitInk Kai and it is still the reader font, 28 pt, text AA off, Normal
+  spacing -- it moves to 20 pt, AA on and 1.35x and reloads the reader font. Any other value is a
+  user choice and nothing changes; the step is recorded (`zhTwX4cReaderProfileApplied`) and never
+  reapplied, also if the user later goes back to 28 pt. X3 images and images without the font never
+  run or record it. The SD package's defaults are unchanged.
 
 ## SD fonts still win
 
@@ -86,7 +129,9 @@ complete package to `/fonts/GuanKiapTsingKhai/`.
 
 ## Checks
 
-- Host tests: `EmbeddedFontTest` covers the format, codec, scaler and cache. Set
+- Host tests: `EmbeddedFontTest` covers the format, codec, scaler and cache, and the 2-bit glyphs
+  (B/W identity, edge gray, renderer packing; with the asset, every glyph at every reader size).
+  `zh_tw_custom_profile_tests` covers the X4C reader step. Set
   `ORBITINK_EMBEDDED_FONT_ASSET` (and `ORBITINK_EMBEDDED_FONT_CORPUS`) to also check every
   glyph at every size and to run the benchmark. `VectorFontPolicyTest` and
   `zh_tw_custom_profile_tests` cover the registry and profile rules.

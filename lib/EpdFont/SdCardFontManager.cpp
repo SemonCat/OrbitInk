@@ -27,8 +27,12 @@ int SdCardFontManager::loadEmbedded(const SdCardFontFileInfo& file, const char* 
   const embedded_font::Asset* asset = embedded_font::linkedAsset();
   if (!asset) return 0;
   auto* font = new (std::nothrow) EmbeddedEpdFont();
-  if (!font || !font->load(*asset, file.pointSize,
-                           reader ? EmbeddedEpdFont::READER_CACHE_BYTES : EmbeddedEpdFont::UI_CACHE_BYTES)) {
+  // X4C reader: 2-bit coverage for text AA (B/W pixels unchanged); UI sizes and the X3 stay 1-bit.
+  const bool twoBit = reader && EmbeddedEpdFont::READER_TWO_BIT;
+  const size_t cacheBytes = !reader  ? EmbeddedEpdFont::UI_CACHE_BYTES
+                            : twoBit ? EmbeddedEpdFont::READER_CACHE_BYTES_2BIT
+                                     : EmbeddedEpdFont::READER_CACHE_BYTES;
+  if (!font || !font->load(*asset, file.pointSize, cacheBytes, twoBit)) {
     LOG_ERR("SDMGR", "Failed to load embedded %s size=%u", familyName, file.pointSize);
     delete font;
     return 0;
