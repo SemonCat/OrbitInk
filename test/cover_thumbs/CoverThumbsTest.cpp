@@ -489,4 +489,107 @@ TEST(CoverThumbLocking, ListThumbPathsArePublishedUnderAShortRenderLockNeverDuri
             std::string::npos);
 }
 
+// --- the shown rows change only after the render drawing them is out ------------------------------
+
+// Lines of `body` that are not // comments.
+std::string codeLines(const std::string& body) {
+  std::string out;
+  std::istringstream lines(body);
+  for (std::string line; std::getline(lines, line);) {
+    const auto first = line.find_first_not_of(' ');
+    if (first == std::string::npos || line.compare(first, 2, "//") != 0) out += line + "\n";
+  }
+  return out;
+}
+
+TEST(CoverThumbLocking, RowsAreReplacedOnlyAfterTheRenderBarrierAndNeverUnderTheLock) {
+  constexpr auto npos = std::string::npos;
+  const auto activity = source("/src/activities/browser/BookOrbitCatalogBrowserActivity.cpp");
+  // render() draws the rows (renderLibrary(), or the plain ROOT/FACETS list) only in BROWSING.
+  const auto render = braced(activity, activity.find("void BookOrbitCatalogBrowserActivity::render(RenderLock&&)"));
+  ASSERT_FALSE(render.empty());
+  EXPECT_NE(render.find("if (state == BrowserState::BROWSING && isBookBrowse()) { renderLibrary(); return; }"), npos);
+  // requestUpdate(true) only notifies the render task. The barrier waits out a render in progress under
+  // the lock, leaves BROWSING, and does nothing else: no SD, HTTP, cache or nested locking call.
+  const auto barrier =
+      codeLines(braced(activity, activity.find("void BookOrbitCatalogBrowserActivity::beginRowChange()")));
+  ASSERT_FALSE(barrier.empty());
+  const auto lock = barrier.find("RenderLock lock(*this);");
+  ASSERT_NE(lock, npos);
+  EXPECT_LT(lock, barrier.find("state = BrowserState::LOADING;"));
+  for (const char* never : {"Storage.", "catalogSession", "catalogCache", "library->", "resetLocalCovers",
+                            "catalogCover(", "requestUpdate", "markDownloadedBooks", "reloadLocalOrder", "load"}) {
+    EXPECT_EQ(barrier.find(never), npos) << never;
+  }
+  // Every load passes the barrier before its first change to the list the render reads, keeps no lock
+  // itself (resetLocalCovers() locks again), and commits its rows before it sets BROWSING.
+  struct Loader {
+    const char* name;
+    const char* firstChange;
+    const char* commit;
+  };
+  for (const Loader& l : {Loader{"void BookOrbitCatalogBrowserActivity::loadBooks(", "listKind = ListKind::BOOKS;",
+                                 "books = std::move(result.items);"},
+                          Loader{"void BookOrbitCatalogBrowserActivity::loadFacets(", "listKind = ListKind::FACETS;",
+                                 "facets = std::move(result.items);"},
+                          Loader{"void BookOrbitCatalogBrowserActivity::loadDownloaded(",
+                                 "listKind = ListKind::DOWNLOADED;", "downloaded = std::move(rows);"},
+                          Loader{"void BookOrbitCatalogBrowserActivity::loadRoot()", "listKind = ListKind::ROOT;",
+                                 "sections = std::move(rows);"}}) {
+    const auto body = braced(activity, activity.find(l.name));
+    ASSERT_FALSE(body.empty()) << l.name;
+    const auto begin = body.find("beginRowChange();");
+    ASSERT_NE(begin, npos) << l.name;
+    EXPECT_LT(begin, body.find(l.firstChange)) << l.name;
+    EXPECT_LT(begin, body.find(l.commit)) << l.name;
+    EXPECT_LT(body.find(l.commit), body.rfind("state = BrowserState::BROWSING;")) << l.name;
+    EXPECT_EQ(body.find("RenderLock"), npos) << l.name;
+  }
+  const auto books = braced(activity, activity.find("void BookOrbitCatalogBrowserActivity::loadBooks("));
+  EXPECT_LT(books.find("beginRowChange();"), books.find("catalogSession()")) << "drained before the request";
+  EXPECT_LT(books.find("beginRowChange();"), books.find("resetLocalCovers("));
+  const auto local = braced(activity, activity.find("void BookOrbitCatalogBrowserActivity::loadDownloaded("));
+  EXPECT_LT(local.find("beginRowChange();"), local.find("reloadLocalOrder();"));
+  EXPECT_LT(local.find("beginRowChange();"), local.find("downloadedPresent.assign("));
+  EXPECT_LT(local.find("beginRowChange();"), local.find("resetLocalCovers("));
+  // The entry branch of loadRoot() only delegates to loadBooks()/loadDownloaded(), which pass the barrier.
+  const auto root = braced(activity, activity.find("void BookOrbitCatalogBrowserActivity::loadRoot()"));
+  EXPECT_LT(root.find("loadBooks(0);"), root.find("beginRowChange();"));
+  // After a detail, the offline filter edits and erases rows loadBooks() may just have asked to draw:
+  // the same barrier first, and the state loadBooks() left (BROWSING) restored after the edit.
+  const auto back = braced(activity, activity.find("void BookOrbitCatalogBrowserActivity::returnFromDetail("));
+  const auto filter = braced(back, back.find("if (offline || !listNotice.empty()) {"));
+  ASSERT_FALSE(filter.empty());
+  const auto begin = filter.find("beginRowChange();");
+  ASSERT_NE(begin, npos);
+  EXPECT_LT(filter.find("const BrowserState shown = state;"), begin);
+  EXPECT_LT(begin, filter.find("book.readStatus = detail.readStatus;"));
+  EXPECT_LT(begin, filter.find("books.erase("));
+  EXPECT_LT(begin, filter.find("markDownloadedBooks();"));
+  EXPECT_LT(filter.find("resetLocalCovers(books.size());"), filter.find("state = shown;"));
+  // A failed page keeps its rows: their notice is written before BROWSING draws them again.
+  const auto report = braced(activity, activity.find("void BookOrbitCatalogBrowserActivity::reportSessionError("));
+  const auto paging = braced(report, report.find("if (paging) {"));
+  ASSERT_FALSE(paging.empty());
+  EXPECT_LT(paging.find("listNotice = localizedError(error);"), paging.find("state = BrowserState::BROWSING;"));
+  // Not recursive: the loop-task callers of the loads (browse keys, tools, bulk) never hold the lock,
+  // and the activity's only own locks are the two scoped ones.
+  EXPECT_EQ(occurrences(activity, "RenderLock lock"), 2u) << "prepareCatalogHeap() and beginRowChange()";
+  EXPECT_EQ(source("/src/activities/browser/BookOrbitLibraryPhase2.cpp").find("RenderLock"), npos);
+  const auto view = source("/src/activities/browser/BookOrbitLibraryView.cpp");
+  for (const char* caller : {"void BookOrbitCatalogBrowserActivity::changeTab(",
+                             "void BookOrbitCatalogBrowserActivity::pageBrowse(",
+                             "void BookOrbitCatalogBrowserActivity::handleBrowseInput()"}) {
+    const auto body = braced(view, view.find(caller));
+    ASSERT_FALSE(body.empty()) << caller;
+    EXPECT_EQ(body.find("RenderLock"), npos) << caller;
+  }
+  // The manager runs result handlers (search, Wi-Fi) and onEnter() after releasing its lock.
+  const auto manager = source("/src/activities/ActivityManager.cpp");
+  const auto unlock = manager.find("lock.unlock();  // Handler may acquire its own lock");
+  ASSERT_NE(unlock, npos);
+  EXPECT_LT(unlock, manager.find("handler(pendingResult);", unlock));
+  EXPECT_LT(manager.find("lock.unlock();  // onEnter may acquire its own lock"), manager.find("currentActivity->onEnter();\n\n"));
+}
+
 }  // namespace

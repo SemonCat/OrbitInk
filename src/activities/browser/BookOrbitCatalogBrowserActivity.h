@@ -111,6 +111,10 @@ class BookOrbitCatalogBrowserActivity final : public Activity {
   std::vector<uint8_t> localCoverAttempts;
   void resetLocalCovers(size_t count);
   bool deriveVisibleLocalCover();  // true when it used this turn's one optional parse/decode
+  // Before the shown rows (books, downloaded, facets, sections) or the list fields render() reads
+  // with them are replaced or erased: waits out a render drawing them and leaves BROWSING for
+  // LOADING. The caller sets BROWSING (or ERROR) again; never called with the RenderLock held.
+  void beginRowChange();
 
   // Catalog thumbnail validity for the visible page only (at most six bytes), so a selection
   // redraw does not re-read every cached BMP. Written and read only under the RenderLock: the

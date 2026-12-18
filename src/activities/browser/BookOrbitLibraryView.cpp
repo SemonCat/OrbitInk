@@ -437,8 +437,9 @@ bool BookOrbitCatalogBrowserActivity::fetchVisibleCover() {
 
 void BookOrbitCatalogBrowserActivity::resetLocalCovers(const size_t count) {
   // renderLibrary() reads localCoverThumbs and the cover memo on the render task. Callers
-  // (loadBooks, loadDownloaded, returnFromDetail) run on the loop task without RenderLock -- the
-  // mutex is not recursive; onExit() frees the vectors under the manager's lock instead.
+  // (loadBooks, loadDownloaded, returnFromDetail) run on the loop task without RenderLock, after
+  // beginRowChange() has released it -- the mutex is not recursive; onExit() frees the vectors
+  // under the manager's lock instead.
   RenderLock lock(*this);
   localCoverThumbs.assign(count, std::string());
   localCoverAttempts.assign(count, 0);
@@ -563,8 +564,9 @@ void BookOrbitCatalogBrowserActivity::renderLibrary() {
                                    : reading            ? tr(STR_BO_VIEW_CARDS)
                                                         : tr(STR_BO_VIEW_COVERS));
 
-  // Pointers into the shown rows (no copies on the render task's stack); rows only change under the
-  // RenderLock that render() holds.
+  // Pointers into the shown rows (no copies on the render task's stack). render() draws them only in
+  // BROWSING; the loop task replaces or erases them only after beginRowChange() has waited out this
+  // render under the RenderLock and left BROWSING.
   struct Shown {
     const std::string* id = nullptr;
     const std::string* title = nullptr;

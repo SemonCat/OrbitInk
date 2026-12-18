@@ -329,4 +329,29 @@ TEST(BookOrbitLibraryLayout, BrowseKeysWiring) {
   EXPECT_EQ(back.find("openTools"), std::string::npos) << "short Back no longer opens the tools";
 }
 
+// The keyboard cancels on Back's press; the library acts on releases. The cancelled search swallows
+// that Back's release, so it neither leaves the books nor goes Home (simulator flow `search-cancel`).
+TEST(BookOrbitLibraryLayout, SearchCancelSwallowsTheHeldBack) {
+  const auto activity = source("/src/activities/browser/BookOrbitCatalogBrowserActivity.cpp");
+  const auto search = braced(activity, activity.find("void BookOrbitCatalogBrowserActivity::launchSearch()"));
+  ASSERT_FALSE(search.empty());
+  const auto confirmed = search.find("if (!result.isCancelled) {");
+  ASSERT_NE(confirmed, std::string::npos);
+  const auto cancelled = braced(search, search.find("} else {", confirmed) + 1);
+  ASSERT_FALSE(cancelled.empty());
+  EXPECT_NE(cancelled.find("consumeBackIfHeld();"), std::string::npos);
+  EXPECT_LT(cancelled.find("consumeBackIfHeld();"), cancelled.find("requestUpdate();"));
+  EXPECT_EQ(braced(search, confirmed).find("consumeBackIfHeld"), std::string::npos)
+      << "a completed search was confirmed, not cancelled by Back";
+  // The swallow is decided on Back's level now and runs before any screen's Back handling.
+  const auto phase2 = source("/src/activities/browser/BookOrbitLibraryPhase2.cpp");
+  const auto held = braced(phase2, phase2.find("void BookOrbitCatalogBrowserActivity::consumeBackIfHeld()"));
+  EXPECT_NE(held.find("consumeBack = mappedInput.isPressed(MappedInputManager::Button::Back);"), std::string::npos);
+  const auto loop = braced(activity, activity.find("void BookOrbitCatalogBrowserActivity::loop()"));
+  const auto swallow = loop.find("if (consumeBack && mappedInput.wasReleased(MappedInputManager::Button::Back)) {");
+  ASSERT_NE(swallow, std::string::npos);
+  EXPECT_LT(swallow, loop.find("if (state == BrowserState::TOOLS) {"));
+  EXPECT_LT(swallow, loop.find("handleBrowseInput();"));
+}
+
 }  // namespace

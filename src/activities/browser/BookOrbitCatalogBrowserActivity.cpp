@@ -919,8 +919,9 @@ void BookOrbitCatalogBrowserActivity::renderDetail(const int pageWidth, const in
 }
 void BookOrbitCatalogBrowserActivity::reportSessionError(const BOClient::Error error) {
   if (paging) {
-    state = BrowserState::BROWSING;
+    // The kept rows are drawn again from BROWSING on: write their notice first.
     listNotice = localizedError(error);
+    state = BrowserState::BROWSING;
   } else {
     state = BrowserState::ERROR;
     errorMessage = localizedError(error);
@@ -938,6 +939,18 @@ void BookOrbitCatalogBrowserActivity::prepareCatalogHeap(void* activity) {
   auto* self = static_cast<BookOrbitCatalogBrowserActivity*>(activity);
   RenderLock lock;
   if (auto* fcm = self->renderer.getFontCacheManager()) fcm->forceReleaseTransientCaches();
+}
+
+void BookOrbitCatalogBrowserActivity::beginRowChange() {
+  // render() reads the rows only in BROWSING (renderLibrary() keeps pointers into books and
+  // downloaded; the plain list indexes sections and facets). requestUpdate(true) only notifies the
+  // render task, so a render started earlier can still be drawing them: taking the lock waits it
+  // out, and LOADING keeps every later render off the rows until the caller commits them and sets
+  // BROWSING. Released at once: the caller's SD/HTTP work and resetLocalCovers() (which locks
+  // again; the mutex is not recursive) run without it.
+  RenderLock lock(*this);
+  if (state != BrowserState::LOADING) statusMessage = tr(STR_LOADING);
+  state = BrowserState::LOADING;
 }
 
 BOClient::Session& BookOrbitCatalogBrowserActivity::catalogSession() {
@@ -1002,6 +1015,7 @@ void BookOrbitCatalogBrowserActivity::loadRoot() {
     }
     return;
   }
+  beginRowChange();  // listKind and every row vector change below
   listKind = ListKind::ROOT;
   requestedPage = 0;
   retryDetail = false;
@@ -1069,6 +1083,7 @@ void BookOrbitCatalogBrowserActivity::markDownloadedBooks() {
 }
 
 void BookOrbitCatalogBrowserActivity::loadBooks(const int page) {
+  beginRowChange();  // before listKind, the rows and their fields change; a failure sets BROWSING or ERROR
   requestedPage = page;
   retryNetworkIfLinkUp();
   // Retry uses the requested page; the visible page commits only after a successful load.
@@ -1159,6 +1174,7 @@ bool BookOrbitCatalogBrowserActivity::loadSnapshotPage(const BOClient::BookQuery
 }
 
 void BookOrbitCatalogBrowserActivity::loadFacets(const int page) {
+  beginRowChange();  // see loadBooks()
   requestedPage = page;
   retryNetworkIfLinkUp();
   listKind = ListKind::FACETS;  // see loadBooks(): Retry must reload this request
@@ -1232,6 +1248,7 @@ void BookOrbitCatalogBrowserActivity::invalidateLocalOrder() {
 }
 
 void BookOrbitCatalogBrowserActivity::loadDownloaded(const int page) {
+  beginRowChange();  // before the order, the rows and their presence flags change
   requestedPage = page;
   listKind = ListKind::DOWNLOADED;
   localBookCount = library ? library->count() : 0;
@@ -1709,6 +1726,8 @@ void BookOrbitCatalogBrowserActivity::returnFromDetail() {
     selectorIndex = std::max(0, std::min(savedIndex, static_cast<int>(displayCount()) - 1));
     // Cached rows predate the confirmed edit, just like rows retained after a failed refresh.
     if (offline || !listNotice.empty()) {
+      const BrowserState shown = state;  // BROWSING: loadBooks() kept or replaced the rows
+      beginRowChange();  // the rows below are edited and erased while the library may be drawing them
       for (auto& book : books) if (book.id == detail.id) {
         book.readStatus = detail.readStatus;
         book.progressPercent = detail.progressPercent;
@@ -1721,6 +1740,7 @@ void BookOrbitCatalogBrowserActivity::returnFromDetail() {
       markDownloadedBooks();
       resetLocalCovers(books.size());  // rows moved: per-row cover state no longer lines up
       selectorIndex = std::max(0, std::min(selectorIndex, static_cast<int>(displayCount()) - 1));
+      state = shown;
     }
   }
   detailChanged = false;
@@ -1765,6 +1785,8 @@ void BookOrbitCatalogBrowserActivity::launchSearch() {
       performSearch(std::get<KeyboardResult>(result.data).text);
     } else {
       searchingLocal = false;
+      // The keyboard cancels on Back's press; that Back's release must not also leave the books.
+      consumeBackIfHeld();
       requestUpdate();
     }
   });
