@@ -1,4 +1,4 @@
-<!-- source-sha256: 565cd874ba420b4eb8fd10e2d28cda72bb44502a5455c51e1fd00952c62c19aa -->
+<!-- source-sha256: 4e3c33b6c543f08bc02cab70f6cef19aafb05180a664fdfcefd6358b2d49ff39 -->
 
 - 修正套用同步閱讀進度時重建樣式快取造成的當機。
 - 首頁與書庫可直接顯示書本內附的封面，損壞的封面縮圖會自動重建。
