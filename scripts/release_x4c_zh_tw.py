@@ -205,15 +205,52 @@ FIRST_ERROR_RE = re.compile(
     r"|^\[x4c-upload-guard\] REFUSED|^embedded_font_build: ")
 ANSI_RE = re.compile(r"\x1b\[[0-9;?]*[ -/]*[@-~]")
 SECRET_RE = re.compile(r"-----BEGIN [A-Z ]*PRIVATE KEY-----|\b(?:gh[opsur]|github_pat)_[A-Za-z0-9_]{20,}")
+PEM_BEGIN_RE = re.compile(r"-{2,}\s*BEGIN [A-Z0-9 ]*PRIVATE KEY")
+PEM_END_RE = re.compile(r"-{2,}\s*END [A-Z0-9 ]*PRIVATE KEY-*")
+PEM_MASK = "[redacted private key]"
 DIAG_BEFORE, DIAG_AFTER, DIAG_TAIL = 4, 12, 20
 DIAG_LINE_CHARS, DIAG_TOTAL_CHARS = 240, 6000
 DIAG_PREFIX = "  | "  # never let log text start a line: Actions treats "::cmd" / "##[cmd]" lines as commands
 
 
-def _diagnostic_line(line: str) -> str:
+def mask_private_keys(lines: list) -> list:
+    """Mask whole PEM private-key blocks (header, payload, footer) across lines, before any excerpt
+    is chosen, so a window starting inside a key never shows its payload. A block without a footer
+    is masked to the end of the log. Line count is kept so line numbers stay meaningful."""
+    out, inside = [], False
+    for line in lines:
+        kept, masked = "", inside
+        while True:
+            if not inside:
+                begin = PEM_BEGIN_RE.search(line)
+                if not begin:
+                    kept += line
+                    break
+                kept += line[:begin.start()] + PEM_MASK
+                line, inside, masked = line[begin.end():], True, True
+            end = PEM_END_RE.search(line)
+            if not end:
+                break
+            line, inside = line[end.end():], False
+        out.append(PEM_MASK if masked and not kept else kept)
+    return out
+
+
+def _neutralize_commands(line: str) -> str:
+    # Legacy "##[command]" workflow commands are recognized anywhere in a line, not only at its start.
+    while "##[" in line:
+        line = line.replace("##[", "# #[")
+    return line
+
+
+def _clean(line: str) -> str:
     line = ANSI_RE.sub("", line)
-    line = "".join(ch if ch.isprintable() else " " for ch in line).rstrip()
-    line = SECRET_RE.sub("[redacted]", line)
+    return "".join(ch if ch.isprintable() else " " for ch in line).rstrip()
+
+
+def _diagnostic_line(line: str) -> str:
+    line = _clean(line)
+    line = _neutralize_commands(SECRET_RE.sub("[redacted]", line))
     if len(line) > DIAG_LINE_CHARS:
         line = line[:DIAG_LINE_CHARS - 1] + "…"
     return DIAG_PREFIX + line
@@ -221,8 +258,8 @@ def _diagnostic_line(line: str) -> str:
 
 def build_failure_summary(log_text: str) -> str:
     """Bounded, sanitized excerpt of a failed build log: first recognized error + context, then the tail."""
-    lines = log_text.splitlines()
-    first = next((i for i, line in enumerate(lines) if FIRST_ERROR_RE.search(ANSI_RE.sub("", line))), None)
+    lines = mask_private_keys([_clean(line) for line in log_text.splitlines()])
+    first = next((i for i, line in enumerate(lines) if FIRST_ERROR_RE.search(line)), None)
     sections, shown_until = [], 0
     if first is None:
         sections.append(f"no compiler/PlatformIO error line recognized in {len(lines)} log lines")

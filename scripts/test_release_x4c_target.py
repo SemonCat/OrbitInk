@@ -293,7 +293,7 @@ class BuildFailureDiagnostics(unittest.TestCase):
         hostile = [
             "::add-mask::x", "::set-output name=build::1", "::stop-commands::token", "##[error]fake",
             "\x1b[31msrc/a.cpp:1:1: error: red\x1b[0m", "carriage\rreturn ::warning::x", "bell\x07 and\x00nul",
-            "-----BEGIN EC PRIVATE KEY-----", "token ghp_" + "A" * 36, "x" * 5000,
+            "token ghp_" + "A" * 36, "-----BEGIN EC PRIVATE KEY-----", "x" * 5000,
         ]
         log = "\n".join(hostile + ["y" * 5000] * 500)
         summary = rel.build_failure_summary(log)
@@ -304,9 +304,50 @@ class BuildFailureDiagnostics(unittest.TestCase):
             self.assertLessEqual(len(line), len(rel.DIAG_PREFIX) + rel.DIAG_LINE_CHARS)
             self.assertTrue(line.isprintable(), repr(line))
         self.assertIn("  | src/a.cpp:1:1: error: red", summary)  # ANSI colour removed before matching
-        for secret in ("PRIVATE KEY", "ghp_AAAA"):
+        for secret in ("PRIVATE KEY", "ghp_AAAA", "##["):
             self.assertNotIn(secret, summary)
         self.assertIn("[redacted]", summary)
+
+    def test_legacy_workflow_commands_are_neutralized_anywhere_in_a_line(self):
+        log = "\n".join(self.NOISE + [
+            "src/a.cpp:1:1: error: see ##[error]fake and ###[group]x",
+            "note: \x1b[0m#\x1b[0m#[set-output name=a]b",  # becomes "##[" only after ANSI cleanup
+            "tail ##[endgroup]"])
+        summary = rel.build_failure_summary(log)
+        self.assertNotIn("##[", summary)
+        self.assertIn("see # #[error]fake", summary)
+        self.assertIn("# #[set-output", summary)
+
+    def test_private_key_blocks_are_masked_before_the_excerpt_is_chosen(self):
+        body = [f"PLACEHOLDERKEYBODY{i:02d}" for i in range(30)]
+        header, footer = "-----BEGIN EC PRIVATE KEY-----", "-----END EC PRIVATE KEY-----"
+        cases = {
+            # The key starts long before the context window; its body lines fall inside the window.
+            "complete block before the error": self.NOISE + [header, *body, footer, "after footer",
+                                                             "src/a.cpp:1:1: error: boom"],
+            "block inside the tail": self.NOISE + ["src/a.cpp:1:1: error: boom", header, *body, footer],
+            "missing footer": self.NOISE + ["src/a.cpp:1:1: error: boom", *self.NOISE, header, *body],
+            "single line with prefix": self.NOISE + [f"echo {header}PLACEHOLDERKEYBODYXX{footer} done",
+                                                     "src/a.cpp:1:1: error: boom"],
+            "ANSI and NUL in the header": self.NOISE + ["\x1b[0m-----BEGIN\x00PRIVATE KEY-----", *body,
+                                                        "-----END PRIVATE KEY-----", "src/a.cpp:1:1: error: boom"],
+        }
+        for name, lines in cases.items():
+            with self.subTest(name):
+                summary = rel.build_failure_summary("\n".join(lines))
+                self.assertNotIn("PLACEHOLDERKEYBODY", summary)
+                self.assertNotIn("PRIVATE KEY-----", summary)
+                self.assertIn("[redacted private key]", summary)
+        self.assertIn("  | echo [redacted private key] done",
+                      rel.build_failure_summary("\n".join(cases["single line with prefix"])))
+        summary = rel.build_failure_summary("\n".join(cases["complete block before the error"]))
+        self.assertIn("  | after footer", summary)
+        self.assertIn("first error at log line", summary)
+        # Without a footer everything after the header stays masked, even a later error line.
+        masked = rel.mask_private_keys(["ok", "", header, "x: error: hidden", "", "y"])
+        self.assertEqual(masked, ["ok", "", *["[redacted private key]"] * 4])
+        self.assertEqual(rel.mask_private_keys(["a", header, "b", footer, "", "c"]),
+                         ["a", "[redacted private key]", "[redacted private key]", "[redacted private key]", "", "c"])
 
     def test_failed_build_raises_with_the_excerpt_and_keeps_the_full_log(self):
         with tempfile.TemporaryDirectory() as temporary:
