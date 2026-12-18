@@ -12,6 +12,7 @@ import unittest
 from pathlib import Path
 from unittest.mock import patch
 
+import project_app_descriptor as descriptor
 import release_sdk as sdk
 import release_x3_zh_tw as rel
 from project_app_descriptor import descriptor_source
@@ -240,6 +241,149 @@ class CacheTests(unittest.TestCase):
                     rel.verify_firmware(binary, elf, snapshot, "1.3.3", "nm")
             with self.assertRaises(rel.ReleaseError):
                 rel.validate_descriptor_version("v1.3.2", snapshot["describe"])
+
+
+class FakePlatform:
+    def __init__(self, packages):
+        self.packages = packages
+
+    def get_package_dir(self, name):
+        return self.packages.get(name)
+
+
+class FakeBoard:
+    def __init__(self, mcu):
+        self.mcu = mcu
+
+    def get(self, key, default=None):
+        return self.mcu if key == "build.mcu" else default
+
+
+class FakeEnv(dict):
+    """The SCons calls install() makes, recorded."""
+
+    def __init__(self, pioenv, mcu, packages, project, build_dir):
+        super().__init__(PIOENV=pioenv, PROJECT_DIR=str(project))
+        self.mcu, self.packages, self.build_dir, self.calls = mcu, packages, build_dir, []
+
+    def PioPlatform(self):
+        return FakePlatform(self.packages)
+
+    def BoardConfig(self):
+        return FakeBoard(self.mcu)
+
+    def subst(self, value):
+        return value.replace("$BUILD_DIR", str(self.build_dir))
+
+    def Append(self, **kwargs):
+        self.calls.append(("Append", kwargs))
+
+    def Prepend(self, **kwargs):
+        self.calls.append(("Prepend", kwargs))
+
+    def BuildLibrary(self, *args):
+        self.calls.append(("BuildLibrary", args))
+        return "descriptor-lib"
+
+
+class DescriptorIdfVersion(unittest.TestCase):
+    """esp_app_desc_t.idf_ver comes from the SDK each env links: full IDF (X3) or prebuilt S3 (X4C)."""
+
+    PREBUILT = "v5.5.2-729-g87912cd291"
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        self.base = Path(self.tmp.name)
+        libs = self.base / "packages/framework-arduinoespressif32-libs"
+        # Same shape as the real file: one line of space-separated flags, quotes escaped once.
+        self.defines = libs / "esp32s3/flags/defines"
+        self.defines.parent.mkdir(parents=True)
+        self.write_defines(f'-DESP_PLATFORM -DIDF_VER=\\"{self.PREBUILT}\\" -DMBEDTLS_CONFIG_FILE='
+                           '\\"mbedtls/esp_config.h\\" -DSOC_MMU_PAGE_SIZE=CONFIG_MMU_PAGE_SIZE\n')
+        (libs / "esp32c3/flags").mkdir(parents=True)
+        (libs / "esp32c3/flags/defines").write_text('-DIDF_VER=\\"v9.9.9-c3-only\\"\n')
+        self.espidf = self.base / "packages/framework-espidf"
+        self.espidf.mkdir(parents=True)
+        (self.espidf / "version.txt").write_text("v5.5.1-stale-full-sdk\n")
+        self.packages = {"framework-arduinoespressif32-libs": str(libs)}
+
+    def write_defines(self, text):
+        self.defines.write_text(text)
+
+    def env(self, pioenv="x4c_zh_tw_custom", mcu="esp32s3", packages=None):
+        return FakeEnv(pioenv, mcu, self.packages if packages is None else packages, self.base,
+                       self.base / "build")
+
+    def version(self, **kwargs):
+        env = self.env(**kwargs)
+        return descriptor.idf_version(env, env.PioPlatform())
+
+    def test_x4c_reads_prebuilt_s3_defines_without_the_full_sdk(self):
+        self.assertEqual(self.version(), self.PREBUILT)
+
+    def test_stale_full_sdk_cannot_affect_x4c(self):
+        packages = {**self.packages, "framework-espidf": str(self.espidf)}
+        self.assertEqual(self.version(packages=packages), self.PREBUILT)
+
+    def test_x3_keeps_the_full_sdk_version_and_needs_it(self):
+        packages = {**self.packages, "framework-espidf": str(self.espidf)}
+        self.assertEqual(self.version(pioenv="x3_zh_tw_custom", mcu="esp32c3", packages=packages),
+                         "v5.5.1-stale-full-sdk")
+        with self.assertRaisesRegex(RuntimeError, "framework-espidf is not installed"):
+            self.version(pioenv="x3_zh_tw_custom", mcu="esp32c3")
+
+    def test_x4c_fails_closed_without_its_own_prebuilt_metadata(self):
+        with self.assertRaisesRegex(RuntimeError, "framework-arduinoespressif32-libs is not installed"):
+            self.version(packages={"framework-espidf": str(self.espidf)})
+        with self.assertRaisesRegex(RuntimeError, "must build for esp32s3"):
+            self.version(mcu="esp32c3")  # would otherwise read the c3 file
+        self.defines.unlink()
+        with self.assertRaises(FileNotFoundError):
+            self.version()
+
+    def test_malformed_defines_are_refused(self):
+        cases = {
+            "no IDF_VER": "-DESP_PLATFORM -DMBEDTLS_CONFIG_FILE=\\\"x\\\"\n",
+            "two IDF_VER": f'-DIDF_VER=\\"{self.PREBUILT}\\" -DIDF_VER=\\"v5.5.3\\"\n',
+            "unescaped quotes": f'-DIDF_VER="{self.PREBUILT}"\n',
+            "empty": '-DIDF_VER=\\"\\"\n',
+            "not a version": '-DIDF_VER=\\"main\\"\n',
+            "quote break-out": '-DIDF_VER=\\"v5.5\\";int_x=1;\\"\\"\n',
+            "C escape": '-DIDF_VER=\\"v5.5\\\\n\\"\n',
+            "glued to other flag": f'-DXIDF_VER=\\"{self.PREBUILT}\\"\n',
+        }
+        for name, text in cases.items():
+            with self.subTest(name):
+                self.write_defines(text)
+                with self.assertRaises(ValueError):
+                    self.version()
+
+    def test_version_over_the_descriptor_field_is_refused(self):
+        long_version = "v5.5.2-729-g87912cd291-" + "a" * 9  # 32 bytes: no room for the NUL
+        self.write_defines(f'-DIDF_VER=\\"{long_version}\\"\n')
+        self.assertEqual(self.version(), long_version)
+        with self.assertRaisesRegex(ValueError, "31-byte ABI limit"):
+            descriptor_source("a" * 40, "v1.0.0", long_version)
+
+    def test_install_writes_the_prebuilt_version_into_the_descriptor(self):
+        env = self.env()
+        head = "c" * 40
+        outputs = {("rev-parse", "HEAD"): head, ("describe", "--always", "--tags", "--dirty"): "v1.4.0-2-gccccccc"}
+        with patch.object(descriptor.subprocess, "check_output",
+                          side_effect=lambda argv, **_: outputs[tuple(argv[1:])]), \
+                patch.dict(os.environ, {"CROSSFADE_RELEASE_HEAD": head}):
+            descriptor.install(env)
+        source = (self.base / "build/project_descriptor_source/project_app_descriptor.c").read_text()
+        self.assertEqual(source, descriptor_source(head, "v1.4.0-2-gccccccc", self.PREBUILT))
+        self.assertIn(f'.idf_ver = "{self.PREBUILT}",', source)
+        self.assertIn('_Static_assert(sizeof(esp_app_desc_t) == 256, "unsupported descriptor ABI");', source)
+        self.assertIn(("Append", {"LINKFLAGS": ["-Wl,-u,crossfade_release_head"]}), env.calls)
+        self.assertIn(("Prepend", {"LIBS": ["descriptor-lib"]}), env.calls)
+        # Other envs are untouched.
+        other = self.env(pioenv="default")
+        descriptor.install(other)
+        self.assertEqual(other.calls, [])
 
 
 class SdkLinkTests(unittest.TestCase):

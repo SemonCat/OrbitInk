@@ -1,8 +1,16 @@
 """Project descriptor: normal compiler/linker inputs, never a firmware patch."""
 import json
 import os
+import re
 import subprocess
 from pathlib import Path
+
+# X4C links Espressif's prebuilt ESP32-S3 Arduino libraries and never installs the full
+# framework-espidf package. The IDF version those libraries were built from is the -DIDF_VER define
+# the prebuilt package hands to every compile: framework-arduinoespressif32-libs/esp32s3/flags/defines.
+PREBUILT_CHIPS = {"x4c_zh_tw_custom": "esp32s3"}
+IDF_VER_RE = re.compile(r'(?:^|\s)-DIDF_VER=\\"([^"\\\s]*)\\"(?=\s|$)')
+IDF_VERSION_RE = re.compile(r"v?[0-9]+\.[0-9]+(?:\.[0-9]+)?(?:-[0-9A-Za-z.]+)*")
 
 
 def descriptor_source(head, describe, idf_version):
@@ -31,6 +39,35 @@ const char crossfade_release_head[] = "CrossFade-HEAD:{head}";
 '''
 
 
+def prebuilt_idf_version(defines_text):
+    """The single IDF_VER of a prebuilt Arduino libs `flags/defines` file. Fails closed."""
+    found = IDF_VER_RE.findall(defines_text)
+    if len(found) != 1:
+        raise ValueError(f"prebuilt flags/defines must define IDF_VER exactly once, found {len(found)}")
+    if not IDF_VERSION_RE.fullmatch(found[0]):
+        raise ValueError(f"prebuilt IDF_VER {found[0]!r} is not an ESP-IDF version")
+    return found[0]
+
+
+def package_dir(platform, name):
+    directory = platform.get_package_dir(name)
+    if not directory:
+        raise RuntimeError(f"PlatformIO package {name} is not installed for this environment")
+    return Path(directory)
+
+
+def idf_version(env, platform):
+    """IDF version string for esp_app_desc_t.idf_ver, from the SDK this env actually links."""
+    chip = PREBUILT_CHIPS.get(env["PIOENV"])
+    if chip is None:
+        # X3 rebuilds its ESP-IDF libraries from the full framework-espidf package (release_sdk).
+        return (package_dir(platform, "framework-espidf") / "version.txt").read_text().strip()
+    if env.BoardConfig().get("build.mcu") != chip:
+        raise RuntimeError(f"{env['PIOENV']} must build for {chip}")
+    defines = package_dir(platform, "framework-arduinoespressif32-libs") / chip / "flags" / "defines"
+    return prebuilt_idf_version(defines.read_text())
+
+
 def install(env):
     if env["PIOENV"] not in ("x3_zh_tw_custom", "x4c_zh_tw_custom"):
         return
@@ -41,9 +78,7 @@ def install(env):
     describe = git("describe", "--always", "--tags", "--dirty")
     if os.environ.get("CROSSFADE_RELEASE_HEAD", head) != head:
         raise RuntimeError("Root HEAD changed before descriptor compilation")
-    platform = env.PioPlatform()
-    idf = Path(platform.get_package_dir("framework-espidf"))
-    source = descriptor_source(head, describe, (idf / "version.txt").read_text().strip())
+    source = descriptor_source(head, describe, idf_version(env, env.PioPlatform()))
     directory = Path(env.subst("$BUILD_DIR")) / "project_descriptor_source"
     directory.mkdir(parents=True, exist_ok=True)
     path = directory / "project_app_descriptor.c"
