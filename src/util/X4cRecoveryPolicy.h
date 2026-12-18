@@ -49,7 +49,8 @@ class HoldDetector {
 };
 
 // esp_ota_img_states_t of the running slot. The raw values are ESP-IDF's (main.cpp static_asserts
-// them); Unknown = no otadata entry or a read error (a USB-flashed device has blank otadata).
+// them). Unknown = the read failed (no otadata entry -- e.g. a USB flash with blank otadata --, a
+// factory partition, a read error) or a value ESP-IDF does not define.
 enum class SlotState : uint8_t { Unknown, New, PendingVerify, Valid, Invalid, Aborted, Undefined };
 constexpr uint32_t OTA_IMG_NEW = 0x0;
 constexpr uint32_t OTA_IMG_PENDING_VERIFY = 0x1;
@@ -71,39 +72,66 @@ inline SlotState slotStateFrom(const bool readOk, const uint32_t raw) {
   }
 }
 
-enum class Plan : uint8_t { InstallFromSd, RestartToRollBack, NoUpdateSlot };
+// What the partition table and otadata say, read once by main.cpp before anything is shown.
+struct Slots {
+  bool runningKnown = false;        // esp_ota_get_running_partition() != nullptr
+  bool distinctUpdateSlot = false;  // a next OTA app slot exists and is not the running one
+  SlotState running = SlotState::Unknown;
+};
 
-// PENDING_VERIFY exists only under a rollback-capable bootloader, on the first boot of a new image:
-// the update slot then holds the previous, known-good image -- the rollback target. Installing
-// would erase it, so the only offer is a restart, which (with the slot still unconfirmed) makes the
-// bootloader mark this image ABORTED and boot the previous one. Every other state installs into
-// the next slot: a bootloader without rollback leaves a new image NEW and would never return to
-// the previous slot on its own.
-inline Plan planFor(const SlotState running, const bool hasUpdateSlot) {
-  if (running == SlotState::PendingVerify) return Plan::RestartToRollBack;
-  if (!hasUpdateSlot) return Plan::NoUpdateSlot;
-  return Plan::InstallFromSd;
+enum class Plan : uint8_t {
+  Install,             // VALID: a confirmed image; installing replaces the other slot
+  InstallNoRollback,   // NEW / UNDEFINED: a loader without rollback; replaces the other slot, no way back
+  RestartMayRollBack,  // PENDING_VERIFY: never write; a restart may (not will) return to the other slot
+  Refuse,              // anything not positively known: restart only, no SD access, no flash write
+};
+
+// Fail closed: only a known running slot, a distinct update slot and a recognised, healthy otadata
+// state may install. PENDING_VERIFY (first boot of an unconfirmed image under a rollback-capable
+// bootloader) never installs, because the other slot is the rollback target; it is offered a plain
+// restart and nothing is promised about that slot's contents. INVALID / ABORTED running, unreadable
+// or unrecognised state, no running slot, or no distinct update slot: no write at all.
+inline Plan planFor(const Slots& s) {
+  if (!s.runningKnown) return Plan::Refuse;
+  switch (s.running) {
+    case SlotState::PendingVerify: return Plan::RestartMayRollBack;
+    case SlotState::Valid: return s.distinctUpdateSlot ? Plan::Install : Plan::Refuse;
+    case SlotState::New:
+    case SlotState::Undefined: return s.distinctUpdateSlot ? Plan::InstallNoRollback : Plan::Refuse;
+    case SlotState::Invalid:
+    case SlotState::Aborted:
+    case SlotState::Unknown: break;
+  }
+  return Plan::Refuse;
 }
 
-// The card is mounted only for an install (no SD access at all otherwise).
-inline bool mountsCard(const Plan plan) { return plan == Plan::InstallFromSd; }
+inline bool installs(const Plan plan) { return plan == Plan::Install || plan == Plan::InstallNoRollback; }
 
-enum class Screen : uint8_t { Install, RollBack, NoUpdateSlot, NoCard };
+// The card is mounted only for an install (no SD access at all otherwise).
+inline bool mountsCard(const Plan plan) { return installs(plan); }
+
+enum class Screen : uint8_t { Install, InstallNoRollback, PendingRestart, Refused, NoCard };
 
 inline Screen screenFor(const Plan plan, const bool cardMounted) {
   switch (plan) {
-    case Plan::RestartToRollBack: return Screen::RollBack;
-    case Plan::NoUpdateSlot: return Screen::NoUpdateSlot;
-    case Plan::InstallFromSd: break;
+    case Plan::RestartMayRollBack: return Screen::PendingRestart;
+    case Plan::Refuse: return Screen::Refused;
+    case Plan::Install: return cardMounted ? Screen::Install : Screen::NoCard;
+    case Plan::InstallNoRollback: return cardMounted ? Screen::InstallNoRollback : Screen::NoCard;
   }
-  return cardMounted ? Screen::Install : Screen::NoCard;
+  return Screen::Refused;
+}
+
+// Only these two screens can open the SD picker (and so ever reach a flash write).
+inline bool screenInstalls(const Screen screen) {
+  return screen == Screen::Install || screen == Screen::InstallNoRollback;
 }
 
 enum class Action : uint8_t { None, OpenPicker, Restart };
 
 // The recovery screen's input rule. Nothing acts until every key has been seen released (the boot
 // hold, or the key that closed the picker, never doubles as a choice). Then Confirm opens the SD
-// picker only on the Install screen; on every other screen Confirm, like Back, restarts. There is
+// picker only on an install screen; on every other screen Confirm, like Back, restarts. There is
 // no other exit: no Home, no sleep, no timer.
 class Gate {
  public:
@@ -119,7 +147,7 @@ class Gate {
       if (!anyHeld) armed_ = true;
       return Action::None;  // the arming pass's own release edges are the old hold's
     }
-    if (confirmReleased) return screen_ == Screen::Install ? Action::OpenPicker : Action::Restart;
+    if (confirmReleased) return screenInstalls(screen_) ? Action::OpenPicker : Action::Restart;
     if (backReleased) return Action::Restart;
     return Action::None;
   }

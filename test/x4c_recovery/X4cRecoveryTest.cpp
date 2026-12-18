@@ -1,10 +1,13 @@
 // X4C early SD firmware recovery. The decisions are the production header main.cpp and
 // X4cRecoveryActivity call (src/util/X4cRecoveryPolicy.h); the boot wiring, which needs ESP-IDF and
 // the panel, is checked against the real sources (the same approach as test/progress_sync_retry).
+// Nothing here runs ESP-IDF, the panel or the buttons.
 #include <gtest/gtest.h>
 
 #include <fstream>
 #include <iterator>
+#include <regex>
+#include <set>
 #include <string>
 
 #include "util/X4cRecoveryPolicy.h"
@@ -32,6 +35,18 @@ std::string braced(const std::string& text, const size_t from) {
   return {};
 }
 
+size_t count(const std::string& text, const std::string& needle) {
+  size_t n = 0;
+  for (auto at = text.find(needle); at != std::string::npos; at = text.find(needle, at + 1)) ++n;
+  return n;
+}
+
+std::string erase(std::string text, const std::string& part) {
+  const auto at = part.empty() ? std::string::npos : text.find(part);
+  if (at != std::string::npos) text.erase(at, part.size());
+  return text;
+}
+
 // Holds the keys from t=0 and samples every 10 ms, as main.cpp's x4cRecoveryHeld() does.
 Verdict holdFor(const Wake wake, const uint32_t heldMs, const bool down, const bool power, uint32_t t0 = 0) {
   HoldDetector d(wake);
@@ -42,6 +57,18 @@ Verdict holdFor(const Wake wake, const uint32_t heldMs, const bool down, const b
   }
   return v;
 }
+
+Slots slots(const bool runningKnown, const bool distinct, const SlotState state) {
+  Slots s;
+  s.runningKnown = runningKnown;
+  s.distinctUpdateSlot = distinct;
+  s.running = state;
+  return s;
+}
+
+constexpr SlotState ALL_STATES[] = {SlotState::Unknown, SlotState::New,     SlotState::PendingVerify,
+                                    SlotState::Valid,   SlotState::Invalid, SlotState::Aborted,
+                                    SlotState::Undefined};
 
 // --- activation and false activation ------------------------------------------------------------
 
@@ -81,7 +108,7 @@ TEST(X4cRecoveryHold, MillisWrapAndFinalEnter) {
   EXPECT_EQ(d.feed(100 + HOLD_MS + 10, false, false), Verdict::Enter);
 }
 
-// --- OTA eligibility and first-boot failure -----------------------------------------------------
+// --- OTA eligibility: fail closed ---------------------------------------------------------------
 
 TEST(X4cRecoveryPlan, OtadataStatesMapFromIdfValues) {
   EXPECT_EQ(slotStateFrom(true, OTA_IMG_NEW), SlotState::New);
@@ -90,47 +117,76 @@ TEST(X4cRecoveryPlan, OtadataStatesMapFromIdfValues) {
   EXPECT_EQ(slotStateFrom(true, OTA_IMG_INVALID), SlotState::Invalid);
   EXPECT_EQ(slotStateFrom(true, OTA_IMG_ABORTED), SlotState::Aborted);
   EXPECT_EQ(slotStateFrom(true, OTA_IMG_UNDEFINED), SlotState::Undefined);
-  EXPECT_EQ(slotStateFrom(true, 0x77), SlotState::Unknown);
-  EXPECT_EQ(slotStateFrom(false, OTA_IMG_PENDING_VERIFY), SlotState::Unknown) << "read failed";
+  EXPECT_EQ(slotStateFrom(true, 0x77), SlotState::Unknown) << "unrecognised value";
+  EXPECT_EQ(slotStateFrom(false, OTA_IMG_VALID), SlotState::Unknown) << "read failed";
 }
 
-TEST(X4cRecoveryPlan, FirstBootOfAnUnconfirmedImageNeverErasesTheRollbackSlot) {
+TEST(X4cRecoveryPlan, OnlyAKnownRunningSlotADistinctUpdateSlotAndAHealthyStateInstall) {
+  EXPECT_EQ(planFor(slots(true, true, SlotState::Valid)), Plan::Install);
+  EXPECT_EQ(planFor(slots(true, true, SlotState::New)), Plan::InstallNoRollback);
+  EXPECT_EQ(planFor(slots(true, true, SlotState::Undefined)), Plan::InstallNoRollback);
+  // Exhaustive: everything else never installs.
+  for (const bool runningKnown : {false, true}) {
+    for (const bool distinct : {false, true}) {
+      for (const SlotState s : ALL_STATES) {
+        const Plan plan = planFor(slots(runningKnown, distinct, s));
+        const bool allowed = runningKnown && distinct &&
+                             (s == SlotState::Valid || s == SlotState::New || s == SlotState::Undefined);
+        EXPECT_EQ(installs(plan), allowed) << runningKnown << distinct << static_cast<int>(s);
+        EXPECT_EQ(mountsCard(plan), allowed) << "no SD access unless installing";
+      }
+    }
+  }
+}
+
+TEST(X4cRecoveryPlan, FailsClosedOnEveryUncertainOrUnhealthySlot) {
+  for (const SlotState s : ALL_STATES) {
+    EXPECT_EQ(planFor(slots(false, true, s)), Plan::Refuse) << "running partition null, state " << static_cast<int>(s);
+  }
+  for (const SlotState s : {SlotState::Valid, SlotState::New, SlotState::Undefined}) {
+    EXPECT_EQ(planFor(slots(true, false, s)), Plan::Refuse) << "no or same update slot, state " << static_cast<int>(s);
+  }
+  for (const SlotState s : {SlotState::Unknown, SlotState::Invalid, SlotState::Aborted}) {
+    EXPECT_EQ(planFor(slots(true, true, s)), Plan::Refuse) << "read failure/unrecognised/INVALID/ABORTED";
+  }
+  for (const bool card : {false, true}) {
+    EXPECT_EQ(screenFor(Plan::Refuse, card), Screen::Refused);
+    EXPECT_FALSE(screenInstalls(screenFor(Plan::Refuse, card)));
+  }
+}
+
+TEST(X4cRecoveryPlan, FirstBootOfAnUnconfirmedImageNeverWrites) {
   // Rollback-capable bootloader, first boot of a new image (crashing later in setup()).
-  EXPECT_EQ(planFor(SlotState::PendingVerify, true), Plan::RestartToRollBack);
-  EXPECT_EQ(planFor(SlotState::PendingVerify, false), Plan::RestartToRollBack);
-  EXPECT_FALSE(mountsCard(Plan::RestartToRollBack)) << "no SD access at all";
-  EXPECT_EQ(screenFor(Plan::RestartToRollBack, false), Screen::RollBack);
-  Gate gate(Screen::RollBack);
+  EXPECT_EQ(planFor(slots(true, true, SlotState::PendingVerify)), Plan::RestartMayRollBack);
+  EXPECT_EQ(planFor(slots(true, false, SlotState::PendingVerify)), Plan::RestartMayRollBack);
+  EXPECT_FALSE(mountsCard(Plan::RestartMayRollBack));
+  EXPECT_EQ(screenFor(Plan::RestartMayRollBack, true), Screen::PendingRestart);
+  Gate gate(Screen::PendingRestart);
   EXPECT_EQ(gate.step(false, false, false), Action::None);
   EXPECT_EQ(gate.step(false, true, false), Action::Restart) << "Confirm restarts; the picker never opens";
 }
 
-TEST(X4cRecoveryPlan, OtherStatesInstallIntoTheNextSlot) {
-  // NEW: a bootloader without rollback (it never moves NEW to PENDING_VERIFY). Valid / Undefined /
-  // Unknown: confirmed, or USB-flashed with blank otadata. Invalid/Aborted running: a last resort.
-  for (const SlotState s : {SlotState::New, SlotState::Valid, SlotState::Undefined, SlotState::Unknown,
-                            SlotState::Invalid, SlotState::Aborted}) {
-    EXPECT_EQ(planFor(s, true), Plan::InstallFromSd) << static_cast<int>(s);
-    EXPECT_EQ(planFor(s, false), Plan::NoUpdateSlot) << static_cast<int>(s);
-  }
-  EXPECT_TRUE(mountsCard(Plan::InstallFromSd));
-  EXPECT_FALSE(mountsCard(Plan::NoUpdateSlot));
-  EXPECT_EQ(screenFor(Plan::NoUpdateSlot, true), Screen::NoUpdateSlot);
+TEST(X4cRecoveryPlan, NoRollbackLoaderGetsItsOwnWarningScreen) {
+  EXPECT_EQ(screenFor(Plan::InstallNoRollback, true), Screen::InstallNoRollback);
+  EXPECT_EQ(screenFor(Plan::Install, true), Screen::Install);
+  EXPECT_EQ(screenFor(Plan::InstallNoRollback, false), Screen::NoCard);
+  EXPECT_EQ(screenFor(Plan::Install, false), Screen::NoCard);
 }
 
 // --- missing SD, cancel and the input gate ------------------------------------------------------
 
-TEST(X4cRecoveryGate, MissingCardOnlyRestarts) {
-  EXPECT_EQ(screenFor(Plan::InstallFromSd, false), Screen::NoCard);
-  EXPECT_EQ(screenFor(Plan::InstallFromSd, true), Screen::Install);
-  for (const Screen s : {Screen::NoCard, Screen::NoUpdateSlot, Screen::RollBack}) {
+TEST(X4cRecoveryGate, OnlyInstallScreensEverOpenThePicker) {
+  for (const Screen s : {Screen::Install, Screen::InstallNoRollback, Screen::PendingRestart, Screen::Refused,
+                         Screen::NoCard}) {
     Gate gate(s);
     gate.step(false, false, false);
-    EXPECT_EQ(gate.step(false, true, false), Action::Restart) << static_cast<int>(s);
+    EXPECT_EQ(gate.step(false, true, false), screenInstalls(s) ? Action::OpenPicker : Action::Restart)
+        << static_cast<int>(s);
     Gate back(s);
     back.step(false, false, false);
     EXPECT_EQ(back.step(false, false, true), Action::Restart) << static_cast<int>(s);
   }
+  EXPECT_FALSE(screenInstalls(Screen::NoCard)) << "missing SD only restarts";
 }
 
 TEST(X4cRecoveryGate, TheBootHoldNeverActsUntilEveryKeyIsReleased) {
@@ -144,7 +200,7 @@ TEST(X4cRecoveryGate, TheBootHoldNeverActsUntilEveryKeyIsReleased) {
 }
 
 TEST(X4cRecoveryGate, CancelFailureOrDeclineComesBackAndNeedsAFreshRelease) {
-  Gate gate(Screen::Install);
+  Gate gate(Screen::InstallNoRollback);
   gate.step(false, false, false);
   ASSERT_EQ(gate.step(false, true, false), Action::OpenPicker);
   // The picker closed on a Back *press* (failed image); its release must not restart the device.
@@ -159,6 +215,8 @@ TEST(X4cRecoveryGate, CancelFailureOrDeclineComesBackAndNeedsAFreshRelease) {
 
 // --- the real boot wiring -----------------------------------------------------------------------
 
+constexpr const char* HOOK = "if (x4cRecoveryHeld(gpio.getWakeupReason())) runX4cRecovery();";
+
 struct Setup {
   std::string text;
   size_t hook = std::string::npos;
@@ -168,13 +226,19 @@ Setup setupBody() {
   Setup s;
   const auto main = source("/src/main.cpp");
   s.text = braced(main, main.find("void setup() {"));
-  s.hook = s.text.find("if (x4cRecoveryHeld(gpio.getWakeupReason())) runX4cRecovery();");
+  s.hook = s.text.find(HOOK);
   return s;
 }
 
-TEST(X4cRecoveryWiring, DecidedAfterTheBatteryGateBeforeCardStoresDiagnosticsAndFonts) {
+std::string runBody() {
+  const auto main = source("/src/main.cpp");
+  return braced(main, main.find("[[noreturn]] static void runX4cRecovery()"));
+}
+
+TEST(X4cRecoveryWiring, DecidedAfterBootBasicsBeforeCardStoresDiagnosticsAndFonts) {
   const auto s = setupBody();
   ASSERT_NE(s.hook, std::string::npos);
+  EXPECT_EQ(count(s.text, "runX4cRecovery()"), 1u);
   EXPECT_NE(s.text.rfind("#if defined(ORBITINK_TARGET_X4C) && ORBITINK_TARGET_X4C", s.hook), std::string::npos);
   for (const char* before : {"HalSystem::recordBootIdentity()", "BoardConfig::holdPowerRails()",
                              "HalGPIO::WakeupReason::Timer", "gpio.begin()", "powerManager.begin()",
@@ -183,8 +247,6 @@ TEST(X4cRecoveryWiring, DecidedAfterTheBatteryGateBeforeCardStoresDiagnosticsAnd
     ASSERT_NE(at, std::string::npos) << before;
     EXPECT_LT(at, s.hook) << before;
   }
-  // Corrupt settings/state/fonts/caches or a crash-report write can no longer stop recovery: none
-  // of it has run when the decision is made.
   for (const char* after : {"halTiltSensor.begin()", "halClock.begin()", "Storage.begin()",
                             "BatteryDiagnostics::begin()", "HalSystem::checkPanic()",
                             "migrateLegacySettingsFile()", "SETTINGS.loadFromFile()", "APP_STATE.loadFromFile()",
@@ -197,29 +259,137 @@ TEST(X4cRecoveryWiring, DecidedAfterTheBatteryGateBeforeCardStoresDiagnosticsAnd
   }
 }
 
-TEST(X4cRecoveryWiring, IsolatedLoopNeverWritesSleepsSyncsLoadsOrConfirms) {
+// Corrupt settings / state / store JSON, a corrupt or truncated SD font, a bad crash dump target or
+// a broken book cache are only ever read through these entry points. None is reachable before the
+// decision or from recovery, so their contents cannot change or crash the recovery path. (A
+// source-reachability check: the readers are not executed here.)
+constexpr const char* SD_AND_STORE_READERS[] = {
+    "Storage.",     "loadFromFile",  "saveToFile",    "SETTINGS.",  "APP_STATE",     "RECENT_BOOKS",
+    "_STORE",       "sdFontSystem",  "SdCardFont",    "I18N.",      "BookOrbit",     "ProgressSync",
+    "checkPanic",   "BatteryDiagnostics", "migrateLegacySettingsFile", "UITheme::getInstance().reload",
+    "setupDisplayAndFonts(", "halClock", "pageturner"};
+
+TEST(X4cRecoveryBypass, CorruptStoresAndFontsAreNeverReadBeforeTheDecision) {
+  const auto s = setupBody();
+  ASSERT_NE(s.hook, std::string::npos);
+  const auto prefix = s.text.substr(0, s.hook);
+  // The timer branch returns into synchronizeProgressHeadlessly() and never reaches the hook.
+  const auto timer = braced(prefix, prefix.find("if (gpio.getWakeupReason() == HalGPIO::WakeupReason::Timer)"));
+  ASSERT_NE(timer.find("return;"), std::string::npos);
+  const auto interactive = erase(prefix, timer);
+  for (const char* reader : SD_AND_STORE_READERS) {
+    EXPECT_EQ(interactive.find(reader), std::string::npos) << reader << " before the recovery decision";
+  }
+  // The callees that do run first touch no card, store or font either.
+  const auto system = source("/lib/hal/HalSystem.cpp");
+  const auto gpioSrc = source("/lib/hal/HalGPIO.cpp");
+  const auto battery = source("/src/util/LowBatteryGuard.cpp");
+  const std::string callees[] = {
+      braced(system, system.find("void recordBootIdentity()")), braced(system, system.find("void begin()")),
+      braced(gpioSrc, gpioSrc.find("void HalGPIO::begin()")),
+      braced(source("/lib/hal/HalPowerManager.cpp"), source("/lib/hal/HalPowerManager.cpp").find("void HalPowerManager::begin()")),
+      battery.substr(battery.rfind("bool checkAtBoot()"), 40)};
+  for (const auto& body : callees) {
+    ASSERT_FALSE(body.empty());
+    for (const char* reader : {"Storage", "SDCard", "loadFromFile", "SETTINGS", "sdFont"}) {
+      EXPECT_EQ(body.find(reader), std::string::npos) << reader << " in\n" << body.substr(0, 80);
+    }
+  }
+  // The non-X3 guard is the permissive stub: no battery reading, so no protection either.
+  EXPECT_NE(battery.find("bool checkAtBoot() { return false; }"), std::string::npos);
+  // Settings are compiled-in defaults until loaded; constructing them reads nothing.
+  EXPECT_NE(source("/src/CrossPointSettings.h").find("CrossPointSettings() = default;"), std::string::npos);
+  EXPECT_NE(source("/src/SdCardFontSystem.cpp").find("SdCardFontSystem::SdCardFontSystem() = default;"),
+            std::string::npos);
+}
+
+TEST(X4cRecoveryBypass, CorruptStoresAndFontsAreNeverReadDuringRecovery) {
+  const auto run = runBody();
+  ASSERT_FALSE(run.empty());
+  // Storage.begin() (mount only, gated on an install plan) is the single card call in recovery.
+  EXPECT_EQ(count(run, "Storage."), 1u);
+  EXPECT_NE(run.find("x4c_recovery::mountsCard(plan) && Storage.begin()"), std::string::npos);
+  for (const char* reader : SD_AND_STORE_READERS) {
+    if (std::string(reader) == "Storage.") continue;
+    EXPECT_EQ(run.find(reader), std::string::npos) << reader << " in runX4cRecovery()";
+  }
   const auto main = source("/src/main.cpp");
-  const auto decl = main.find("[[noreturn]] static void runX4cRecovery()");
-  ASSERT_NE(decl, std::string::npos);
-  const auto run = braced(main, decl);
-  for (const char* need : {"setupDisplayAndBuiltinFonts(false)", "activityManager.lockToRecovery()",
-                           "x4c_recovery::mountsCard(plan) && Storage.begin()", "for (;;)",
-                           "esp_ota_get_state_partition(", "ButtonNavigator::setMappedInputManager("}) {
-    EXPECT_NE(run.find(need), std::string::npos) << need;
-  }
-  for (const char* never :
-       {"loadFromFile", "saveToFile", "sdFontSystem", "setupDisplayAndFonts(", "checkPanic", "BatteryDiagnostics",
-        "ProgressSync", "BookOrbit", "startDeepSleep", "enterDeepSleep", "esp_ota_mark_app", "esp_ota_set_boot",
-        "WiFi", "pageturner", "halClock", "halTiltSensor", "LowBatteryGuard::poll", "Storage.remove",
-        "openFileForWrite", "goHome", "return"}) {
-    EXPECT_EQ(run.find(never), std::string::npos) << never;
-  }
   const auto builtin = braced(main, main.find("static void setupDisplayAndBuiltinFonts("));
   ASSERT_FALSE(builtin.empty());
-  EXPECT_EQ(builtin.find("sdFontSystem"), std::string::npos);
-  EXPECT_EQ(builtin.find("Storage"), std::string::npos);
+  for (const char* reader : SD_AND_STORE_READERS) {
+    // Its comment names CrossPoint's setupDisplayAndFonts() call site; that is not a call.
+    if (std::string(reader) == "setupDisplayAndFonts(") continue;
+    EXPECT_EQ(builtin.find(reader), std::string::npos) << reader << " in setupDisplayAndBuiltinFonts()";
+  }
+  EXPECT_EQ(count(builtin, "setupDisplayAndFonts("), count(builtin, "CrossPoint 2.0.0 setupDisplayAndFonts()"));
   EXPECT_NE(braced(main, main.find("void setupDisplayAndFonts(")).find("sdFontSystem.begin(renderer)"),
             std::string::npos);
+  // Every activity recovery can show, and the flasher: card reads of the picked .bin only, built-in
+  // fonts only. (FileBrowser's one settings read is showHiddenFiles at its compiled-in default.)
+  for (const char* path : {"/src/activities/settings/X4cRecoveryActivity.cpp",
+                           "/src/activities/settings/SdFirmwareUpdateActivity.cpp",
+                           "/src/activities/home/FileBrowserActivity.cpp", "/src/activities/util/ConfirmationActivity.cpp",
+                           "/src/network/FirmwareFlasher.cpp", "/src/network/OtaBootSwitch.cpp"}) {
+    const auto text = source(path);
+    ASSERT_FALSE(text.empty()) << path;
+    for (const char* reader : {"loadFromFile", "saveToFile", "sdFontSystem", "SdCardFont", "APP_STATE",
+                               "RECENT_BOOKS.", "BookOrbit", "ProgressSync", "I18N.setLanguage"}) {
+      EXPECT_EQ(text.find(reader), std::string::npos) << reader << " in " << path;
+    }
+  }
+  EXPECT_EQ(count(source("/src/activities/home/FileBrowserActivity.cpp"), "SETTINGS."), 1u);
+}
+
+TEST(X4cRecoveryWiring, SlotFactsAreReadFailClosed) {
+  const auto run = runBody();
+  ASSERT_FALSE(run.empty());
+  for (const char* need :
+       {"slots.runningKnown = running != nullptr;",
+        "slots.distinctUpdateSlot = running && next && next != running && next->type == ESP_PARTITION_TYPE_APP &&",
+        "next->address != running->address;",
+        "const bool stateRead = running && esp_ota_get_state_partition(running, &rawState) == ESP_OK;",
+        "slots.running = x4c_recovery::slotStateFrom(stateRead, static_cast<uint32_t>(rawState));",
+        "const auto plan = x4c_recovery::planFor(slots);"}) {
+    EXPECT_NE(run.find(need), std::string::npos) << need;
+  }
+  // The flasher only ever writes the same next-update slot the plan checked, after confirmation.
+  const auto flasher = source("/src/network/FirmwareFlasher.cpp");
+  const auto flash = braced(flasher, flasher.find("Result flashFromSdPath("));
+  EXPECT_LT(flash.find("esp_ota_get_next_update_partition(nullptr)"), flash.find("esp_partition_erase_range("));
+}
+
+TEST(X4cRecoveryWiring, IsolatedLoopDrivesTheActivityStackCorrectly) {
+  const auto run = runBody();
+  ASSERT_FALSE(run.empty());
+  // Panel + render task (activityManager.begin()) and the lock exist before the first activity.
+  const auto main = source("/src/main.cpp");
+  EXPECT_NE(braced(main, main.find("static void setupDisplayAndBuiltinFonts(")).find("activityManager.begin()"),
+            std::string::npos);
+  const auto display = run.find("setupDisplayAndBuiltinFonts(false)");
+  const auto nav = run.find("ButtonNavigator::setMappedInputManager(mappedInputManager)");
+  const auto lock = run.find("activityManager.lockToRecovery()");
+  const auto first = run.find("activityManager.replaceActivity(std::make_unique<X4cRecoveryActivity>(");
+  const auto loop = run.find("for (;;)");
+  for (const auto at : {display, nav, lock, first, loop}) ASSERT_NE(at, std::string::npos);
+  EXPECT_LT(display, first);
+  EXPECT_LT(nav, first);
+  EXPECT_LT(lock, first);
+  EXPECT_LT(first, loop);
+  // Each pass: fresh input first, then exactly one manager pass (pending push/pop/replace and the
+  // render request), then a yield/delay. Nothing after the endless loop.
+  const auto body = braced(run, loop);
+  EXPECT_EQ(count(run, "activityManager.loop()"), 1u);
+  EXPECT_LT(body.find("gpio.update();"), body.find("activityManager.loop();"));
+  EXPECT_NE(body.find("delay("), std::string::npos);
+  EXPECT_NE(body.find("yield()"), std::string::npos);
+  // ActivityManager::loop(): with no reader sync pending, the screen-change gate short-circuits
+  // before ProgressSyncNetwork; the remote-frame and page-turner state are idle (never begun).
+  const auto manager = source("/src/activities/ActivityManager.cpp");
+  const auto amLoop = braced(manager, manager.find("void ActivityManager::loop()"));
+  EXPECT_NE(amLoop.find("!pendingReaderSyncPath.empty()) &&\n                         ProgressSyncNetwork::available();"),
+            std::string::npos);
+  EXPECT_NE(amLoop.find("goHome();"), std::string::npos) << "an emptied stack goes through goHome()";
+  EXPECT_NE(source("/src/MappedInputManager.h").find("uint8_t remoteActive = REMOTE_NONE;"), std::string::npos);
 }
 
 TEST(X4cRecoveryWiring, PhysicalDownNeverGpio0AndTheLateChordIsX3Only) {
@@ -239,12 +409,14 @@ TEST(X4cRecoveryWiring, PhysicalDownNeverGpio0AndTheLateChordIsX3Only) {
 TEST(X4cRecoveryWiring, RecoveryScreenCannotEscapeIntoTheNormalUi) {
   const auto activity = source("/src/activities/settings/X4cRecoveryActivity.cpp");
   ASSERT_FALSE(activity.empty());
-  EXPECT_NE(activity.find("std::make_unique<SdFirmwareUpdateActivity>(renderer, mappedInput)"), std::string::npos)
-      << "plain mode: cancel/failure/decline finish() back to the recovery screen";
+  EXPECT_NE(activity.find("if (action == Action::OpenPicker && x4c_recovery::screenInstalls(gate.screen()))"),
+            std::string::npos);
+  EXPECT_EQ(count(activity, "std::make_unique<SdFirmwareUpdateActivity>(renderer, mappedInput)"), 1u)
+      << "plain mode (not staged, not recoveryMode): cancel/failure/decline finish() back here";
   EXPECT_NE(activity.find("gate.disarm()"), std::string::npos);
   EXPECT_NE(activity.find("ESP.restart()"), std::string::npos);
   for (const char* never : {"finish()", "SETTINGS", "APP_STATE", "Storage.", "saveToFile", "goHome", "onGoHome",
-                            "recoveryMode=*/true", "mappedInput.wasReleased", "mappedInput.isPressed"}) {
+                            "recoveryMode=*/true", "StagedImage", "mappedInput.wasReleased", "mappedInput.isPressed"}) {
     EXPECT_EQ(activity.find(never), std::string::npos) << never;
   }
   EXPECT_NE(source("/src/activities/settings/X4cRecoveryActivity.h").find("bool handleHomeGesture() override { return true; }"),
@@ -258,12 +430,111 @@ TEST(X4cRecoveryWiring, RecoveryScreenCannotEscapeIntoTheNormalUi) {
   EXPECT_NE(braced(goHome, guard).find("ESP.restart()"), std::string::npos);
 }
 
+// The firmware picker and the plain SD update flow never delete, rename or write SD files.
+TEST(X4cRecoveryPicker, PickFirmwareModeHasNoDestructiveFileAction) {
+  const auto browser = source("/src/activities/home/FileBrowserActivity.cpp");
+  const auto loop = braced(browser, browser.find("void FileBrowserActivity::loop()"));
+  ASSERT_FALSE(loop.empty());
+  // A picked .bin returns its path before any other branch can run.
+  const auto pick = loop.find("if (mode == Mode::PickFirmware && !isDirectory)");
+  ASSERT_NE(pick, std::string::npos);
+  EXPECT_NE(braced(loop, pick).find("finish();\n      return;"), std::string::npos);
+  // Delete (the only removeDirFile caller) is the Books-mode long press only.
+  const auto del = loop.find("if (mode == Mode::Books && mappedInput.getHeldTime() >= GO_HOME_MS)");
+  ASSERT_NE(del, std::string::npos);
+  EXPECT_LT(pick, del);
+  const auto deleteBlock = braced(loop, del);
+  EXPECT_EQ(count(browser, "removeDirFile("), 2u) << "definition + one call";
+  EXPECT_EQ(count(deleteBlock, "removeDirFile("), 1u);
+  // Outside that block (and removeDirFile itself) nothing removes, renames or writes.
+  const auto rest = erase(erase(browser, braced(browser, browser.find("bool FileBrowserActivity::removeDirFile("))),
+                          deleteBlock);
+  for (const char* write : {"Storage.remove(", "Storage.removeDir(", "Storage.rmdir(", "Storage.rename(",
+                            "Storage.mkdir(", "openFileForWrite", "clearBookCache(", "O_WRITE"}) {
+    EXPECT_EQ(rest.find(write), std::string::npos) << write;
+  }
+  // Root Back in the picker cancels to the caller; Home only in Books mode.
+  EXPECT_NE(loop.find("} else if (mode == Mode::PickFirmware) {"), std::string::npos);
+
+  // SdFirmwareUpdateActivity: the only SD file it removes is the web-staged image, and only in
+  // staged mode (recovery uses the plain constructor, stagedMode == false).
+  auto sd = source("/src/activities/settings/SdFirmwareUpdateActivity.cpp");
+  sd = erase(sd, braced(sd, sd.find("void SdFirmwareUpdateActivity::runStagedCheck()")));
+  sd = erase(sd, braced(sd, sd.find("if (stagedMode && firmware_staging::recheckStaged(")));
+  std::set<std::string> unguarded;
+  for (auto at = sd.find("removeStaged()"); at != std::string::npos; at = sd.find("removeStaged()", at + 1)) {
+    const auto lineStart = sd.rfind('\n', at) + 1;
+    const auto line = sd.substr(lineStart, at - lineStart);
+    if (line.find("if (stagedMode)") == std::string::npos) unguarded.insert(line);
+  }
+  EXPECT_TRUE(unguarded.empty()) << *unguarded.begin();
+  EXPECT_NE(sd.find("stagedCheckPending = true;"), std::string::npos);
+  for (const char* write : {"Storage.remove", "Storage.rename", "openFileForWrite"}) {
+    EXPECT_EQ(sd.find(write), std::string::npos) << write;
+  }
+  const auto flasher = source("/src/network/FirmwareFlasher.cpp");
+  for (const char* write : {"Storage.remove", "Storage.rename", "openFileForWrite", "O_WRITE"}) {
+    EXPECT_EQ(flasher.find(write), std::string::npos) << write;
+  }
+}
+
+// --- strings and claims -------------------------------------------------------------------------
+
+TEST(X4cRecoveryText, EveryTranslatedStringExistsInEnglish) {
+  // gen_i18n.py takes its key list from english.yaml (other languages fall back to it), and
+  // recovery never calls I18N.setLanguage(), so English is what is shown.
+  const auto english = source("/lib/I18n/translations/english.yaml");
+  ASSERT_FALSE(english.empty());
+  const std::regex key(R"(tr\((STR_[A-Z0-9_]+)\))");
+  for (const char* path : {"/src/activities/settings/X4cRecoveryActivity.cpp",
+                           "/src/activities/settings/SdFirmwareUpdateActivity.cpp"}) {
+    const auto text = source(path);
+    size_t found = 0;
+    for (std::sregex_iterator it(text.begin(), text.end(), key), end; it != end; ++it, ++found) {
+      EXPECT_NE(english.find("\n" + (*it)[1].str() + ":"), std::string::npos) << (*it)[1].str() << " in " << path;
+    }
+    EXPECT_GT(found, 0u) << path;
+  }
+  EXPECT_NE(english.find("\nSTR_RECOVERY_MODE: "), std::string::npos);
+  EXPECT_NE(source("/src/activities/settings/X4cRecoveryActivity.cpp").find("tr(STR_RECOVERY_MODE)"),
+            std::string::npos);
+}
+
+TEST(X4cRecoveryText, NoPromiseOfAWayBackOrBatteryProtectionAndAnExplicitOverwriteWarning) {
+  const auto activity = source("/src/activities/settings/X4cRecoveryActivity.cpp");
+  const auto body = braced(activity, activity.find("const char* body(const Screen screen)"));
+  const auto noRollback = body.substr(body.find("case Screen::InstallNoRollback:"));
+  EXPECT_NE(noRollback.find("OVERWRITES the other firmware slot"), std::string::npos);
+  EXPECT_NE(noRollback.find("NO automatic way back"), std::string::npos);
+  const auto pending = body.substr(body.find("case Screen::PendingRestart:"));
+  EXPECT_NE(pending.find("MAY return"), std::string::npos);
+  EXPECT_NE(pending.find("only if the bootloader supports rollback and that slot holds a"), std::string::npos);
+  EXPECT_NE(pending.find("valid image"), std::string::npos);
+  const auto install = body.substr(0, body.find("case Screen::InstallNoRollback:"));
+  EXPECT_NE(install.find("overwrites the other firmware slot"), std::string::npos);
+  EXPECT_NE(install.find("back is not guaranteed"), std::string::npos);
+  EXPECT_NE(body.find("Battery is not checked"), std::string::npos);
+  for (const char* claim : {"returns to the previous", "will return", "guaranteed return", "holds the previous",
+                            "battery protect", "Battery protect"}) {
+    EXPECT_EQ(activity.find(claim), std::string::npos) << claim;
+  }
+  const auto doc = source("/docs/x4c-sd-recovery.md");
+  ASSERT_FALSE(doc.empty());
+  for (const char* claim : {"必要的低電量保護", "開啟上一版", "會回到上一版"}) {
+    EXPECT_EQ(doc.find(claim), std::string::npos) << claim;
+  }
+  EXPECT_NE(doc.find("X4C 沒有低電量保護"), std::string::npos);
+}
+
 TEST(X4cRecoveryWiring, OnlyTheCompletedNormalBootConfirmsAnImage) {
   const auto main = source("/src/main.cpp");
   const auto first = main.find("esp_ota_mark_app_valid_cancel_rollback()");
   ASSERT_NE(first, std::string::npos);
   EXPECT_EQ(main.find("esp_ota_mark_app_valid_cancel_rollback()", first + 1), std::string::npos);
   EXPECT_GT(first, main.find("void setup() {"));
+  for (const char* never : {"esp_ota_mark_app", "esp_ota_set_boot", "return"}) {
+    EXPECT_EQ(runBody().find(never), std::string::npos) << never;
+  }
   // The flasher writes the next slot and otadata only after the on-device confirmation.
   const auto sd = source("/src/activities/settings/SdFirmwareUpdateActivity.cpp");
   const auto confirmed = braced(sd, sd.find("void SdFirmwareUpdateActivity::onConfirmationResult("));

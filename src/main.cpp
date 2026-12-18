@@ -491,9 +491,10 @@ void setupDisplayAndFonts(bool seamless = false) {
 }
 
 #if defined(ORBITINK_TARGET_X4C) && ORBITINK_TARGET_X4C
-// X4C early SD firmware recovery (docs/x4c-sd-recovery.md). Decided right after the mandatory
-// low-battery gate, before the SD card, stores, diagnostics, crash dump, clock, SD fonts or any
-// write, so corrupt settings, fonts or caches that crash a normal boot cannot stop it.
+// X4C early SD firmware recovery (docs/x4c-sd-recovery.md). Decided right after
+// LowBatteryGuard::checkAtBoot() -- which is a no-op on the X4C (X3-only guard): there is NO X4C
+// low-battery protection here or in recovery -- and before the SD card, stores, diagnostics, crash
+// dump, clock, SD fonts or any write, so corrupt settings, fonts or caches cannot stop it.
 static_assert(x4c_recovery::OTA_IMG_NEW == ESP_OTA_IMG_NEW && x4c_recovery::OTA_IMG_PENDING_VERIFY ==
                   ESP_OTA_IMG_PENDING_VERIFY && x4c_recovery::OTA_IMG_VALID == ESP_OTA_IMG_VALID &&
                   x4c_recovery::OTA_IMG_INVALID == ESP_OTA_IMG_INVALID &&
@@ -533,18 +534,23 @@ static bool x4cRecoveryHeld(const HalGPIO::WakeupReason reason) {
 
 // Never returns: every exit is a restart (X4cRecoveryActivity, ActivityManager::lockToRecovery(),
 // or a completed flash). setup()'s mark-valid is never reached, so a PENDING_VERIFY image stays
-// unconfirmed. Reads otadata; mounts the card only to install; writes nothing until the user has
-// confirmed a validated image in SdFirmwareUpdateActivity.
+// unconfirmed. Reads otadata; mounts the card only when x4c_recovery::planFor() allows an install;
+// writes nothing until the user has confirmed a validated image in SdFirmwareUpdateActivity.
 [[noreturn]] static void runX4cRecovery() {
   const esp_partition_t* running = esp_ota_get_running_partition();
   const esp_partition_t* next = esp_ota_get_next_update_partition(nullptr);
   esp_ota_img_states_t rawState = ESP_OTA_IMG_UNDEFINED;
   const bool stateRead = running && esp_ota_get_state_partition(running, &rawState) == ESP_OK;
-  const auto slot = x4c_recovery::slotStateFrom(stateRead, static_cast<uint32_t>(rawState));
-  const auto plan = x4c_recovery::planFor(slot, next != nullptr && next != running);
+  x4c_recovery::Slots slots;
+  slots.runningKnown = running != nullptr;
+  slots.distinctUpdateSlot = running && next && next != running && next->type == ESP_PARTITION_TYPE_APP &&
+                             next->address != running->address;
+  slots.running = x4c_recovery::slotStateFrom(stateRead, static_cast<uint32_t>(rawState));
+  const auto plan = x4c_recovery::planFor(slots);  // fails closed: anything uncertain never writes
   const bool cardMounted = x4c_recovery::mountsCard(plan) && Storage.begin();
-  LOG_INF("MAIN", "X4C recovery: slot=%s state=%u plan=%u card=%d", running ? running->label : "?",
-          static_cast<unsigned>(slot), static_cast<unsigned>(plan), cardMounted ? 1 : 0);
+  LOG_INF("MAIN", "X4C recovery: slot=%s next=%s state=%u read=%d plan=%u card=%d", running ? running->label : "?",
+          next ? next->label : "?", static_cast<unsigned>(slots.running), stateRead ? 1 : 0,
+          static_cast<unsigned>(plan), cardMounted ? 1 : 0);
 
   setupDisplayAndBuiltinFonts(false);
   ButtonNavigator::setMappedInputManager(mappedInputManager);

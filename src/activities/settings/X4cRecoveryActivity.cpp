@@ -27,11 +27,14 @@ bool anyKeyHeld() {
 }
 
 // English only: recovery draws with the built-in fonts, which have no CJK glyphs.
+// No sentence promises a way back or a battery check: the X4C guarantees neither (the X3 low-battery
+// guard is a no-op on this build).
 const char* headline(const Screen screen) {
   switch (screen) {
     case Screen::Install: return "Install firmware from SD card";
-    case Screen::RollBack: return "Restart to return to the previous firmware";
-    case Screen::NoUpdateSlot: return "No firmware update slot";
+    case Screen::InstallNoRollback: return "WARNING: install without rollback";
+    case Screen::PendingRestart: return "Unconfirmed firmware: restart only";
+    case Screen::Refused: return "Cannot install safely";
     case Screen::NoCard: return "No SD card found";
   }
   return "";
@@ -40,14 +43,21 @@ const char* headline(const Screen screen) {
 const char* body(const Screen screen) {
   switch (screen) {
     case Screen::Install:
-      return "Release all buttons. Confirm: choose a .bin file (checked, then confirmed again before "
-             "writing). Back: restart.";
-    case Screen::RollBack:
-      return "This firmware has not finished its first start. The other slot holds the previous "
-             "firmware, so nothing is installed here. Release all buttons, then press Confirm or Back: "
-             "the device restarts and the bootloader returns to the previous firmware.";
-    case Screen::NoUpdateSlot:
-      return "Release all buttons, then press Confirm or Back to restart.";
+      return "Installing overwrites the other firmware slot (usually the previous firmware). A way "
+             "back is not guaranteed. Battery is not checked: charge first. Release all buttons. "
+             "Confirm: choose a .bin file (checked, then confirmed again before writing). Back: restart.";
+    case Screen::InstallNoRollback:
+      return "This bootloader shows no rollback support. Installing OVERWRITES the other firmware slot "
+             "and there is NO automatic way back if the new firmware fails. Battery is not checked: "
+             "charge first. Release all buttons. Confirm: choose a .bin file (checked, then confirmed "
+             "again before writing). Back: restart.";
+    case Screen::PendingRestart:
+      return "This firmware has not been confirmed yet, so nothing is installed. Restarting MAY return "
+             "to the other slot, but only if the bootloader supports rollback and that slot holds a "
+             "valid image. Release all buttons, then press Confirm or Back to restart.";
+    case Screen::Refused:
+      return "The firmware slot state could not be confirmed, so nothing will be written. Release all "
+             "buttons, then press Confirm or Back to restart.";
     case Screen::NoCard:
       return "Insert the SD card. Release all buttons, then press Confirm or Back to restart; hold "
              "DOWN again to return here.";
@@ -66,7 +76,7 @@ void X4cRecoveryActivity::onEnter() {
 void X4cRecoveryActivity::loop() {
   const Action action = gate.step(anyKeyHeld(), gpio.wasReleased(HalGPIO::BTN_CONFIRM),
                                   gpio.wasReleased(HalGPIO::BTN_BACK));
-  if (action == Action::OpenPicker) {
+  if (action == Action::OpenPicker && x4c_recovery::screenInstalls(gate.screen())) {
     // Plain mode, not SdFirmwareUpdateActivity's recoveryMode: a cancelled pick, a rejected image or
     // a declined confirmation returns to this screen; only a completed flash restarts from inside.
     startActivityForResult(std::make_unique<SdFirmwareUpdateActivity>(renderer, mappedInput),
@@ -95,10 +105,10 @@ void X4cRecoveryActivity::render(RenderLock&&) {
   const int bodyTop = top + renderer.getLineHeight(UI_12_FONT_ID) + metrics.verticalSpacing * 2;
   const Rect bodyBounds{metrics.contentSidePadding, bodyTop, pageWidth - metrics.contentSidePadding * 2,
                         pageHeight - bodyTop - metrics.buttonHintsHeight - metrics.verticalSpacing};
-  UITheme::drawCenteredWrappedText(renderer, bodyBounds, UI_10_FONT_ID, body(screen), 10, true,
+  UITheme::drawCenteredWrappedText(renderer, bodyBounds, UI_10_FONT_ID, body(screen), 14, true,
                                    EpdFontFamily::REGULAR, UITheme::TextVerticalAlignment::TOP);
 
-  const char* confirmLabel = screen == Screen::Install ? tr(STR_SELECT) : "Restart";
+  const char* confirmLabel = x4c_recovery::screenInstalls(screen) ? tr(STR_SELECT) : "Restart";
   const auto labels = mappedInput.mapLabels("Restart", confirmLabel, "", "");
   GUI.drawButtonHints(renderer, labels.btn1, labels.btn2, labels.btn3, labels.btn4);
   renderer.displayBuffer();
