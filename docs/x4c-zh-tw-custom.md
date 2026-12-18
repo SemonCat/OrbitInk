@@ -243,6 +243,12 @@ GPIO8/9 當前光 PWM 輸出，正好是 X4C 的確認/返回鍵——板卡標�
 - 尚未在任何真實 X4C 上執行；面板方向、GPIO4 用途、STAT 極性在 SDK 文件中仍標示為待確認。
 - X3 專用的低電量保護（BQ27220）不適用於 X4C；X4C 目前沒有對應的低電量強制睡眠，
   僅顯示電量。CW2017 的 80 位元組電池參數由 SDK 在不一致時寫入（SDK 的正常行為）。
+- 電池容量與電量百分比：依原廠產品說明，X4 Classic 電池為 **920 mAh**（X3 為 650 mAh）。X4C 顯示的百分比是
+  CW2017 電量計晶片自己算出的 SOC（暫存器 0x04 的整數百分比），韌體不做任何換算或縮放。釘選 SDK（`f588436`）
+  寫入的 80 位元組 BATINFO 電池參數，依 `freeink-sdk-x4c/libs/hardware/BatteryMonitor/src/BatteryMonitor.cpp`
+  的註解，是從 **X4 Pro** 原廠韌體取出、針對 X4 Pro 電芯的參數；官方 CrossPoint 2.1.0 X4C 映像與 OrbitInk
+  使用的參數位元組相同（已比對確認）。這組參數**未經證實**適用於 X4 Classic 的電芯，因此百分比的準確度
+  （尤其低電量區段）屬於未驗證項目；本專案沒有修改電池參數，也不做數值校正。
 - 讀取式閒置省電（ActivityManager 的 X3 快速輪詢）只在 X3 啟用。
 - `x4c-stable` / `x4c-nightly` 端點與 CI 尚未建立；CI 仍只建置 X3。
 

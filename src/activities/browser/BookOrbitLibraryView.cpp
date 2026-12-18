@@ -8,6 +8,7 @@
 
 #include <algorithm>
 
+#include "BookOrbitLibraryLayout.h"
 #include "components/UITheme.h"
 #include "fontIds.h"
 #include "util/CoverThumb.h"
@@ -216,21 +217,25 @@ void BookOrbitCatalogBrowserActivity::renderLibrary() {
   const int first = selectorIndex / n * n;
   const int end = std::min(static_cast<int>(itemCount()), first + n);
   const uint32_t total = localOnly ? static_cast<uint32_t>(localOrder.size()) : totalBooks;
+  // 528 px on the X3 (the design), 480 px on the X4 Classic portrait: see BookOrbitLibraryLayout.h.
+  const auto L = bookorbit_library_layout::forScreenWidth(renderer.getScreenWidth());
   text(renderer, 20, 14, "BookOrbit", 26, 300, 1, true);
   const auto& metrics = UITheme::getInstance().getMetrics();
-  GUI.drawBatteryRight(renderer, Rect{508 - metrics.batteryWidth, 16, metrics.batteryWidth, metrics.batteryHeight}, true);
-  text(renderer, 20, 51, localOnly ? tr(STR_BO_LOCAL) : tr(STR_BO_MY_LIBRARY), 39, 360, 1, true);
+  // Icon's right edge at the content edge; drawBatteryRight puts the percentage to its left.
+  GUI.drawBatteryRight(renderer, Rect{L.right - metrics.batteryWidth, 16, metrics.batteryWidth, metrics.batteryHeight},
+                       true);
+  text(renderer, 20, 51, localOnly ? tr(STR_BO_LOCAL) : tr(STR_BO_MY_LIBRARY), 39, L.headingWidth, 1, true);
   char count[32];
   snprintf(count, sizeof(count), tr(STR_BO_BOOK_COUNT), total);
-  text(renderer, 400, 66, count, 24, 108);
+  text(renderer, L.countX, 66, count, 24, L.countWidth);
   int activeTab = 0;
   for (int i = 0; i < 4; ++i) if (currentQuery.readStatus == TABS[i]) activeTab = i;
   for (int i = 0; i < 4; ++i) {
-    const int x = 20 + i * 124;
+    const int x = 20 + i * L.tabPitch;
     const bool active = !localOnly && i == activeTab;
-    if (active) renderer.fillRect(x, 107, 112, 38);
-    if (browseFocus == i) outline(renderer, x - 3, 103, 118, 46, 2);
-    text(renderer, x + 12, 114, tabLabel(i), 22, 100, 1, true, !active);
+    if (active) renderer.fillRect(x, 107, L.tabWidth, 38);
+    if (browseFocus == i) outline(renderer, x - 3, 103, L.tabWidth + 6, 46, 2);
+    text(renderer, x + 12, 114, tabLabel(i), 22, L.tabTextWidth, 1, true, !active);
   }
   const char* sort = tr(STR_BO_TITLE);
   const StrId sorts[] = {StrId::STR_BO_TITLE, StrId::STR_BO_AUTHOR, StrId::STR_BO_SERIES,
@@ -246,10 +251,11 @@ void BookOrbitCatalogBrowserActivity::renderLibrary() {
   if (!currentQuery.searchText.empty() || !currentQuery.authorId.empty() || !currentQuery.seriesId.empty() ||
       !currentQuery.libraryId.empty() || !currentQuery.collectionId.empty() || !currentQuery.smartScopeId.empty())
     scope = location;
-  text(renderer, 20, 161, scope, 20, 300);
-  text(renderer, 330, 161, (view == View::Covers ? tr(STR_BO_COVER_RAIL) : tr(STR_BO_TITLE_RAIL)), 20, 178);
-  if (browseFocus == 4) outline(renderer, 16, 154, 496, 35, 2);
-  renderer.drawLine(20, 193, 508, 193);
+  text(renderer, 20, 161, scope, 20, L.scopeWidth);
+  text(renderer, L.railX, 161, (view == View::Covers ? tr(STR_BO_COVER_RAIL) : tr(STR_BO_TITLE_RAIL)), 20,
+       L.railWidth);
+  if (browseFocus == 4) outline(renderer, 16, 154, L.railOutlineWidth, 35, 2);
+  renderer.drawLine(20, 193, L.right, 193);
 
   for (int i = first; i < end; ++i) {
     CatalogClient::BookSummary book;
@@ -282,40 +288,42 @@ void BookOrbitCatalogBrowserActivity::renderLibrary() {
                                     : fromSnapshot ? tr(STR_BO_CATALOG_ONLY) : tr(STR_BO_ONLINE);
     if (reading) {
       const int y = 215 + slot * 220;
-      outline(renderer, 20, y, 488, 203, selected ? 4 : 1);
+      outline(renderer, 20, y, L.cardWidth, 203, selected ? 4 : 1);
       if (marked) renderer.fillRect(26, y + 6, 12, 12);
       renderCover(book, localThumb, 34, y + 16, 112, 166);
-      text(renderer, 166, y + 14, book.title, 28, 326, 2, true, true, 32);
-      text(renderer, 166, y + 80, book.authors, 22, 326);
-      text(renderer, 166, y + 115, availability, 20, 326);
-      renderer.drawRect(166, y + 151, 309, 8);
+      text(renderer, 166, y + 14, book.title, 28, L.cardTextWidth, 2, true, true, 32);
+      text(renderer, 166, y + 80, book.authors, 22, L.cardTextWidth);
+      text(renderer, 166, y + 115, availability, 20, L.cardTextWidth);
+      renderer.drawRect(166, y + 151, L.barWidth, 8);
       if (book.progressPercent > 0)
-        renderer.fillRect(167, y + 152, static_cast<int>(307 * std::min(100.0f, book.progressPercent) / 100), 6);
-      text(renderer, 166, y + 169, status, 20, 326);
+        renderer.fillRect(167, y + 152,
+                          static_cast<int>((L.barWidth - 2) * std::min(100.0f, book.progressPercent) / 100), 6);
+      text(renderer, 166, y + 169, status, 20, L.cardTextWidth);
     } else if (view == View::Titles) {
       const int y = 201 + slot * 80;
-      if (selected) outline(renderer, 20, y, 488, 78, 3);
-      else renderer.drawLine(20, y + 78, 508, y + 78);
+      if (selected) outline(renderer, 20, y, L.rowWidth, 78, 3);
+      else renderer.drawLine(20, y + 78, L.right, y + 78);
       renderCover(book, localThumb, 29, y + 6, 44, 65);
-      text(renderer, 86, y + 3, book.title, 23, 410, 2, true, true, 27);
-      text(renderer, 86, y + 56, book.authors, 17, 210);
-      text(renderer, 310, y + 56, std::string(shortAvailability) + (status.empty() ? "" : " / " + status), 17, 188);
+      text(renderer, 86, y + 3, book.title, 23, L.rowTitleWidth, 2, true, true, 27);
+      text(renderer, 86, y + 56, book.authors, 17, L.rowAuthorWidth);
+      text(renderer, L.rowStatusX, y + 56, std::string(shortAvailability) + (status.empty() ? "" : " / " + status), 17,
+           L.rowStatusWidth);
       if (marked) renderer.fillRect(22, y + 2, 10, 10);
     } else {
-      const int x = 20 + (slot % 2) * 250, y = 205 + (slot / 2) * 168;
-      if (selected) outline(renderer, x, y, 238, 157, 4);
+      const int x = 20 + (slot % 2) * L.gridPitch, y = 205 + (slot / 2) * 168;
+      if (selected) outline(renderer, x, y, L.gridCellWidth, 157, 4);
       renderCover(book, localThumb, x + 10, y + 9, 85, 135);
-      text(renderer, x + 105, y + 12, book.title, 22, 127, 3, true, true, 27);
+      text(renderer, x + 105, y + 12, book.title, 22, L.gridTextWidth, 3, true, true, 27);
       // Keep availability in the metadata column, clear of the closed focus border.
-      text(renderer, x + 105, y + 96, book.authors, 17, 127);
-      text(renderer, x + 105, y + 115, shortAvailability, 14, 127);
+      text(renderer, x + 105, y + 96, book.authors, 17, L.gridTextWidth);
+      text(renderer, x + 105, y + 115, shortAvailability, 14, L.gridTextWidth);
       if (marked) renderer.fillRect(x + 6, y + 6, 12, 12);
-      text(renderer, x + 105, y + 137, status, 16, 127);
+      text(renderer, x + 105, y + 137, status, 16, L.gridTextWidth);
     }
   }
   if (itemCount() == 0) {
-    text(renderer, 40, 330, (localOnly ? tr(STR_BO_NO_DOWNLOADS) : tr(STR_BO_NO_MATCH)), 32, 448, 2);
-    text(renderer, 40, 415, tr(STR_BO_CHANGE_FILTER), 24, 448, 2);
+    text(renderer, 40, 330, (localOnly ? tr(STR_BO_NO_DOWNLOADS) : tr(STR_BO_NO_MATCH)), 32, L.emptyWidth, 2);
+    text(renderer, 40, 415, tr(STR_BO_CHANGE_FILTER), 24, L.emptyWidth, 2);
   }
   std::string notice = offline ? tr(STR_BO_OFFLINE) : listNotice;
   if (offline && fromSnapshot && !localOnly) {
@@ -328,13 +336,13 @@ void BookOrbitCatalogBrowserActivity::renderLibrary() {
     snprintf(count, sizeof(count), tr(STR_BO_LOCAL_COUNT), localBookCount);
     notice = count;
   }
-  text(renderer, 20, 701, notice, 18, 285);
+  text(renderer, 20, 701, notice, 18, L.noticeWidth);
   const int offset = currentPage * CatalogClient::PAGE_SIZE;
   const std::string range = (itemCount() ? std::to_string(offset + first + 1) + "-" + std::to_string(offset + end) : "0") +
                             " / " + std::to_string(total);
-  text(renderer, 345, 701, range, 18, 163);
-  renderer.drawLine(20, 721, 508, 721);
-  text(renderer, 20, 738, (browseFocus >= 0 ? tr(STR_BO_FOCUS_HINT) : tr(STR_BO_BROWSE_HINT)), 20, 488);
-  text(renderer, 20, 770, tr(STR_BO_PAGE_FOCUS_HINT), 16, 488);
+  text(renderer, L.rangeX, 701, range, 18, L.rangeWidth);
+  renderer.drawLine(20, 721, L.right, 721);
+  text(renderer, 20, 738, (browseFocus >= 0 ? tr(STR_BO_FOCUS_HINT) : tr(STR_BO_BROWSE_HINT)), 20, L.hintWidth);
+  text(renderer, 20, 770, tr(STR_BO_PAGE_FOCUS_HINT), 16, L.hintWidth);
   renderer.displayBuffer();
 }
