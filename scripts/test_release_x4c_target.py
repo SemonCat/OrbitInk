@@ -13,8 +13,10 @@ import re
 import struct
 import subprocess
 import sys
+import tempfile
 import unittest
 from pathlib import Path
+from unittest.mock import patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import release_x4c_zh_tw as rel  # noqa: E402
@@ -235,6 +237,139 @@ class ImageChecks(unittest.TestCase):
                     good + "40000050 T verifyRollbackLater\n"):
             with self.assertRaises(ReleaseError):
                 rel.verify_symbols(bad)
+
+
+class BuildFailureDiagnostics(unittest.TestCase):
+    """A failed guarded build reports its first real error and a short tail, bounded and inert."""
+
+    NOISE = [f"Compiling .pio/build/x4c_zh_tw_custom/lib0{i}/x{i}.cpp.o" for i in range(60)]
+
+    def lines(self, summary):
+        return summary.splitlines()
+
+    def test_first_compiler_error_with_context_not_the_later_scons_line(self):
+        log = "\n".join(self.NOISE + [
+            "In file included from src/main.cpp:4:",
+            "lib/EpdFont/EpdFont.h:12:10: fatal error: freetype/ft2build.h: No such file or directory",
+            "compilation terminated.",
+            "*** [.pio/build/x4c_zh_tw_custom/src/main.cpp.o] Error 1",
+            "========================= [FAILED] Took 68.21 seconds ========================="])
+        summary = rel.build_failure_summary(log)
+        self.assertIn("first error at log line 62 of 65:", summary)
+        self.assertIn("  | lib/EpdFont/EpdFont.h:12:10: fatal error: freetype/ft2build.h", summary)
+        self.assertIn("  | In file included from src/main.cpp:4:", summary)  # context before
+        self.assertIn("[FAILED] Took 68.21 seconds", summary)
+        self.assertNotIn("last ", summary)  # the tail is already inside the context: no repeats
+        self.assertEqual(summary.count("fatal error"), 1)
+
+    def test_platformio_linker_and_extra_script_failures_are_recognized(self):
+        cases = {
+            "Error: Unknown board ID 'esp32-s3-devkitc1-n16r8'": "Unknown board ID",
+            "UnknownPackageError: Could not find the package with 'toolchain-xtensa-esp-elf' requirements":
+                "UnknownPackageError",
+            "/x/ld: firmware.elf: undefined reference to `verifyRollbackLater'": "undefined reference",
+            "/x/ld: region `iram0_0_seg' overflowed by 12 bytes": "overflowed",
+            "Traceback (most recent call last):": "Traceback",
+            "[x4c-upload-guard] REFUSED: upload for [env:x4c_zh_tw_custom].": "REFUSED",
+            "src/a.cpp:3:7: error: 'foo' was not declared in this scope": "'foo' was not declared",
+        }
+        for line, expected in cases.items():
+            with self.subTest(line):
+                summary = rel.build_failure_summary("\n".join(self.NOISE + [line, "after"]))
+                first = self.lines(summary)[1]
+                self.assertTrue(first.startswith("  | "), summary)
+                self.assertIn(f"first error at log line 61 of 62:", summary)
+                self.assertIn(expected, summary)
+
+    def test_unrecognized_failure_still_shows_a_bounded_tail(self):
+        summary = rel.build_failure_summary("\n".join(self.NOISE))
+        lines = self.lines(summary)
+        self.assertEqual(lines[0], "no compiler/PlatformIO error line recognized in 60 log lines")
+        self.assertEqual(lines[1], f"last {rel.DIAG_TAIL} log lines:")
+        self.assertEqual(lines[2:], ["  | " + line for line in self.NOISE[-rel.DIAG_TAIL:]])
+        self.assertEqual(rel.build_failure_summary(""), "no compiler/PlatformIO error line recognized in 0 log lines")
+
+    def test_output_is_bounded_and_cannot_issue_workflow_commands_or_leak_keys(self):
+        hostile = [
+            "::add-mask::x", "::set-output name=build::1", "::stop-commands::token", "##[error]fake",
+            "\x1b[31msrc/a.cpp:1:1: error: red\x1b[0m", "carriage\rreturn ::warning::x", "bell\x07 and\x00nul",
+            "token ghp_" + "A" * 36, "-----BEGIN EC PRIVATE KEY-----", "x" * 5000,
+        ]
+        log = "\n".join(hostile + ["y" * 5000] * 500)
+        summary = rel.build_failure_summary(log)
+        self.assertLessEqual(len(summary), rel.DIAG_TOTAL_CHARS + 200)
+        self.assertLessEqual(len(self.lines(summary)), 2 + rel.DIAG_BEFORE + rel.DIAG_AFTER + 1 + rel.DIAG_TAIL + 1)
+        for line in self.lines(summary):
+            self.assertTrue(line.startswith(("  | ", "first error", "last ", "no compiler")), line)
+            self.assertLessEqual(len(line), len(rel.DIAG_PREFIX) + rel.DIAG_LINE_CHARS)
+            self.assertTrue(line.isprintable(), repr(line))
+        self.assertIn("  | src/a.cpp:1:1: error: red", summary)  # ANSI colour removed before matching
+        for secret in ("PRIVATE KEY", "ghp_AAAA", "##["):
+            self.assertNotIn(secret, summary)
+        self.assertIn("[redacted]", summary)
+
+    def test_legacy_workflow_commands_are_neutralized_anywhere_in_a_line(self):
+        log = "\n".join(self.NOISE + [
+            "src/a.cpp:1:1: error: see ##[error]fake and ###[group]x",
+            "note: \x1b[0m#\x1b[0m#[set-output name=a]b",  # becomes "##[" only after ANSI cleanup
+            "tail ##[endgroup]"])
+        summary = rel.build_failure_summary(log)
+        self.assertNotIn("##[", summary)
+        self.assertIn("see # #[error]fake", summary)
+        self.assertIn("# #[set-output", summary)
+
+    def test_private_key_blocks_are_masked_before_the_excerpt_is_chosen(self):
+        body = [f"PLACEHOLDERKEYBODY{i:02d}" for i in range(30)]
+        header, footer = "-----BEGIN EC PRIVATE KEY-----", "-----END EC PRIVATE KEY-----"
+        cases = {
+            # The key starts long before the context window; its body lines fall inside the window.
+            "complete block before the error": self.NOISE + [header, *body, footer, "after footer",
+                                                             "src/a.cpp:1:1: error: boom"],
+            "block inside the tail": self.NOISE + ["src/a.cpp:1:1: error: boom", header, *body, footer],
+            "missing footer": self.NOISE + ["src/a.cpp:1:1: error: boom", *self.NOISE, header, *body],
+            "single line with prefix": self.NOISE + [f"echo {header}PLACEHOLDERKEYBODYXX{footer} done",
+                                                     "src/a.cpp:1:1: error: boom"],
+            "ANSI and NUL in the header": self.NOISE + ["\x1b[0m-----BEGIN\x00PRIVATE KEY-----", *body,
+                                                        "-----END PRIVATE KEY-----", "src/a.cpp:1:1: error: boom"],
+        }
+        for name, lines in cases.items():
+            with self.subTest(name):
+                summary = rel.build_failure_summary("\n".join(lines))
+                self.assertNotIn("PLACEHOLDERKEYBODY", summary)
+                self.assertNotIn("PRIVATE KEY-----", summary)
+                self.assertIn("[redacted private key]", summary)
+        self.assertIn("  | echo [redacted private key] done",
+                      rel.build_failure_summary("\n".join(cases["single line with prefix"])))
+        summary = rel.build_failure_summary("\n".join(cases["complete block before the error"]))
+        self.assertIn("  | after footer", summary)
+        self.assertIn("first error at log line", summary)
+        # Without a footer everything after the header stays masked, even a later error line.
+        masked = rel.mask_private_keys(["ok", "", header, "x: error: hidden", "", "y"])
+        self.assertEqual(masked, ["ok", "", *["[redacted private key]"] * 4])
+        self.assertEqual(rel.mask_private_keys(["a", header, "b", footer, "", "c"]),
+                         ["a", "[redacted private key]", "[redacted private key]", "[redacted private key]", "", "c"])
+
+    def test_failed_build_raises_with_the_excerpt_and_keeps_the_full_log(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            temp = Path(temporary)
+            pio = temp / "pio"
+            pio.write_text("#!/bin/sh\necho 'Compiling x.o'\n"
+                           "echo 'src/main.cpp:9:1: error: expected unqualified-id before return'\n"
+                           "echo '*** [x.o] Error 1'\nexit 1\n")
+            pio.chmod(0o755)
+            log = temp / "build.log"
+            snap = {"head": HEAD}
+            with patch.object(rel, "snapshot", return_value=snap), \
+                    self.assertRaises(ReleaseError) as failure:
+                rel.build(str(pio), temp, snap, log)
+            message = str(failure.exception)
+            self.assertTrue(message.startswith(f"pio run failed (exit 1); full log: {log}\n"))
+            self.assertIn("  | src/main.cpp:9:1: error: expected unqualified-id", message)
+            self.assertIn("Error 1", log.read_text())
+            # A changed tree still wins over a build failure (no diagnostics for an untrusted build).
+            with patch.object(rel, "snapshot", return_value={"head": "b" * 40}), \
+                    self.assertRaisesRegex(ReleaseError, "changed during the build"):
+                rel.build(str(pio), temp, snap, log)
 
 
 class UploadGuard(unittest.TestCase):
