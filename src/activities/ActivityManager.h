@@ -96,6 +96,11 @@ class ActivityManager {
   // main.cpp's loop() on the same task -- no cross-task access, so a plain bool is enough.
   bool idleTimerResetRequested = false;
 
+#if defined(ORBITINK_TARGET_X4C) && ORBITINK_TARGET_X4C
+  // See lockToRecovery().
+  bool recoveryLocked = false;
+#endif
+
  public:
   explicit ActivityManager(GfxRenderer& renderer, MappedInputManager& mappedInput)
       : renderer(renderer), mappedInput(mappedInput), renderingMutex(xSemaphoreCreateMutex()) {
@@ -106,6 +111,13 @@ class ActivityManager {
 
   void begin();
   void loop();
+
+#if defined(ORBITINK_TARGET_X4C) && ORBITINK_TARGET_X4C
+  // X4C early SD recovery (main.cpp runX4cRecovery()): Home and everything behind it (stores,
+  // covers, sync) never load. An emptied stack or a Home gesture -- the only routes there -- restarts
+  // the device instead. Never cleared: recovery only ends in a restart.
+  void lockToRecovery() { recoveryLocked = true; }
+#endif
 
   // Will replace currentActivity and drop all activities on stack
   void replaceActivity(std::unique_ptr<Activity>&& newActivity);

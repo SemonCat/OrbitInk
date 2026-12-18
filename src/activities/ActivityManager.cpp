@@ -355,6 +355,14 @@ void ActivityManager::goToFullScreenMessage(std::string message, EpdFontFamily::
 }
 
 void ActivityManager::goHome(HomeMenuItem initialMenuItem) {
+#if defined(ORBITINK_TARGET_X4C) && ORBITINK_TARGET_X4C
+  if (recoveryLocked) {
+    LOG_INF("ACT", "Recovery: no Home, restarting");
+    delay(50);
+    ESP.restart();
+    return;
+  }
+#endif
   syncOnReaderExit = isReaderActivity();
   if (initialMenuItem == HomeMenuItem::NONE && currentActivity) {
     const auto& activityName = currentActivity->name;

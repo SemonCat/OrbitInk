@@ -43,6 +43,7 @@
 #include "activities/ActivityManager.h"
 #include "activities/settings/BookOrbitSetupGuideActivity.h"
 #include "activities/settings/SdFirmwareUpdateActivity.h"
+#include "activities/settings/X4cRecoveryActivity.h"
 #include "components/UITheme.h"
 #include "fontIds.h"
 #include "images/LoadingIcon.h"
@@ -435,7 +436,8 @@ static void returnToSleep(const ProgressSyncReceipt::Trigger trigger) {
   powerManager.startDeepSleep(gpio, nextSyncDelayMicros);
 }
 
-void setupDisplayAndFonts(bool seamless = false) {
+// Panel, render task and the built-in fonts only: no SD access (X4C recovery uses exactly this).
+static void setupDisplayAndBuiltinFonts(const bool seamless) {
 #if defined(ORBITINK_TARGET_X4C) && ORBITINK_TARGET_X4C
   // X4C panel auto-detect (SSD1677 / UC8179 / UC8279 on the same pinout): the SDK's half-duplex VER
   // probe picks the driver; it must run before display.begin() selects and initializes one. Same
@@ -477,13 +479,91 @@ void setupDisplayAndFonts(bool seamless = false) {
   renderer.insertFont(UI_12_FONT_ID, ui12FontFamily);
   renderer.insertFont(SMALL_FONT_ID, smallFontFamily);
   renderer.insertFont(MASTHEAD_FONT_ID, mastheadFontFamily);
-
-  // Discover and load SD card fonts
   PERF_MARK("boot.builtin_fonts");
+}
+
+void setupDisplayAndFonts(bool seamless = false) {
+  setupDisplayAndBuiltinFonts(seamless);
+  // Discover and load SD card fonts
   sdFontSystem.begin(renderer);
 
   LOG_DBG("MAIN", "Fonts setup");
 }
+
+#if defined(ORBITINK_TARGET_X4C) && ORBITINK_TARGET_X4C
+// X4C early SD firmware recovery (docs/x4c-sd-recovery.md). Decided right after the mandatory
+// low-battery gate, before the SD card, stores, diagnostics, crash dump, clock, SD fonts or any
+// write, so corrupt settings, fonts or caches that crash a normal boot cannot stop it.
+static_assert(x4c_recovery::OTA_IMG_NEW == ESP_OTA_IMG_NEW && x4c_recovery::OTA_IMG_PENDING_VERIFY ==
+                  ESP_OTA_IMG_PENDING_VERIFY && x4c_recovery::OTA_IMG_VALID == ESP_OTA_IMG_VALID &&
+                  x4c_recovery::OTA_IMG_INVALID == ESP_OTA_IMG_INVALID &&
+                  x4c_recovery::OTA_IMG_ABORTED == ESP_OTA_IMG_ABORTED &&
+                  x4c_recovery::OTA_IMG_UNDEFINED == ESP_OTA_IMG_UNDEFINED,
+              "x4c_recovery slot states mirror esp_ota_img_states_t");
+
+static x4c_recovery::Wake recoveryWake(const HalGPIO::WakeupReason reason) {
+  switch (reason) {
+    case HalGPIO::WakeupReason::PowerButton: return x4c_recovery::Wake::PowerButton;
+    case HalGPIO::WakeupReason::AfterUSBPower: return x4c_recovery::Wake::UsbPower;
+    case HalGPIO::WakeupReason::AfterFlash: return x4c_recovery::Wake::AfterFlash;
+    case HalGPIO::WakeupReason::Timer: return x4c_recovery::Wake::Timer;
+    case HalGPIO::WakeupReason::Other: break;
+  }
+  return x4c_recovery::Wake::Reset;
+}
+
+// Physical DOWN (GPIO7), plus POWER on a deep-sleep button wake, held for HOLD_MS. Read-only; a
+// normal boot pays the ~30 ms debounce settle and one sample.
+static bool x4cRecoveryHeld(const HalGPIO::WakeupReason reason) {
+  x4c_recovery::HoldDetector detector(recoveryWake(reason));
+  for (int i = 0; i < 3; ++i) {  // commit InputManager's 5 ms debounce from its zero state
+    gpio.update();
+    delay(10);
+  }
+  for (;;) {
+    gpio.update();
+    const auto verdict =
+        detector.feed(millis(), gpio.isPressed(HalGPIO::BTN_DOWN), gpio.isPressed(HalGPIO::BTN_POWER));
+    if (verdict != x4c_recovery::HoldDetector::Verdict::Pending) {
+      return verdict == x4c_recovery::HoldDetector::Verdict::Enter;
+    }
+    delay(10);
+  }
+}
+
+// Never returns: every exit is a restart (X4cRecoveryActivity, ActivityManager::lockToRecovery(),
+// or a completed flash). setup()'s mark-valid is never reached, so a PENDING_VERIFY image stays
+// unconfirmed. Reads otadata; mounts the card only to install; writes nothing until the user has
+// confirmed a validated image in SdFirmwareUpdateActivity.
+[[noreturn]] static void runX4cRecovery() {
+  const esp_partition_t* running = esp_ota_get_running_partition();
+  const esp_partition_t* next = esp_ota_get_next_update_partition(nullptr);
+  esp_ota_img_states_t rawState = ESP_OTA_IMG_UNDEFINED;
+  const bool stateRead = running && esp_ota_get_state_partition(running, &rawState) == ESP_OK;
+  const auto slot = x4c_recovery::slotStateFrom(stateRead, static_cast<uint32_t>(rawState));
+  const auto plan = x4c_recovery::planFor(slot, next != nullptr && next != running);
+  const bool cardMounted = x4c_recovery::mountsCard(plan) && Storage.begin();
+  LOG_INF("MAIN", "X4C recovery: slot=%s state=%u plan=%u card=%d", running ? running->label : "?",
+          static_cast<unsigned>(slot), static_cast<unsigned>(plan), cardMounted ? 1 : 0);
+
+  setupDisplayAndBuiltinFonts(false);
+  ButtonNavigator::setMappedInputManager(mappedInputManager);
+  activityManager.lockToRecovery();
+  activityManager.replaceActivity(std::make_unique<X4cRecoveryActivity>(
+      renderer, mappedInputManager, x4c_recovery::screenFor(plan, cardMounted)));
+  // Recovery's own loop: input, the activity stack and a short delay -- none of loop()'s battery
+  // diagnostics, auto-sleep, sleep chord, screenshots, page turner, tilt or sync.
+  for (;;) {
+    gpio.update();
+    activityManager.loop();
+    if (activityManager.skipLoopDelay()) {
+      yield();
+    } else {
+      delay(20);
+    }
+  }
+}
+#endif
 
 // A missing file is configuration (nothing saved yet, or deliberately removed); a file that exists
 // but cannot be read on this wake is a card failure that must not be mistaken for configuration.
@@ -591,6 +671,9 @@ void setup() {
     LOG_INF("MAIN", "Critical battery: back to sleep before boot work");
     powerManager.startDeepSleep(gpio, 0);
   }
+#if defined(ORBITINK_TARGET_X4C) && ORBITINK_TARGET_X4C
+  if (x4cRecoveryHeld(gpio.getWakeupReason())) runX4cRecovery();
+#endif
   halTiltSensor.begin();
   halClock.begin();
   PERF_MARK("boot.hw");
@@ -691,12 +774,11 @@ void setup() {
       gpio.update();
       delay(10);
     }
-    // X4C maps BTN_UP to GPIO0, an ESP32-S3 boot strap: holding it through reset enters the ROM
-    // download mode, so the recovery chord uses the non-strap Down side key (GPIO7) there.
-    constexpr uint8_t recoveryButton = device_target::X4C ? HalGPIO::BTN_DOWN : HalGPIO::BTN_UP;
-    if (gpio.isPressed(recoveryButton)) {
+    // X4C: recovery was decided before the SD card and stores (x4cRecoveryHeld()); its BTN_UP is
+    // GPIO0, the ESP32-S3 download-mode strap, and is never a recovery key. This chord is X3 only.
+    if (!device_target::X4C && gpio.isPressed(HalGPIO::BTN_UP)) {
       recoveryFirmwareMode = true;
-      LOG_INF("MAIN", "Recovery firmware mode (%s + POWER held at boot)", device_target::X4C ? "DOWN" : "UP");
+      LOG_INF("MAIN", "Recovery firmware mode (UP + POWER held at boot)");
     } else if (gpio.isPressed(HalGPIO::BTN_BACK)) {
       safeHomeMode = true;
       LOG_INF("MAIN", "Safe Home mode (BACK + POWER held at boot)");
