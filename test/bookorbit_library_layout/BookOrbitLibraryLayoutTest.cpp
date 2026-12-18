@@ -28,6 +28,39 @@ std::string braced(const std::string& text, const size_t from) {
   return {};
 }
 
+// `code` with every // line comment removed (up to, not including, its newline). String and
+// character literals are kept whole, so a "//" inside one is not taken for a comment.
+std::string withoutLineComments(const std::string& code) {
+  std::string out;
+  out.reserve(code.size());
+  char quote = 0;  // '"' or '\'' while inside a literal
+  for (size_t i = 0; i < code.size(); ++i) {
+    const char c = code[i];
+    if (quote) {
+      out += c;
+      if (c == '\\' && i + 1 < code.size()) {
+        out += code[++i];
+      } else if (c == quote) {
+        quote = 0;
+      }
+    } else if (c == '"' || c == '\'') {
+      quote = c;
+      out += c;
+    } else if (c == '/' && i + 1 < code.size() && code[i + 1] == '/') {
+      while (i + 1 < code.size() && code[i + 1] != '\n') ++i;
+    } else {
+      out += c;
+    }
+  }
+  return out;
+}
+
+TEST(BookOrbitLibraryLayout, LineCommentStripperKeepsCodeAndLiterals) {
+  EXPECT_EQ(withoutLineComments("a = 528;  // X3 528 px\nb = 1;"), "a = 528;  \nb = 1;");
+  EXPECT_EQ(withoutLineComments("s = \"http://x\"; // 480\n"), "s = \"http://x\"; \n");
+  EXPECT_EQ(withoutLineComments("c = '/'; d = \"\\\"//\"; // gone"), "c = '/'; d = \"\\\"//\"; ");
+}
+
 // The X3 portrait (528 x 792). Simulator geometry checks read these exact values.
 TEST(BookOrbitLibraryLayout, X3Values) {
   const Layout l = forScreenWidth(528);
@@ -165,9 +198,10 @@ TEST(BookOrbitLibraryLayout, RenderLibraryDrawsFromTheScreenWidth) {
   ASSERT_FALSE(render.empty());
   EXPECT_NE(render.find("bookorbit_library_layout::forScreenWidth(renderer.getScreenWidth())"), std::string::npos);
   EXPECT_NE(render.find("Rect{L.right - metrics.batteryWidth, LY::BATTERY_Y"), std::string::npos);
-  // No width-specific edge is left in the draw code.
+  // No width-specific edge is left in the draw code (comments may name the two widths).
+  const auto renderCode = withoutLineComments(render);
   for (const char* fixed : {"508", "488", "460", "440", "528", "480", ", 238", ", 214", " * 124", " * 250"}) {
-    EXPECT_EQ(render.find(fixed), std::string::npos) << fixed;
+    EXPECT_EQ(renderCode.find(fixed), std::string::npos) << fixed;
   }
   // Cover validity comes from the visible-page memo, never a per-redraw file validation.
   EXPECT_NE(render.find("catalogCoverLocked("), std::string::npos);
