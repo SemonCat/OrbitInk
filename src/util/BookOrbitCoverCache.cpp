@@ -21,6 +21,10 @@ bool numericId(const std::string& id) {
   return !id.empty() && id.size() <= 20 && id.find_first_not_of("0123456789") == std::string::npos;
 }
 
+std::string directoryFor(const BookOrbitOwnerId& owner) {
+  return "/.crosspoint/bookorbit/lib_" + BookOrbitLibrary::ownerKey(owner, bookOrbitFirmwareSha256()) + "/covers";
+}
+
 bool validBitmap(const std::string& path) {
   HalFile file;
   if (!Storage.openFileForRead(MODULE, path, file) || file.size() > 3000) return false;
@@ -38,7 +42,7 @@ bool validBitmap(const std::string& path) {
 
 BookOrbitCoverCache::BookOrbitCoverCache(const BookOrbitOwnerId& owner) {
   if (owner.isZero()) return;
-  directory = "/.crosspoint/bookorbit/lib_" + BookOrbitLibrary::ownerKey(owner, bookOrbitFirmwareSha256()) + "/covers";
+  directory = directoryFor(owner);
   auto dir = Storage.open(directory.c_str());
   if (!dir || !dir.isDirectory()) return;
   // Recover before a render can read the cache. Never mutate a live temp from render().
@@ -63,6 +67,12 @@ BookOrbitCoverCache::BookOrbitCoverCache(const BookOrbitOwnerId& owner) {
 
 std::string BookOrbitCoverCache::pathFor(const std::string& bookId) const {
   return directory.empty() || !numericId(bookId) ? "" : directory + "/" + bookId + ".bmp";
+}
+
+std::string BookOrbitCoverCache::cachedPath(const BookOrbitOwnerId& owner, const std::string& bookId) {
+  if (owner.isZero() || !numericId(bookId)) return {};
+  const std::string path = directoryFor(owner) + "/" + bookId + ".bmp";
+  return Storage.exists(path.c_str()) && validBitmap(path) ? path : std::string();
 }
 
 bool BookOrbitCoverCache::available(const std::string& bookId) const {

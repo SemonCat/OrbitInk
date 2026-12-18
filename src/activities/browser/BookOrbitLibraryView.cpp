@@ -10,6 +10,7 @@
 
 #include "components/UITheme.h"
 #include "fontIds.h"
+#include "util/CoverThumb.h"
 #include "util/DeviceTarget.h"
 
 namespace {
@@ -134,12 +135,58 @@ void BookOrbitCatalogBrowserActivity::fetchVisibleCover() {
   }
 }
 
-void BookOrbitCatalogBrowserActivity::renderCover(const CatalogClient::BookSummary& book, int x, int y, int w, int h) {
+void BookOrbitCatalogBrowserActivity::resetLocalCovers(const size_t count) {
+  localCoverThumbs.assign(count, std::string());
+  localCoverAttempts.assign(count, 0);
+}
+
+void BookOrbitCatalogBrowserActivity::deriveVisibleLocalCover() {
+  // A downloaded book's own EPUB cover, for when the catalog thumbnail was never fetched, the book
+  // has none on the server, or the list is offline. Same idle gate as fetchVisibleCover(); no
+  // network; book.bin or an OPF-only parse, never a full build; at most one decode per loop pass.
+  const bool localOnly = listKind == ListKind::DOWNLOADED;
+  if (!isBookBrowse() || browseFocus >= 0 || millis() - browseIdleAt < 350 ||
+      mappedInput.isPressed(MappedInputManager::Button::Back)) return;
+  const size_t first = static_cast<size_t>(selectorIndex / listPageItems() * listPageItems());
+  const size_t end = std::min(itemCount(), first + listPageItems());
+  for (size_t i = first; i < end && i < localCoverAttempts.size(); ++i) {
+    if (localCoverAttempts[i]) continue;
+    localCoverAttempts[i] = 1;
+    std::string path;
+    std::string id;
+    if (localOnly) {
+      if (i < downloaded.size() && i < downloadedPresent.size() && downloadedPresent[i]) {
+        path = downloaded[i].path;
+        id = downloaded[i].bookId;
+      }
+    } else if (i < books.size() && i < booksDownloaded.size() && booksDownloaded[i] && library) {
+      BookOrbitLibrary::Entry e;
+      if (library->find(books[i].id, e) && Storage.exists(e.path.c_str())) path = e.path;
+      id = books[i].id;
+    }
+    if (path.empty() || (coverCache && coverCache->available(id))) continue;  // nothing local, or catalog art
+    const auto result = cover_thumb::ensureEpub(path, LOCAL_COVER_W, LOCAL_COVER_H, /*exactBox=*/true);
+    if (result == cover_thumb::Result::Ready || result == cover_thumb::Result::Built) {
+      localCoverThumbs[i] = cover_thumb::epubThumbPath(path, LOCAL_COVER_W, LOCAL_COVER_H, /*exactBox=*/true);
+      requestUpdate();
+    }
+    // A probe of an existing file is cheap; a parse or decode is this pass's one optional step.
+    if (result == cover_thumb::Result::Built || result == cover_thumb::Result::Failed) return;
+  }
+}
+
+void BookOrbitCatalogBrowserActivity::renderCover(const CatalogClient::BookSummary& book,
+                                                  const std::string& localThumb, int x, int y, int w, int h) {
   renderer.drawRect(x, y, w, h, 1);
   bool rendered = false;
-  if (coverCache && coverCache->available(book.id)) {
+  const bool catalog = coverCache && coverCache->available(book.id);
+  const auto source = cover_thumb::pick(catalog, !localThumb.empty(), /*preferLocal=*/false);
+  const std::string coverFile = source == cover_thumb::Source::Catalog     ? coverCache->pathFor(book.id)
+                                : source == cover_thumb::Source::LocalEpub ? localThumb
+                                                                            : std::string();
+  if (!coverFile.empty()) {
     HalFile f;
-    if (Storage.openFileForRead("BOCover", coverCache->pathFor(book.id), f)) {
+    if (Storage.openFileForRead("BOCover", coverFile, f)) {
       Bitmap bitmap(f);
       if (bitmap.parseHeaders() == BmpReaderError::Ok) {
         const float scale = std::min(static_cast<float>(w - 2) / bitmap.getWidth(),
@@ -220,6 +267,8 @@ void BookOrbitCatalogBrowserActivity::renderLibrary() {
     }
     const int slot = i - first;
     const bool selected = browseFocus == -1 && i == selectorIndex;
+    static const std::string noThumb;
+    const std::string& localThumb = i < static_cast<int>(localCoverThumbs.size()) ? localCoverThumbs[i] : noThumb;
     std::string status = localOnly ? (present ? tr(STR_BO_DOWNLOADED) : tr(STR_BO_FILE_MISSING))
                          : fromSnapshot ? std::string() : std::string(readingLabel(book.readStatus));
     if (!localOnly && book.progressPercent >= 0 && currentQuery.readStatus != "finished")
@@ -235,7 +284,7 @@ void BookOrbitCatalogBrowserActivity::renderLibrary() {
       const int y = 215 + slot * 220;
       outline(renderer, 20, y, 488, 203, selected ? 4 : 1);
       if (marked) renderer.fillRect(26, y + 6, 12, 12);
-      renderCover(book, 34, y + 16, 112, 166);
+      renderCover(book, localThumb, 34, y + 16, 112, 166);
       text(renderer, 166, y + 14, book.title, 28, 326, 2, true, true, 32);
       text(renderer, 166, y + 80, book.authors, 22, 326);
       text(renderer, 166, y + 115, availability, 20, 326);
@@ -247,7 +296,7 @@ void BookOrbitCatalogBrowserActivity::renderLibrary() {
       const int y = 201 + slot * 80;
       if (selected) outline(renderer, 20, y, 488, 78, 3);
       else renderer.drawLine(20, y + 78, 508, y + 78);
-      renderCover(book, 29, y + 6, 44, 65);
+      renderCover(book, localThumb, 29, y + 6, 44, 65);
       text(renderer, 86, y + 3, book.title, 23, 410, 2, true, true, 27);
       text(renderer, 86, y + 56, book.authors, 17, 210);
       text(renderer, 310, y + 56, std::string(shortAvailability) + (status.empty() ? "" : " / " + status), 17, 188);
@@ -255,7 +304,7 @@ void BookOrbitCatalogBrowserActivity::renderLibrary() {
     } else {
       const int x = 20 + (slot % 2) * 250, y = 205 + (slot / 2) * 168;
       if (selected) outline(renderer, x, y, 238, 157, 4);
-      renderCover(book, x + 10, y + 9, 85, 135);
+      renderCover(book, localThumb, x + 10, y + 9, 85, 135);
       text(renderer, x + 105, y + 12, book.title, 22, 127, 3, true, true, 27);
       // Keep availability in the metadata column, clear of the closed focus border.
       text(renderer, x + 105, y + 96, book.authors, 17, 127);

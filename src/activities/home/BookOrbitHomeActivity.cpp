@@ -31,9 +31,11 @@
 #include "components/themes/journal/JournalTheme.h"
 #include "components/themes/lyra/LyraTheme.h"
 #include "fontIds.h"
+#include "util/BookOrbitCoverCache.h"
 #include "util/BookOrbitDashboardCache.h"
 #include "util/BookOrbitLibraryStore.h"
 #include "util/BookOrbitStatsSync.h"
+#include "util/CoverThumb.h"
 #include "util/InputReleaseGuard.h"
 
 namespace {
@@ -70,6 +72,9 @@ void BookOrbitHomeActivity::onEnter() {
     if (RecentBooksStore::isMissing(book)) continue;
     Shown s;
     s.book = book;
+    // The stored template can be stale (older firmware, another build's scheme); the cache path is
+    // a pure function of the book path. In memory only: Home writes no store.
+    if (FsHelpers::hasEpubExtension(book.path)) s.book.coverBmpPath = Epub(book.path, "/.crosspoint").getThumbBmpPath();
     s.percent = RecentBookProgress::loadPercent(book.path);  // progress.bin + book.bin only
     shown.push_back(std::move(s));
   }
@@ -85,6 +90,7 @@ void BookOrbitHomeActivity::onEnter() {
       BookOrbitLibrary::Entry e;
       s.downloaded = library->findByPath(s.book.path, e);
       localIds.push_back(s.downloaded ? e.bookId : std::string());
+      if (s.downloaded) s.catalogId = e.bookId;  // cover fallback only
     }
   }
   stripSummary.clear();
@@ -349,17 +355,14 @@ void BookOrbitHomeActivity::render(RenderLock&&) {
 }
 
 bool BookOrbitHomeActivity::loadHeroCover() {
-  // Same rule as the legacy Home's loadRecentCovers(): only AFTER the first paint, only for a book
-  // whose metadata cache (book.bin) already exists -- never building it, never on the paint path --
-  // and only once, when the thumbnail is missing. A book without a cover simply keeps the
-  // typographic hero.
-  if (shown.empty() || shown[0].book.coverBmpPath.empty()) return false;
-  const RecentBook& book = shown[0].book;
-  const std::string thumb = UITheme::getCoverThumbPath(book.coverBmpPath, LyraMetrics::values.homeCoverHeight);
-  if (Storage.exists(thumb.c_str()) || !FsHelpers::hasEpubExtension(book.path)) return false;
-  Epub epub(book.path, "/.crosspoint");
-  if (!epub.load(/*buildIfMissing=*/false, /*skipLoadingCss=*/true)) return false;
-  return epub.generateThumbBmp(LyraMetrics::values.homeCoverHeight);
+  // Only AFTER the first paint and once per visit. Metadata from book.bin, else an OPF-only parse
+  // (a downloaded, never-opened book has art too) -- never a full cache build; an invalid
+  // thumbnail is rebuilt, a "no cover" marker is not retried. A book without a cover simply keeps
+  // the typographic hero.
+  if (shown.empty() || !FsHelpers::hasEpubExtension(shown[0].book.path)) return false;
+  const int h = LyraMetrics::values.homeCoverHeight;
+  return cover_thumb::ensureEpub(shown[0].book.path, static_cast<int>(h * 0.6), h, /*exactBox=*/false) ==
+         cover_thumb::Result::Built;
 }
 
 // ---- Journal (文藝刊物) layout ----------------------------------------------------------------
@@ -384,14 +387,19 @@ void journalProgressBar(const GfxRenderer& renderer, const int x, const int y, c
 void BookOrbitHomeActivity::drawJournalCover(const int slot, const int x, const int y, const int w, const int h) {
   bool drawn = false;
   if (slot >= 0 && slot < bookSlots()) {
-    const std::string thumb = journalThumbPath(shown[slot].book, w, h);
+    // The book's own thumbnail; a cached catalog cover only when the cover pass chose one.
+    const Shown& s = shown[slot];
+    const std::string thumb = !s.coverPath.empty() ? s.coverPath : journalThumbPath(s.book, w, h);
     HalFile file;
     if (!thumb.empty() && Storage.exists(thumb.c_str()) && Storage.openFileForRead("BOHOME", thumb, file)) {
       Bitmap bitmap(file);
       if (bitmap.parseHeaders() == BmpReaderError::Ok && bitmap.getWidth() > 0 && bitmap.getHeight() > 0) {
-        // Letterbox-contained thumbnail: never larger than the box, so center it and frame it.
-        const int bw = std::min(w, bitmap.getWidth());
-        const int bh = std::min(h, bitmap.getHeight());
+        // Fitted into the box with one scale (a catalog cover can be larger than a recent box),
+        // never enlarged, centered and framed.
+        const float scale = std::min(1.0f, std::min(static_cast<float>(w) / bitmap.getWidth(),
+                                                    static_cast<float>(h) / bitmap.getHeight()));
+        const int bw = std::max(1, std::min(w, static_cast<int>(bitmap.getWidth() * scale)));
+        const int bh = std::max(1, std::min(h, static_cast<int>(bitmap.getHeight() * scale)));
         const int bx = x + (w - bw) / 2;
         const int by = y + (h - bh) / 2;
         renderer.drawBitmap(bitmap, bx, by, bw, bh);
@@ -707,20 +715,24 @@ void BookOrbitHomeActivity::renderJournal() {
 }
 
 bool BookOrbitHomeActivity::loadNextJournalCover() {
-  // Same rules as loadHeroCover(): metadata cache must already exist (never built here), EPUB only,
-  // and one attempt per slot. generateThumbBmp(w, h) writes an empty placeholder on a decode
-  // failure, so a bad cover is not retried on the next Home visit either.
+  // Same rules as loadHeroCover(), one attempt per slot per visit and at most one built cover per
+  // pass. A slot with no usable local art (no file, no cover image, a failed decode, or an online
+  // book) shows this account's already-cached catalog cover if there is one: read-only, never a
+  // download from Home.
   for (int slot = 0; slot < bookSlots() && slot < MAX_RECENT; slot++) {
     if (journalCoverTried[slot]) continue;
     const CoverBox box = journalCoverBox[slot];
     if (box.width <= 0 || box.height <= 0) continue;  // slot not laid out this pass
     journalCoverTried[slot] = true;
-    const RecentBook& book = shown[slot].book;
-    const std::string thumb = journalThumbPath(book, box.width, box.height);
-    if (thumb.empty() || Storage.exists(thumb.c_str()) || !FsHelpers::hasEpubExtension(book.path)) continue;
-    Epub epub(book.path, "/.crosspoint");
-    if (!epub.load(/*buildIfMissing=*/false, /*skipLoadingCss=*/true)) continue;
-    if (epub.generateThumbBmp(box.width, box.height)) return true;
+    Shown& s = shown[slot];
+    if (FsHelpers::hasEpubExtension(s.book.path)) {
+      const auto result = cover_thumb::ensureEpub(s.book.path, box.width, box.height, /*exactBox=*/true);
+      if (result == cover_thumb::Result::Built) return true;
+      if (result == cover_thumb::Result::Ready) continue;
+    }
+    if (!bookOrbitConfigured || s.catalogId.empty()) continue;
+    s.coverPath = BookOrbitCoverCache::cachedPath(BookOrbitStats::currentOwner(), s.catalogId);
+    if (!s.coverPath.empty()) return true;
   }
   return false;
 }
@@ -766,6 +778,7 @@ void BookOrbitHomeActivity::loadDashboardShelf(BookOrbitLibrary::Store* library,
     Shown s;
     s.remote = true;
     s.bookId = b.id;
+    s.catalogId = b.id;
     s.book.title = b.title;
     s.book.author = b.authors;
     s.percent = b.progressPercent;
@@ -774,6 +787,7 @@ void BookOrbitHomeActivity::loadDashboardShelf(BookOrbitLibrary::Store* library,
     if (library && library->find(b.id, e) && Storage.exists(e.path.c_str())) {
       s.book.path = e.path;  // this account already has it: open it, offline too
       s.downloaded = true;
+      if (FsHelpers::hasEpubExtension(e.path)) s.book.coverBmpPath = Epub(e.path, "/.crosspoint").getThumbBmpPath();
     }
     shown.push_back(std::move(s));
   }

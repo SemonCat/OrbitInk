@@ -272,6 +272,8 @@ void BookOrbitCatalogBrowserActivity::onExit() {
   std::vector<uint8_t>().swap(booksDownloaded);
   std::vector<BOClient::FacetEntry>().swap(facets);
   std::vector<BookOrbitLibrary::Entry>().swap(downloaded);
+  std::vector<std::string>().swap(localCoverThumbs);
+  std::vector<uint8_t>().swap(localCoverAttempts);
   invalidateLocalOrder();  // idle buffer: rebuilt when the downloaded list is shown again
   navigationHistory.clear();
   library.reset();
@@ -605,6 +607,7 @@ void BookOrbitCatalogBrowserActivity::loop() {
         return;
       }
       fetchVisibleCover();
+      deriveVisibleLocalCover();
       maybeRefreshDashboard();
       return;
     }
@@ -1117,6 +1120,7 @@ void BookOrbitCatalogBrowserActivity::loadBooks(const int page) {
   invalidateLocalOrder();  // idle buffer: rebuilt when the downloaded list is shown again
   markDownloadedBooks();
   coverAttempts.assign(books.size(), 0);
+  resetLocalCovers(books.size());
   browseIdleAt = millis();
   currentPage = page;
   // Offline, only the cached page exists: never offer a next page that cannot be loaded.
@@ -1251,6 +1255,7 @@ void BookOrbitCatalogBrowserActivity::loadDownloaded(const int page) {
   listKind = ListKind::DOWNLOADED;
   facetKind = FacetKind::NONE;
   downloaded = std::move(rows);
+  resetLocalCovers(downloaded.size());
   std::vector<BOClient::Section>().swap(sections);
   std::vector<BOClient::BookSummary>().swap(books);
   std::vector<uint8_t>().swap(booksDownloaded);
@@ -1718,6 +1723,7 @@ void BookOrbitCatalogBrowserActivity::returnFromDetail() {
         }), books.end());
       }
       markDownloadedBooks();
+      resetLocalCovers(books.size());  // rows moved: per-row cover state no longer lines up
       selectorIndex = std::max(0, std::min(selectorIndex, static_cast<int>(displayCount()) - 1));
     }
   }

@@ -102,6 +102,13 @@ class BookOrbitCatalogBrowserActivity final : public Activity {
   int browseFocus = -1;  // -1 books, 0..3 fixed tabs, 4 tools rail
   bool enteringLibrary = true;
   std::vector<uint8_t> coverAttempts;
+  // Parallel to the shown list (books or downloaded): a downloaded book's own EPUB cover thumbnail
+  // once deriveVisibleLocalCover() found or built it, and whether that was tried (once per list).
+  static constexpr int LOCAL_COVER_W = 112, LOCAL_COVER_H = 166;  // the catalog thumbnail box
+  std::vector<std::string> localCoverThumbs;
+  std::vector<uint8_t> localCoverAttempts;
+  void resetLocalCovers(size_t count);
+  void deriveVisibleLocalCover();
   unsigned long browseIdleAt = 0;
   uint32_t totalBooks = 0;
   uint32_t localBookCount = 0;
@@ -235,7 +242,8 @@ class BookOrbitCatalogBrowserActivity final : public Activity {
   void openTools();
   void fetchVisibleCover();
   void renderLibrary();
-  void renderCover(const BookOrbitCatalogClient::BookSummary& book, int x, int y, int width, int height);
+  void renderCover(const BookOrbitCatalogClient::BookSummary& book, const std::string& localThumb, int x, int y,
+                   int width, int height);
   void applyChoice();
   void returnFromDetail();
 

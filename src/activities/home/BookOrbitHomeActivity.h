@@ -17,12 +17,13 @@
  * No network and no EPUB parse on paint: titles/authors come from RECENT_BOOKS (the reader records
  * every open, so a just-downloaded and opened book is the hero next time), percentages from
  * RecentBookProgress (progress.bin + book.bin spine sizes, cached), and 已下載 markers from the
- * owner-scoped download index. A missing hero cover thumbnail is generated once AFTER the first
- * paint from the existing metadata cache, exactly like the legacy Home's loadRecentCovers().
+ * owner-scoped download index. A missing or invalid hero cover thumbnail is generated once AFTER the
+ * first paint, from book.bin or else an OPF-only parse (util/CoverThumb.h), never a full build.
  *
  * UI theme JOURNAL uses the same data, focus order and actions with the editorial layout in
  * components/themes/journal/JournalHomeLayout.h: cover-bearing hero plus two recent columns. Its
- * covers are exact-box thumbnails generated after paint, one per pass, bounded to the three shown.
+ * covers are exact-box thumbnails generated after paint, one per pass, bounded to the three shown;
+ * a slot without local art shows this account's already-cached catalog cover (never fetched here).
  */
 class BookOrbitHomeActivity final : public Activity {
  public:
@@ -50,6 +51,10 @@ class BookOrbitHomeActivity final : public Activity {
     bool remote = false;
     std::string bookId;
     const char* sourceLabel = nullptr;
+    // Covers only: this account's BookOrbit id (local downloaded or remote), and the cached catalog
+    // cover the Journal pass chose when the book has no usable local art ("" = the book's own).
+    std::string catalogId;
+    std::string coverPath;
   };
 
   const HomeMenuItem initialMenuItem;
