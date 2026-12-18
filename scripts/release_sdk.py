@@ -145,6 +145,27 @@ def ini_text(options):
     return stream.getvalue()
 
 
+SDK_DEP = re.compile(r"^([^=\s]+\s*=\s*)symlink://freeink-sdk/(.+)$")
+
+
+def rebase_sdk_deps(deps, project, sdk_root):
+    """Point named `symlink://freeink-sdk/...` deps at the pinned SDK itself, not the
+    project's freeink-sdk alias. PlatformIO stores the lexical path (project alias) for a
+    symlink dependency but records the installed package under its realpath, so LDF never
+    matches them and drops the SDK libraries' include paths (BoardConfig.h). A relative
+    path that bypasses the alias resolves lexically and physically to the same directory.
+    Other dependencies and their order are kept; a string value stays a string."""
+    target = Path(os.path.relpath(sdk_root, project)).as_posix()
+
+    def rebase(dep):
+        match = SDK_DEP.match(dep.strip())
+        return f"{match.group(1)}symlink://{target}/{match.group(2)}" if match else dep
+
+    if isinstance(deps, str):
+        return "\n".join(rebase(line) for line in deps.splitlines())
+    return [rebase(dep) for dep in deps]
+
+
 def trusted(manifest, key, artifacts):
     return (isinstance(manifest, dict) and manifest.get("schema") == SCHEMA
             and manifest.get("key") == key and manifest.get("controlled_build") is True
@@ -263,6 +284,9 @@ class SdkCache:
             src.symlink_to(self.root / "src", target_is_directory=True)
         options = dict(self.config[f"env:{ENV}"])
         options.pop("extends", None)
+        if "lib_deps" in options:  # New value; the caller's config is never mutated.
+            options["lib_deps"] = rebase_sdk_deps(options["lib_deps"], self.project,
+                                                  self.root / "freeink-sdk")
         write_changed(self.project / "platformio.ini", ini_text(options))
         shutil.copy2(self.root / "partitions.csv", self.project / "partitions.csv")
 

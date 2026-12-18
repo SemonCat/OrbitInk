@@ -1,7 +1,9 @@
 """Git/process/cache integration tests; fixtures never edit the real repository."""
+import configparser
 import copy
 import hashlib
 import json
+import os
 import subprocess
 import tempfile
 import threading
@@ -238,6 +240,87 @@ class CacheTests(unittest.TestCase):
                     rel.verify_firmware(binary, elf, snapshot, "1.3.3", "nm")
             with self.assertRaises(rel.ReleaseError):
                 rel.validate_descriptor_version("v1.3.2", snapshot["describe"])
+
+
+class SdkLinkTests(unittest.TestCase):
+    """The guarded app build must link SDK libraries by a path whose lexical and real forms agree."""
+    LIBS = {"BoardConfig": "libs/hardware/BoardConfig",
+            "BleKeyboardHost": "libs/network/BleKeyboardHost"}
+    DEPS = ["BoardConfig=symlink://freeink-sdk/libs/hardware/BoardConfig",
+            "bblanchon/ArduinoJson @ 7.4.2",
+            "BleKeyboardHost = symlink://freeink-sdk/libs/network/BleKeyboardHost",
+            "Other=symlink://freeink-sdk-x4c/libs/hardware/BoardConfig",
+            "h2zero/NimBLE-Arduino@2.5.1"]
+    EXPECTED = ["BoardConfig=symlink://../../freeink-sdk/libs/hardware/BoardConfig",
+                "bblanchon/ArduinoJson @ 7.4.2",
+                "BleKeyboardHost = symlink://../../freeink-sdk/libs/network/BleKeyboardHost",
+                "Other=symlink://freeink-sdk-x4c/libs/hardware/BoardConfig",
+                "h2zero/NimBLE-Arduino@2.5.1"]
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        base = Path(self.tmp.name)
+        self.root = base / "root"
+        for path in self.LIBS.values():
+            (self.root / "freeink-sdk" / path).mkdir(parents=True)
+        (self.root / "src").mkdir()
+        (self.root / "partitions.csv").write_text("partitions")
+        seed = base / "seed"
+        (seed / "platforms/espressif32").mkdir(parents=True)
+        (seed / "packages").mkdir()
+        self.config = {"env:" + sdk.ENV: {"extends": "base", "board": "esp32-c3-devkitm-1",
+                                          "lib_deps": list(self.DEPS)}}
+        self.original = copy.deepcopy(self.config)
+        self.cache = sdk.SdkCache(self.root, "pio", self.config)
+        self.cache.seed = seed
+        # The real layout: the project's freeink-sdk entry is an alias of the pinned SDK.
+        self.cache.prepare_cold()
+        self.ini = self.cache.project / "platformio.ini"
+
+    def written_deps(self):
+        parser = configparser.ConfigParser(interpolation=None)
+        parser.read_string(self.ini.read_text())
+        return parser["env:" + sdk.ENV]["lib_deps"].strip().splitlines()
+
+    def test_rebased_sdk_deps_have_equal_lexical_and_real_paths(self):
+        self.assertTrue((self.cache.project / "freeink-sdk").is_symlink())
+        self.cache.prepare_app()
+        cwd = os.path.realpath(self.cache.project)  # What os.getcwd() reports inside pio.
+        rebased = {dep.split("=", 1)[0].strip(): dep.split("symlink://", 1)[1]
+                   for dep in self.written_deps() if "symlink://../" in dep}
+        self.assertEqual(set(rebased), set(self.LIBS))
+        for name, path in self.LIBS.items():
+            with self.subTest(name=name):
+                old = os.path.join(cwd, "freeink-sdk", path)
+                self.assertNotEqual(os.path.abspath(old), os.path.realpath(old))  # The failure.
+                self.assertNotIn("\\", rebased[name])
+                lexical = os.path.normpath(os.path.join(cwd, rebased[name]))
+                self.assertTrue(os.path.isdir(lexical))
+                self.assertEqual(lexical, os.path.realpath(lexical))
+                self.assertEqual(lexical, os.path.realpath(old))
+
+    def test_unrelated_deps_order_cold_stub_and_config_are_untouched(self):
+        self.assertNotIn("lib_deps", self.ini.read_text())  # Cold SDK build links no libraries.
+        self.cache.prepare_app()
+        self.assertEqual(self.written_deps(), self.EXPECTED)
+        self.assertNotIn("extends", self.ini.read_text())
+        self.assertEqual(self.config, self.original)
+
+    def test_string_lib_deps_stay_a_string(self):
+        rebased = sdk.rebase_sdk_deps("\n".join(self.DEPS), self.cache.project,
+                                      self.root / "freeink-sdk")
+        self.assertEqual(rebased, "\n".join(self.EXPECTED))
+
+    def test_repeated_warm_prepare_is_stable(self):
+        self.cache.prepare_app()
+        text, mtime = self.ini.read_text(), self.ini.stat().st_mtime_ns
+        self.cache.prepare_app()
+        self.assertEqual(self.ini.read_text(), text)
+        self.assertEqual(self.ini.stat().st_mtime_ns, mtime)  # write_changed left it alone.
+        self.assertEqual(self.written_deps(), self.EXPECTED)
+        self.assertTrue((self.cache.project / "src").is_symlink())
+        self.assertEqual(self.config, self.original)
 
 
 if __name__ == "__main__":
