@@ -177,7 +177,8 @@ ctest --test-dir /tmp/orbitink-host --output-on-failure
 
 - main 分支受保護。推送到 main 的程式變更會建置 X3 每夜版。
 - 穩定版必須同時備妥各自簽章的 X3 與 X4C 映像，由維護者以 `python3 scripts/orbitink_ci.py stage-latest`
-  驗證配對後手動發佈。自動流程只有 X3，因此會在發佈前拒絕穩定版，不會只用 X3 推進 Latest。
+  驗證配對後手動發佈。自動流程只建置 X3，所以手動觸發的穩定版在通過擁有者與 `RELEASE` 檢查後、
+  配置 build 編號之前就會被拒絕，不會建置、簽章，也不會只用 X3 推進 Latest。
 - 提交程式變更後，要用 `python3 scripts/orbitink_ci.py notes-hash` 重新產生 `docs/release-notes.md`
   第一行的來源雜湊。條列維持 1 到 4 點簡短說明。
 - 發版、頻道與簽章規則見下方文件中的 OrbitInk 更新頻道與 CI。

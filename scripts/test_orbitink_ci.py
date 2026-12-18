@@ -47,20 +47,25 @@ class ChannelCi(unittest.TestCase):
         with tempfile.TemporaryDirectory() as temporary:
             root = Path(temporary)
             args = SimpleNamespace(channel="stable", version="1.3.3", confirm="RELEASE")
+            env_out = {**ENV, "GITHUB_OUTPUT": str(root / "output")}
             with patch.object(ci, "ROOT", root), patch.object(ci.release, "read_crosspoint_version", return_value="1.3.3"), \
-                    patch.object(ci, "release_notes", return_value=NOTES):
-                for env, version, confirm in [({**ENV, "GITHUB_ACTOR": "other"}, "1.3.3", "RELEASE"),
-                                               (ENV, "1.3.4", "RELEASE"), (ENV, "1.3.3", "")]:
+                    patch.object(ci, "release_notes", return_value=NOTES) as notes:
+                # The owner/RELEASE/version gates still fire first, with their own error.
+                for env, version, confirm in [({**env_out, "GITHUB_ACTOR": "other"}, "1.3.3", "RELEASE"),
+                                               (env_out, "1.3.4", "RELEASE"), (env_out, "1.3.3", "")]:
                     args.version, args.confirm = version, confirm
-                    with patch.dict(os.environ, env, clear=True), self.assertRaises(ValueError):
+                    with patch.dict(os.environ, env, clear=True), \
+                            self.assertRaisesRegex(ValueError, "owner dispatch, RELEASE"):
                         ci.configure(args)
                     self.assertFalse((root / "platformio.local.ini").exists())
+                # A fully authorized X3-only stable is obsolete: refused before any allocation.
                 args.version, args.confirm = "1.3.3", "RELEASE"
-                with patch.dict(os.environ, {**ENV, "GITHUB_OUTPUT": str(root / "output")}, clear=True):
+                with patch.dict(os.environ, env_out, clear=True), \
+                        self.assertRaisesRegex(ValueError, "X3-only stable is obsolete.*stage-latest"):
                     ci.configure(args)
-                    self.assertIn("x3_ota_channel = bookorbit-x3", (root / "platformio.local.ini").read_text())
-                    with self.assertRaises(FileExistsError):
-                        ci.configure(args)
+                notes.assert_not_called()
+            self.assertFalse((root / "platformio.local.ini").exists())
+            self.assertFalse((root / "output").exists())  # no channel/build step outputs
 
     def test_push_can_only_allocate_nightly(self):
         with tempfile.TemporaryDirectory() as temporary:
@@ -71,7 +76,11 @@ class ChannelCi(unittest.TestCase):
                     patch.object(ci.release, "read_crosspoint_version", return_value="1.3.3"), \
                     patch.object(ci, "release_notes", return_value=NOTES):
                 ci.configure(args)
+                # An operator's existing local configuration is never replaced.
+                with self.assertRaises(FileExistsError):
+                    ci.configure(args)
             self.assertIn("x3_ota_channel = orbitink-x3-nightly", (root / "platformio.local.ini").read_text())
+            self.assertIn("channel=nightly\n", (root / "output").read_text())
 
     def test_missing_notes_stop_configuration_before_allocating_build(self):
         with tempfile.TemporaryDirectory() as temporary:

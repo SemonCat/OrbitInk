@@ -91,6 +91,10 @@ def configure(args):
         if (os.environ.get("GITHUB_ACTOR") != "SemonCat" or args.confirm != "RELEASE"
                 or args.version != version):
             raise ValueError("stable requires owner dispatch, RELEASE, and the committed runtime version")
+        # Stop before a build number, runner build or signing is spent: this workflow builds only
+        # the X3 half of the shared Latest release. publish() keeps the same guard.
+        raise ValueError("automated X3-only stable is obsolete; sign X3 and X4C separately, then stage "
+                         f"the verified pair offline: {PAIRED_STABLE_COMMAND}")
     release_notes(os.environ["GITHUB_SHA"])
     number = build_number(int(os.environ["GITHUB_RUN_NUMBER"]), int(os.environ["GITHUB_RUN_ATTEMPT"]))
     local = ROOT / "platformio.local.ini"

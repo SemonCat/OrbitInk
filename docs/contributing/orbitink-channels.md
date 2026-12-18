@@ -82,9 +82,13 @@ repository configuration. Owner release requests which change the runtime
 version first commit that version normally; CI never silently edits it.
 Nightly releases are prereleases and explicitly not latest. Only deliberate
 stable releases advance latest, keeping build 1 available until then.
-`orbitink_ci.py publish --channel stable` now refuses before any GitHub call:
-this job builds only the X3 half of the shared Latest release. Stable releases
-use the paired manual staging below; nightly publication is unchanged.
+This workflow builds only the X3 half of the shared Latest release, so its
+single-board stable path is obsolete. `orbitink_ci.py configure` rejects a
+stable request right after the owner/`RELEASE`/version checks pass, before it
+allocates a build number or writes step outputs. The guarded build and signing
+jobs therefore never run for it. `publish --channel stable` keeps the same
+refusal before any GitHub call. Both errors name the `stage-latest` command
+below. Stable releases use that paired manual staging; nightly is unchanged.
 
 ## Shared Latest release (X3 and X4C)
 
@@ -129,8 +133,12 @@ The command reads each input once and verifies those bytes with
 `verify_manifest` against the committed `OtaPublicKey.h`. It requires the
 stable channel and target of each board, the same `--version` in both
 manifests, the board's signed repository prefix, and different release tags
-for the two firmware URLs. Any failure writes nothing. It never signs,
-downloads or publishes. Output, all copies of verified bytes:
+for the two firmware URLs. All of these checks run on both inputs before the
+output directory is created, so a rejected pair creates no directory and
+writes no file. An existing output directory is refused rather than reused.
+A filesystem error while writing can still leave a partial directory; delete
+it and stage again. It never signs, downloads or publishes. Output, all copies
+of verified bytes:
 
 - `firmware.bin`, `manifest.json`, `OrbitInk-<version>-x3.bin` (X3)
 - `OrbitInk-<version>-x4c.bin`, `manifest-x4c.json` (X4C)
