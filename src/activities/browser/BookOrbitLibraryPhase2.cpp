@@ -734,8 +734,11 @@ void BookOrbitCatalogBrowserActivity::refreshDashboard() {
   state = BrowserState::LOADING;
   statusMessage = tr(STR_LOADING);
   requestUpdate(true);
-  // Bounded single-row requests; any key edge ends the refresh at once and keeps the old rows. The
-  // tool ran on Confirm's release, so only a new press or release can stop it.
+  // Bounded single-row requests; a NEW key press ends the refresh at once and keeps the old rows.
+  // This runs inside the frame of the Confirm release that chose the tool, and an input backend may
+  // keep that frame's edges latched across gpio.update() (the simulator does). So release edges
+  // never stop it, and a press edge counts only while its key is still held: the opening Confirm
+  // (released) and a same-frame press+release Confirm (remapped, synthesized) are both up by now.
   class Source final : public BookOrbitDashboard::Source {
    public:
     explicit Source(BookOrbitCatalogBrowserActivity& a) : a_(a) {}
@@ -752,14 +755,21 @@ void BookOrbitCatalogBrowserActivity::refreshDashboard() {
     bool pressed() {
       if (stopped) return true;  // keep the edge that stopped it for the dashboard screen
       gpio.update();
-      stopped = a_.mappedInput.wasAnyPressed() || a_.mappedInput.wasAnyReleased();
+      using B = MappedInputManager::Button;
+      for (const B b : {B::Back, B::Confirm, B::Left, B::Right, B::Up, B::Down}) {
+        if (a_.mappedInput.wasPressed(b) && a_.mappedInput.isPressed(b)) {
+          stopped = true;
+          break;
+        }
+      }
       return stopped;
     }
     BookOrbitCatalogBrowserActivity& a_;
   } source(*this);
   const BOClient::Error e = BookOrbitDashboard::refresh(*dashboardCache, source, nowSeconds(), dashboardData);
   if (e == BOClient::NETWORK_ERROR) catalogSessionCache.clear();
-  // The press that stopped the refresh must not also pick a row when it is released.
+  // A new Confirm press that stopped the refresh must not also pick a row when it is released. The
+  // opening Confirm is already up, so it never sets this.
   if (source.stopped) consumeConfirm = mappedInput.isPressed(MappedInputManager::Button::Confirm);
   LOG_INF("BOCatalog", "Dashboard refresh: %s", BOClient::errorString(e));
 }

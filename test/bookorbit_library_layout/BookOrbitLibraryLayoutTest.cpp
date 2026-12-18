@@ -248,6 +248,28 @@ TEST(BookOrbitLibraryLayout, DashboardOnlyFromItsTool) {
   EXPECT_EQ(calls, 2u) << "definition + the call in openDashboard()";
 }
 
+// The refresh runs in the frame of the Confirm release that opened it, whose edges an input
+// backend may keep latched across gpio.update(). Only a new press of a key that is still held
+// stops it; no release edge or aggregate edge does.
+TEST(BookOrbitLibraryLayout, DashboardRefreshStopsOnlyOnANewHeldPress) {
+  const auto phase2 = source("/src/activities/browser/BookOrbitLibraryPhase2.cpp");
+  const auto refresh = braced(phase2, phase2.find("void BookOrbitCatalogBrowserActivity::refreshDashboard()"));
+  ASSERT_FALSE(refresh.empty());
+  const auto poll = braced(refresh, refresh.find("bool pressed()"));
+  ASSERT_FALSE(poll.empty());
+  for (const char* never : {"wasReleased", "wasAnyReleased", "wasAnyPressed", "getHeldTime"})
+    EXPECT_EQ(poll.find(never), std::string::npos) << never;
+  EXPECT_NE(poll.find("{B::Back, B::Confirm, B::Left, B::Right, B::Up, B::Down}"), std::string::npos);
+  EXPECT_NE(poll.find("a_.mappedInput.wasPressed(b) && a_.mappedInput.isPressed(b)"), std::string::npos);
+  EXPECT_LT(poll.find("if (stopped) return true;"), poll.find("gpio.update();"))
+      << "the stopping edge is kept for the dashboard screen";
+  // The cache fallback and the offline skip come before any request, and the stopping Confirm's
+  // later release is consumed.
+  EXPECT_LT(refresh.find("if (offline || !linkUp() ||"), refresh.find("BookOrbitDashboard::refresh("));
+  EXPECT_NE(refresh.find("if (source.stopped) consumeConfirm = mappedInput.isPressed(MappedInputManager::Button::Confirm);"),
+            std::string::npos);
+}
+
 size_t count(const std::string& text, const std::string& needle) {
   size_t n = 0;
   for (size_t at = text.find(needle); at != std::string::npos; at = text.find(needle, at + 1)) ++n;
