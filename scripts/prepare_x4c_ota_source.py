@@ -27,7 +27,12 @@ from x3_ota_source_inputs import BINARY_SUFFIXES, PROJECT_PATHS, source_files
 ENV = x4c.ENV_NAME
 CHIP_LIBS = "esp32s3"
 # Same notice set as the X3 delivery; the SDK notices come from the X4C SDK pin instead.
-REQUIRED_NOTICES = {name.replace("freeink-sdk/", f"{x4c.SDK_PATH}/", 1) for name in assembler.REQUIRED_NOTICES}
+REQUIRED_NOTICES = {name.replace("freeink-sdk/", f"{x4c.SDK_PATH}/", 1) for name in assembler.REQUIRED_NOTICES} | {
+    # X4C-only: SdFat (MIT) and FreeType, linked through FreeInkFont under the FreeType License.
+    "dependencies/SdFat/LICENSE.md",
+    f"{x4c.SDK_PATH}/libs/font/FreeInkFont/third_party/freetype/LICENSE.TXT",
+    f"{x4c.SDK_PATH}/libs/font/FreeInkFont/third_party/freetype/FTL.TXT",
+}
 BUILD_INPUTS = ("platformio.ini", "platformio.local.ini", "partitions_x4c.csv")
 
 

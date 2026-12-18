@@ -118,7 +118,30 @@ class Capture(unittest.TestCase):
     def test_required_notices_follow_the_x4c_sdk_pin(self):
         self.assertIn("freeink-sdk-x4c/LICENSE", x4c_source.REQUIRED_NOTICES)
         self.assertFalse(any(name.startswith("freeink-sdk/") for name in x4c_source.REQUIRED_NOTICES))
-        self.assertEqual(len(x4c_source.REQUIRED_NOTICES), len(assembler.REQUIRED_NOTICES))
+        x4c_only = {"dependencies/SdFat/LICENSE.md",
+                    "freeink-sdk-x4c/libs/font/FreeInkFont/third_party/freetype/LICENSE.TXT",
+                    "freeink-sdk-x4c/libs/font/FreeInkFont/third_party/freetype/FTL.TXT"}
+        self.assertTrue(x4c_only <= x4c_source.REQUIRED_NOTICES)
+        self.assertEqual(len(x4c_source.REQUIRED_NOTICES), len(assembler.REQUIRED_NOTICES) + len(x4c_only))
+        # The SDK notices exist at the pinned X4C SDK revision (checked when the submodule is present).
+        sdk = Path(__file__).resolve().parent.parent / x4c_source.x4c.SDK_PATH
+        if (sdk / ".git").exists():
+            tracked = set(subprocess.check_output(["git", "ls-tree", "-r", "--name-only", "HEAD"], cwd=sdk,
+                                                  text=True).splitlines())
+            for name in x4c_source.REQUIRED_NOTICES:
+                if name.startswith("freeink-sdk-x4c/"):
+                    self.assertIn(name.split("/", 1)[1], tracked)
+
+    def test_ftl_is_copied_into_the_delivery_licenses_despite_its_name(self):
+        write(self.root / x4c_source.x4c.SDK_PATH, {"third_party/freetype/FTL.TXT": "FreeType License"})
+        commit(self.root / x4c_source.x4c.SDK_PATH)
+        record = self.prepare()
+        notices = assembler.source_notices(self.out, HEAD, record,
+                                           required={"freeink-sdk-x4c/third_party/freetype/FTL.TXT"})
+        self.assertEqual(notices["licenses/freeink-sdk-x4c/third_party/freetype/FTL.TXT"], b"FreeType License")
+        # The generic X3 notice scan alone would not have picked it up.
+        self.assertNotIn("licenses/freeink-sdk-x4c/third_party/freetype/FTL.TXT",
+                         assembler.source_notices(self.out, HEAD, record, required=set()))
 
     def test_stale_or_foreign_inputs_write_nothing(self):
         cases = {

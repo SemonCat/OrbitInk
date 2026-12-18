@@ -20,6 +20,7 @@ from unittest.mock import patch
 import orbitink_ci as ci
 import make_ota_manifest as manifest
 import test_assemble_x3_ota as fixtures
+import test_orbitink_lucide as lucide_fixtures
 from test_make_ota_manifest import Keys, fake_firmware, fake_x4c_firmware
 
 ENV = {"GITHUB_REPOSITORY": ci.REPOSITORY, "GITHUB_REF": "refs/heads/main",
@@ -27,6 +28,25 @@ ENV = {"GITHUB_REPOSITORY": ci.REPOSITORY, "GITHUB_REF": "refs/heads/main",
        "GITHUB_SHA": fixtures.HEAD, "GITHUB_RUN_NUMBER": "8", "GITHUB_RUN_ATTEMPT": "1"}
 NOTES = "- Recover interrupted downloads without abandoning a temporary empty continuation.\n"
 BUILD = 1801
+LUCIDE = {}  # sdk path -> (sdk commit, lucide-icons.tar.gz bytes) from a fixture Git checkout
+
+
+def setUpModule():
+    temporary = tempfile.TemporaryDirectory()
+    LUCIDE["_temp"] = temporary
+    base = Path(temporary.name)
+    root, pins, _ = lucide_fixtures.lucide_checkout(base)
+    for sdk, pin in pins.items():
+        out = ci.lucide_assets.capture(root, sdk, base / sdk / ci.lucide_assets.NAME)
+        LUCIDE[sdk] = (pin, out.read_bytes())
+
+
+def tearDownModule():
+    LUCIDE.pop("_temp").cleanup()
+
+
+def fixture_gitlink(head, path):
+    return LUCIDE[path][0]
 
 
 def board_firmware(board, build=BUILD, channel="nightly", head=fixtures.HEAD):
@@ -49,7 +69,8 @@ def stage_board(directory, board, firmware, head=fixtures.HEAD):
     record = {"commit": head, "artifact": "guarded.tar.gz", "sdk_key": f"{board}-sdk",
               "tar_sha256": fixtures.a.sha((directory / "guarded.tar.gz").read_bytes()),
               "firmware_sha256": fixtures.a.sha(firmware), "source_inputs": inputs,
-              **({"board": "x4c"} if board == "x4c" else {})}
+              **({"board": "x4c", "sdk_pointers": {"freeink-sdk-x4c": LUCIDE["freeink-sdk-x4c"][0]}}
+                 if board == "x4c" else {})}
     notices = ci.x4c_source.REQUIRED_NOTICES if board == "x4c" else fixtures.a.REQUIRED_NOTICES
     members = {"SOURCE-PROVENANCE.json": json.dumps({
         "commit": head, "sdk_key": f"{board}-sdk", "firmware_sha256": fixtures.a.sha(firmware),
@@ -61,6 +82,7 @@ def stage_board(directory, board, firmware, head=fixtures.HEAD):
             info.size = len(content)
             tar.addfile(info, io.BytesIO(content))
     (directory / "record.json").write_text(json.dumps(record))
+    (directory / ci.lucide_assets.NAME).write_bytes(LUCIDE[ci.BOARDS[board]["sdk"]][1])
     (directory / "firmware.bin").write_bytes(firmware)
     (directory / "RELEASE-NOTES.md").write_text(NOTES)
     return directory
@@ -291,9 +313,10 @@ class ChannelCi(unittest.TestCase):
             with patch.object(ci.subprocess, "check_output", return_value=fixtures.HEAD), \
                     patch.object(ci, "release_notes", return_value=NOTES) as notes, \
                     patch.object(ci.assembler, "load_firmware", return_value=(firmware, {"artifact": str(tar)})), \
-                    patch.object(ci.source, "prepare"):
+                    patch.object(ci.source, "prepare"), patch.object(ci.lucide_assets, "capture") as capture:
                 ci.stage(SimpleNamespace(directory=directory, channel="stable", build=2))
             notes.assert_called_once_with(fixtures.HEAD)
+            capture.assert_called_once_with(ci.ROOT, "freeink-sdk", directory / "lucide-icons.tar.gz")
             self.assertEqual((directory / "RELEASE-NOTES.md").read_text(), NOTES)
             self.assertEqual((directory / "firmware.bin").read_bytes(), firmware)
 
@@ -325,7 +348,9 @@ class PairedNightly(unittest.TestCase):
         write_docs(self.root)
         for patcher in (patch.object(ci.manifest, "PUBKEY_HEADER", self.key.header),
                         patch.object(ci, "ROOT", self.root),
-                        patch.object(ci, "release_notes", return_value=NOTES)):
+                        patch.object(ci, "release_notes", return_value=NOTES),
+                        patch.object(ci, "sdk_gitlink", side_effect=fixture_gitlink),
+                        patch.object(ci, "committed_version", return_value="1.3.3")):
             patcher.start()
             self.addCleanup(patcher.stop)
         self.firmware = {board: board_firmware(board) for board in ci.BOARDS}
@@ -393,6 +418,15 @@ class PairedNightly(unittest.TestCase):
                 sdk = "freeink-sdk-x4c" if board == "x4c" else "freeink-sdk"
                 self.assertIn(f"licenses/{sdk}/LICENSE", names)
                 self.assertEqual(f"licenses/freeink-sdk/LICENSE" in names, board == "x3")
+                # Lucide: the verified companion archive and its actual notice, bound to this SDK.
+                self.assertEqual(archive.read("lucide-icons.tar.gz"), LUCIDE[sdk][1])
+                self.assertEqual(archive.read(f"licenses/{sdk}/libs/assets/Icons/lucide/LICENSE"),
+                                 lucide_fixtures.LICENSE)
+                if board == "x4c":
+                    for notice in ("dependencies/SdFat/LICENSE.md",
+                                   "freeink-sdk-x4c/libs/font/FreeInkFont/third_party/freetype/FTL.TXT",
+                                   "freeink-sdk-x4c/libs/font/FreeInkFont/third_party/freetype/LICENSE.TXT"):
+                        self.assertEqual(archive.read("licenses/" + notice), f"actual x4c notice: {notice}\n".encode())
             self.assertEqual([line.split("  ")[1] for line in (directory / "SHA256SUMS").read_text().splitlines()],
                              [name.format(zip=spec["zip"]) for name in ci.STAGED_ASSETS])
         self.assertEqual(json.loads(self.raw("x4c"))["url"],
@@ -412,6 +446,14 @@ class PairedNightly(unittest.TestCase):
         (empty / "RELEASE-NOTES.md").write_text(NOTES)
         no_notes = stage_board(self.root / "no-notes", "x4c", self.firmware["x4c"])
         (no_notes / "RELEASE-NOTES.md").unlink()
+        foreign_lucide = stage_board(self.root / "foreign-lucide", "x4c", self.firmware["x4c"])
+        (foreign_lucide / "lucide-icons.tar.gz").write_bytes(LUCIDE["freeink-sdk"][1])
+        no_lucide = stage_board(self.root / "no-lucide", "x4c", self.firmware["x4c"])
+        (no_lucide / "lucide-icons.tar.gz").unlink()
+        other_pin = stage_board(self.root / "other-pin", "x4c", self.firmware["x4c"])
+        record = json.loads((other_pin / "record.json").read_text())
+        record["sdk_pointers"]["freeink-sdk-x4c"] = "2" * 40
+        (other_pin / "record.json").write_text(json.dumps(record))
         cases = {
             "X4C build missing": dict(x4c_build=None),
             "X4C job allocated another build": dict(x4c_build=BUILD + 1),
@@ -421,10 +463,16 @@ class PairedNightly(unittest.TestCase):
             "X3 artifact twice": dict(x4c_directory=self.x3),
             "X4C artifact missing": dict(x4c_directory=empty),
             "X4C notes missing": dict(x4c_directory=no_notes),
+            "X4C Lucide archive of the X3 SDK": dict(x4c_directory=foreign_lucide),
+            "X4C Lucide archive missing": dict(x4c_directory=no_lucide),
+            "X4C record from another SDK pin": dict(x4c_directory=other_pin),
+            "both images differ from the committed version": dict(committed="1.3.4"),
         }
         for name, change in cases.items():
+            committed = change.pop("committed", "1.3.3")
             args = SimpleNamespace(**{**vars(self.args), **change})
             with self.subTest(name), patch.object(ci.manifest, "cmd_sign") as sign, \
+                    patch.object(ci, "committed_version", return_value=committed), \
                     patch.dict(os.environ, {**ENV, "OTA_SIGNING_KEY_PEM": "not used"}, clear=True), \
                     self.assertRaises((ValueError, OSError, manifest.ManifestError)):
                 ci.package(args)
@@ -441,7 +489,8 @@ class PairedNightly(unittest.TestCase):
             zip_name = ci.BOARDS[board]["zip"]
             self.assertEqual(sorted(release["assets"]), sorted(["firmware.bin", "manifest.json", "SHA256SUMS",
                                                                 "corresponding-source.tar.gz", zip_name,
-                                                                "README-zh-TW.md"]))
+                                                                "README-zh-TW.md", "lucide-icons.tar.gz"]))
+            self.assertEqual(release["assets"]["lucide-icons.tar.gz"], LUCIDE[ci.BOARDS[board]["sdk"]][1])
             self.assertEqual(release["assets"]["firmware.bin"], self.firmware[board])
         nightly, mirror = github.releases["nightly"], github.releases["x4c-nightly"]
         self.assertEqual(nightly["assets"], {"manifest.json": self.raw("x3"), "manifest-x4c.json": self.raw("x4c")})
@@ -494,19 +543,24 @@ class PairedNightly(unittest.TestCase):
         other_key = Keys(self.root / "other")
         signed = json.loads(self.raw("x4c"))
 
-        def x4c_copy(name, manifest_bytes=None, firmware=None):
+        def x4c_copy(name, manifest_bytes=None, firmware=None, zip_members=None):
             directory = self.root / name
             directory.mkdir()
             for path in self.x4c.iterdir():
                 if path.is_file():
                     (directory / path.name).write_bytes(path.read_bytes())
-            if manifest_bytes is not None:
-                (directory / "manifest.json").write_bytes(manifest_bytes)
-                # Keep the delivery archive consistent so only the signature/identity checks can fire.
+            if manifest_bytes is not None or zip_members is not None:
+                members = {"manifest.json": manifest_bytes} if manifest_bytes is not None else zip_members
+                for staged_name in ("manifest.json", "lucide-icons.tar.gz"):
+                    if members.get(staged_name) is not None:
+                        (directory / staged_name).write_bytes(members[staged_name])
+                # Keep the delivery archive consistent so only the intended check can fire.
                 with zipfile.ZipFile(self.x4c / "orbitink-x4c.zip") as source, \
                         zipfile.ZipFile(directory / "orbitink-x4c.zip", "w") as target:
                     for item in source.namelist():
-                        target.writestr(item, manifest_bytes if item == "manifest.json" else source.read(item))
+                        data = members.get(item, source.read(item))
+                        if data is not None:
+                            target.writestr(item, data)
             if firmware is not None:
                 (directory / "firmware.bin").write_bytes(firmware)
                 return directory  # SHA256SUMS left stale
@@ -526,6 +580,10 @@ class PairedNightly(unittest.TestCase):
                 "key", self.signed("x4c", build=BUILD, key=other_key))),
             "firmware changed after SHA256SUMS": dict(x4c_directory=x4c_copy("fw", firmware=bytes(tampered))),
             "X3 manifest as X4C": dict(x4c_directory=x4c_copy("x3", self.raw("x3"))),
+            "X3 SDK Lucide asset in the X4C release": dict(x4c_directory=x4c_copy(
+                "lucide", zip_members={"lucide-icons.tar.gz": LUCIDE["freeink-sdk"][1]})),
+            "Lucide notice missing from the X4C ZIP": dict(x4c_directory=x4c_copy(
+                "notice", zip_members={"licenses/freeink-sdk-x4c/libs/assets/Icons/lucide/LICENSE": None})),
             "X4C build mismatch": dict(x4c_build=BUILD + 1),
             "X4C half missing": dict(x4c_build=None),
             "boards swapped": dict(directory=self.x4c, x4c_directory=self.x3),
@@ -538,6 +596,10 @@ class PairedNightly(unittest.TestCase):
         github = self.github()
         with self.assertRaisesRegex(ValueError, "not built from"):
             self.publish(github, env={**ENV, "GITHUB_SHA": "b" * 40})
+        self.assertEqual(github.calls, [])
+        with patch.object(ci, "committed_version", return_value="1.3.4"), \
+                self.assertRaisesRegex(ValueError, "differs from committed '1.3.4'"):
+            self.publish(github)
         self.assertEqual(github.calls, [])
 
     def test_failed_draft_upload_deletes_drafts_and_publishes_nothing(self):
@@ -590,8 +652,48 @@ class PairedNightly(unittest.TestCase):
         github = self.github(
             fail=lambda args: args[1] == "upload" and Path(args[3]).read_bytes() in (self.raw("x3"), old_x4c),
             nightly=old)
-        with self.assertRaisesRegex(ValueError, "RESTORE FAILED for nightly/manifest-x4c.json"):
+        with self.assertRaisesRegex(ValueError, "RESTORE FAILED") as failure:
             self.publish(github)
+        message = str(failure.exception)
+        self.assertIn("nightly/manifest-x4c.json must be a copy of orbitink-x4c-b1701/manifest.json "
+                      f"(sha256 {hashlib.sha256(old_x4c).hexdigest()})", message)
+        self.assertNotIn("nightly/manifest.json must", message)  # the X3 pointer was restored
+        self.assertNotIn("x4c-nightly/", message)  # absent before; its removal was verified
+
+    def test_partial_pointer_states_complete_or_restore_exactly(self):
+        """Real-world starting points: X3 pointer only, X4C pointer without its 1.4.0 mirror, etc."""
+        self.package()
+        old_x3, old_x4c = self.signed("x3"), self.signed("x4c")
+        new = {"nightly": {"manifest.json": self.raw("x3"), "manifest-x4c.json": self.raw("x4c")},
+               "x4c-nightly": {"manifest.json": self.raw("x4c")}}
+        starts = {
+            "X3 pointer only (current production)": {},
+            "X4C pointer but empty mirror release": dict(
+                nightly={"manifest.json": old_x3, "manifest-x4c.json": old_x4c}, x4c_nightly={}),
+            "mirror only, no nightly release yet": dict(x4c_nightly={"manifest.json": old_x4c}),
+        }
+        for name, pointers in starts.items():
+            with self.subTest(name):
+                github = self.github(**pointers)
+                if "nightly" not in pointers and "x4c_nightly" in pointers:
+                    del github.releases["nightly"]
+                before = {tag: dict(github.releases[tag]["assets"]) for tag in ci.NIGHTLY_RELEASES
+                          if tag in github.releases}
+                self.publish(github)
+                self.assertEqual({tag: github.releases[tag]["assets"] for tag in ci.NIGHTLY_RELEASES}, new)
+                created = [call[2] for call in github.writes() if call[1] == "create"]
+                self.assertEqual(sorted(tag for tag in created if tag in ci.NIGHTLY_RELEASES),
+                                 sorted(set(ci.NIGHTLY_RELEASES) - set(before)))
+                # Same partial start, failing at the last (X3) pointer: every pointer returns to it.
+                new_x3 = self.raw("x3")
+                github = self.github(fail=lambda args: args[1] == "upload" and Path(args[3]).read_bytes() == new_x3,
+                                     **pointers)
+                if "nightly" not in pointers and "x4c_nightly" in pointers:
+                    del github.releases["nightly"]
+                with self.assertRaisesRegex(ValueError, "restored and verified"):
+                    self.publish(github)
+                after = {tag: github.releases[tag]["assets"] for tag in ci.NIGHTLY_RELEASES}
+                self.assertEqual(after, {tag: before.get(tag, {}) for tag in ci.NIGHTLY_RELEASES})
 
     def test_stage_x4c_refuses_another_allocation_and_writes_nothing(self):
         directory = self.root / "staged-x4c"
@@ -599,6 +701,7 @@ class PairedNightly(unittest.TestCase):
         with patch.object(ci.subprocess, "check_output", return_value=fixtures.HEAD), \
                 patch.object(ci.release_x4c, "snapshot", return_value={}), \
                 patch.object(ci.x4c_source, "prepare") as prepare, \
+                patch.object(ci.lucide_assets, "capture") as capture, \
                 patch.object(ci, "X4C_REPORT", self.x4c / "record.json"):
             for firmware in (board_firmware("x4c", build=BUILD + 1), board_firmware("x4c", channel="stable"),
                              board_firmware("x3")):
@@ -607,10 +710,12 @@ class PairedNightly(unittest.TestCase):
                     ci.stage_x4c(args)
                 self.assertFalse(directory.exists())
             prepare.assert_not_called()
+            capture.assert_not_called()
             record = {"artifact": str(self.x4c / "guarded.tar.gz"), "board": "x4c"}
             with patch.object(ci.x4c_source, "guarded_firmware", return_value=(self.firmware["x4c"], None)):
                 prepare.return_value = record
                 ci.stage_x4c(args)
+            capture.assert_called_once_with(self.root, "freeink-sdk-x4c", directory / "lucide-icons.tar.gz")
         self.assertEqual(json.loads((directory / "record.json").read_text())["artifact"], "guarded.tar.gz")
         self.assertEqual((directory / "firmware.bin").read_bytes(), self.firmware["x4c"])
         self.assertEqual((directory / "RELEASE-NOTES.md").read_text(), NOTES)

@@ -18,7 +18,9 @@ BookOrbit firmware for Xteink X4 Classic。
 回復能力取決於裝置 bootloader，斷電仍有風險。
 既有 TLS 連線未驗證伺服器憑證，下載真實性依賴簽章及雜湊。
 
-此公開套件**不含七個選用的 SD 中文字型**，請保留 SD `/fonts/GuanKiapTsingKhai/` 中原有的字型。
+此公開套件**不含七個選用的 SD 中文字型**，也不含 1.4.0 穩定版的內嵌 OrbitInk Kai。
+從內嵌穩定版換成本映像前，SD `/fonts/GuanKiapTsingKhai/` 必須有 14、18、20、22、24、26、28 pt
+七個字型檔，否則介面會先改回英文。
 
 原始碼根目錄的 MIT 授權不涵蓋所有連結元件。wolfSSL 隨附 GPLv2／
 GPLv2-or-later 或商業授權條款；本開源交付保留其實際 COPYING、
@@ -26,7 +28,11 @@ LICENSING 及必要對應原始碼。整合後的韌體二進位以 GPLv3 散布
 實際 GPLv3 條文見 `licenses/project/LICENSES/COPYING.GPL3`。各原始檔仍保留自己的授權。
 對應原始碼及授權文件在 `corresponding-source.tar.gz` 與 `orbitink-x4c.zip` 的 `licenses/` 中，
 包含此二進位所用的專案、`freeink-sdk-x4c` SDK、相依函式庫與建置設定，
-沒有私人 Git 歷史或簽章私鑰。
+沒有私人 Git 歷史或簽章私鑰。SDK 圖示來源 Lucide（ISC 授權）另見同版本的 `lucide-icons.tar.gz`，
+其授權也在 `licenses/freeink-sdk-x4c/libs/assets/Icons/lucide/LICENSE`。
+向量字型使用 FreeType：Portions of this software are copyright © 2024 The FreeType Project
+(www.freetype.org). All rights reserved. 條款見 `licenses/` 中的 `FTL.TXT`。
+連結的 ESP32-S3 預建函式庫對應 ESP-IDF `87912cd291` 與 esp32-arduino-lib-builder `8cabf2c`。
 
 建置：@BUILD@
 來源提交：@HEAD@

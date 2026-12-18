@@ -11,6 +11,7 @@ X3 與 X4C 的映像彼此不能安裝，見 `docs/x4c-zh-tw-custom.md`。
 設定 → 系統 → 更新頻道可選「穩定版」或「每夜版（實驗性）」，
 預設穩定版，選項會儲存在 SD 設定。選擇頻道不會自動下載或刷寫；
 仍須執行檢查更新並在裝置確認。每夜版可能不穩定，請先備份。
+每夜版不含 1.4.0 穩定版內嵌的 OrbitInk Kai，切換前 SD 須已有下方七個字型。
 切回較舊的穩定版會另外顯示降版確認，預設取消。
 
 無線更新使用既有 P-256 金鑰驗證簽章，下載後核對大小與 SHA-256，
@@ -35,6 +36,8 @@ LICENSING 及必要對應原始碼，不以根目錄 MIT 取代元件條款。
 內建字型亦保留各自實際授權。對應原始碼及授權文件在
 `corresponding-source.tar.gz` 與 `orbitink.zip` 的 `licenses/` 中。
 它們包含此二進位所用建置輸入，沒有私人 Git 歷史或簽章私鑰。
+SDK 圖示來源 Lucide（ISC 授權）另見同版本的 `lucide-icons.tar.gz`，
+其授權也在 `licenses/freeink-sdk/libs/assets/Icons/lucide/LICENSE`。
 
 建置：@BUILD@
 來源提交：@HEAD@

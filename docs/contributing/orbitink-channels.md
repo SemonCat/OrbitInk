@@ -1,6 +1,7 @@
 # OrbitInk update channels
 
-OrbitInk is BookOrbit firmware for Xteink X3. This tree derives from CrossFade,
+OrbitInk is BookOrbit firmware for Xteink X3 and Xteink X4 Classic (X4C).
+This tree derives from CrossFade,
 a CrossPoint fork, and also contains the merged CrossInk v1.6.1 base:
 `a9898b6c85acfa7e5dbda9ebe255d3f23571afeb` merges
 `9914146eeae7b46b300f475a16c32426fc02ec1f`. CrossInk is another
@@ -27,7 +28,9 @@ Books, settings and existing fonts stay on SD.
 
 Stable keeps the signed identity `bookorbit-x3`, target `x3-zh-TW`, canonical
 signature format `crossfade-ota-v1` and the existing P-256 public key.
-Nightly uses `orbitink-x3-nightly`, the same target and key. The signed
+Nightly uses `orbitink-x3-nightly`, the same target and key. X4C uses target
+`x4c-zh-TW` with `orbitink-x4c` (stable) and `orbitink-x4c-nightly`, the same
+key and payload format, plus its board tag (`docs/x4c-zh-tw-custom.md`). The signed
 channel must exactly match the selected channel. Signing reads channel/build
 from the binary; no command-line channel can relabel an image.
 
@@ -48,8 +51,9 @@ X3 firmware from the next release onward reads stable from
 installed 1.4.0 and older keep reading
 `https://github.com/SemonCat/BookOrbit-X3/releases/latest/download/manifest.json`,
 the same Latest release through the rename redirect (see "Shared Latest
-release" below). Nightly endpoint is
-`https://github.com/SemonCat/OrbitInk/releases/download/nightly/manifest.json`.
+release" below). The X3 nightly endpoint is
+`https://github.com/SemonCat/OrbitInk/releases/download/nightly/manifest.json`;
+the X4C nightly endpoints are in the table below.
 All newly signed X3 firmware URLs intentionally retain
 `https://github.com/SemonCat/BookOrbit-X3/releases/download/<tag>/firmware.bin`.
 Installed build 1 accepts only that legacy URL prefix. A repository rename
@@ -63,14 +67,16 @@ no channel setting and can subsequently update only via the stable endpoint.
 
 ## CI and release operations
 
-One `orbitink.yml` workflow owns BOTH channels' build sequence:
+One `orbitink.yml` workflow owns the build sequence of BOTH channels and,
+for nightly, BOTH boards (each nightly gives X3 and X4C the same number):
 `1000 + github.run_number * 100 + github.run_attempt` (attempts 1..99).
 Builds must fit the supported bounded sequence; exhaustion fails closed.
 Do not reset/rename/recreate this workflow or manually allocate overlapping
-builds. An older rerun cannot publish behind any existing `orbitink-bN`
-release. Unique immutable tags bind firmware URLs; no published firmware is
-overwritten. GitHub jobs can finish out of order. Every main push builds an
-unsigned nightly artifact; publication is serialized and a superseded older
+builds. An older rerun cannot publish behind any existing `orbitink-bN` or
+`orbitink-x4c-bN` release. Unique immutable tags bind firmware URLs; no
+published firmware is overwritten. GitHub jobs can finish out of order. Every
+main push builds one unsigned nightly artifact per board (X3 and X4C);
+publication is serialized and a superseded older
 build fails closed. GitHub may replace pending concurrency jobs; it does not
 guarantee publication of every intermediate push.
 
@@ -82,13 +88,14 @@ repository configuration. Owner release requests which change the runtime
 version first commit that version normally; CI never silently edits it.
 Nightly releases are prereleases and explicitly not latest. Only deliberate
 stable releases advance latest, keeping build 1 available until then.
-This workflow builds only the X3 half of the shared Latest release, so its
-single-board stable path is obsolete. `orbitink_ci.py configure` rejects a
+The shared Latest release needs a reviewed X3 + X4C stable pair, which this
+workflow does not produce, so it has no stable path. `orbitink_ci.py configure` rejects a
 stable request right after the owner/`RELEASE`/version checks pass, before it
 allocates a build number or writes step outputs. The guarded build and signing
 jobs therefore never run for it. `publish --channel stable` keeps the same
 refusal before any GitHub call. Both errors name the `stage-latest` command
-below. Stable releases use that paired manual staging; nightly is unchanged.
+below. Stable releases use that paired manual staging. The separate
+`dual-stable-140` job only signs the two reviewed 1.4.0 images and is unchanged.
 
 ## Shared Latest release (X3 and X4C)
 
@@ -112,9 +119,10 @@ is no universal binary and no fallback from one board's file to the other's.
   X4C images appear there only as `OrbitInk-<version>-x4c.bin`. Each X4C
   manifest keeps pointing at its own immutable `orbitink-x4c-b<N>` release,
   which must stay published.
-- Signed channels, targets, key, payload format and build sequences are
-  unchanged. Each board orders builds only against its own channel: the
-  current stable builds stay X3 3501 and X4C 3.
+- Signed channels, targets, key and payload format are unchanged. A device
+  compares builds only within its own board and channel. Stable build numbers
+  are separate per board (current stable builds: X3 3501, X4C 3); each nightly
+  uses one CI number for both boards.
 - Every nightly is published for both boards together; see "Paired nightly"
   below. Before the first paired run, X4C firmware gets a 404 for its nightly
   manifest and reports no update.
@@ -202,7 +210,10 @@ jobs compute the same build number from `run_number`/`run_attempt` and write
 only their own board's keys to `platformio.local.ini`
 (`x3_ota_build`/`x3_ota_channel` or `x4c_ota_build`/`x4c_ota_channel`). The
 release job refuses to sign or publish unless both halves exist, carry the
-same build, channel and runtime version, and were built from `GITHUB_SHA`.
+same build and channel, were built from `GITHUB_SHA`, and both images carry
+exactly the runtime version committed in `platformio.ini` at `GITHUB_SHA`
+(read with `git show`, checked before the key is written and again before
+publication).
 There is no X3-only nightly path: `package` and `publish` require
 `--x4c-build` equal to `--build`.
 
@@ -210,8 +221,8 @@ Each nightly creates, for build N:
 
 | Release | Assets | Read by |
 |---|---|---|
-| `orbitink-x4c-bN` (immutable) | `firmware.bin`, `manifest.json`, `corresponding-source.tar.gz`, `orbitink-x4c.zip`, `README-zh-TW.md`, `SHA256SUMS` | signed X4C URL `…/OrbitInk/releases/download/orbitink-x4c-bN/firmware.bin` |
-| `orbitink-bN` (immutable) | `firmware.bin`, `manifest.json`, `corresponding-source.tar.gz`, `orbitink.zip`, `README-zh-TW.md`, `SHA256SUMS` | signed X3 URL `…/BookOrbit-X3/releases/download/orbitink-bN/firmware.bin` |
+| `orbitink-x4c-bN` (immutable) | `firmware.bin`, `manifest.json`, `corresponding-source.tar.gz`, `lucide-icons.tar.gz`, `orbitink-x4c.zip`, `README-zh-TW.md`, `SHA256SUMS` | signed X4C URL `…/OrbitInk/releases/download/orbitink-x4c-bN/firmware.bin` |
+| `orbitink-bN` (immutable) | `firmware.bin`, `manifest.json`, `corresponding-source.tar.gz`, `lucide-icons.tar.gz`, `orbitink.zip`, `README-zh-TW.md`, `SHA256SUMS` | signed X3 URL `…/BookOrbit-X3/releases/download/orbitink-bN/firmware.bin` |
 | `nightly` (pointer) | `manifest.json` (X3), `manifest-x4c.json` (X4C) | X3 all versions; X4C after 1.4.0 |
 | `x4c-nightly` (pointer) | `manifest.json`, byte-identical to `nightly/manifest-x4c.json` | X4C 1.4.0 |
 
@@ -221,7 +232,9 @@ first failure:
 
 1. Re-verify both staged sets: `SHA256SUMS`, manifest size, signature against
    the committed `OtaPublicKey.h`, exact target/channel/build/tag URL (chip and
-   X4C board tag through `verify_manifest`), the HEAD literal and the ZIP copy.
+   X4C board tag through `verify_manifest`), the HEAD literal, the committed
+   runtime version, `lucide-icons.tar.gz` against the SDK gitlink (see below),
+   and the ZIP copies of the firmware, manifest, Lucide archive and notice.
 2. Refuse a stale or repeated run: any `orbitink-bM` or `orbitink-x4c-bM`
    release or draft with M ≥ N, or any existing pointer manifest whose build is
    ≥ N or unreadable. Nothing is written in that case.
@@ -232,14 +245,30 @@ first failure:
 4. Upload `nightly/manifest-x4c.json`, `x4c-nightly/manifest.json`, then
    `nightly/manifest.json` (X3 last), each with a byte read-back. On failure,
    every pointer already touched is restored to its previous bytes (or removed
-   if it did not exist) and read back. The job reports whether restoration was
-   verified or lists the pointers to restore by hand.
+   if it did not exist) and read back. The error then ends in either
+   `previous nightly pointers restored and verified` or `RESTORE FAILED:`
+   followed by one entry per pointer that could not be restored.
 
 Recovery: a failed run never publishes the same build twice. Re-run all jobs
 (never only the failed one, which allocates a different build and is refused),
-or push again; the next build is higher. If the log says `RESTORE FAILED`,
-upload the previous pointer bytes from the newest complete `orbitink-bN` /
-`orbitink-x4c-bN` pair's `manifest.json` files before the next run.
+or push again; the next build is higher.
+
+After `RESTORE FAILED`, fix each listed pointer by hand before the next run;
+pointers not listed are already correct. Each entry names its exact previous
+state:
+
+- `<release>/<asset> must be a copy of <tag>/manifest.json (sha256 <hex>)`:
+  download `manifest.json` from release `<tag>`, check its SHA-256 equals
+  `<hex>`, upload it to `<release>` under the name `<asset>` with `--clobber`,
+  then download it again and compare the SHA-256. For example
+  `nightly/manifest-x4c.json must be a copy of orbitink-x4c-b5201/manifest.json`.
+- `<release>/<asset> must be absent (delete the asset; keep the release)`:
+  `gh release delete-asset <release> <asset>`.
+- `<release>/<asset> must be the previous bytes with sha256 <hex>`: the old
+  pointer did not name a release; restore those bytes from your own record.
+
+A pointer left in an unreadable state blocks every later run with `not a
+readable manifest` until it is fixed this way.
 
 GitHub limits that this cannot remove:
 
@@ -268,10 +297,54 @@ build's dependency patches), `managed_components` if present,
 `framework-arduinoespressif32-libs` (no binaries), and the effective
 `platformio.ini`, `platformio.local.ini` and `partitions_x4c.csv`. Inputs are
 hashed before and after archiving; any change deletes the archive. The record
-binds the archive to the image as for X3, and the assembler requires the same
-notice set with `freeink-sdk-x4c/LICENSE` and `NOTICE`. Unlike X3, the X4C
-build links Espressif's prebuilt S3 libraries; their versions are in the
-archived package metadata. The parent must still accept the X4C license set.
+binds the archive to the image as for X3. The assembler requires the X3
+notice set with `freeink-sdk-x4c/LICENSE` and `NOTICE` in place of the X3 SDK's,
+plus `dependencies/SdFat/LICENSE.md` and FreeType's
+`freeink-sdk-x4c/libs/font/FreeInkFont/third_party/freetype/LICENSE.TXT` and
+`FTL.TXT`. Required notices are copied into the ZIP's `licenses/` even when
+their file name is not a generic notice name (as with `FTL.TXT`). The parent
+must still accept the X4C license set.
+
+Unlike X3, which rebuilds its ESP-IDF libraries in the guarded SDK cache, the
+X4C build links Espressif's prebuilt ESP32-S3 libraries from the
+`framework-arduinoespressif32-libs` package of the pinned pioarduino 55.03.37
+platform. The archive carries that package's `versions.txt`, `esp32s3/`
+headers, sdkconfig and linker scripts, but not the `.a` libraries. That
+package's `versions.txt` (checked by the parent) reports ESP-IDF `87912cd291`
+and esp32-arduino-lib-builder `8cabf2c`. Those are the source references for
+the prebuilt S3 libraries:
+
+- ESP-IDF: `https://github.com/espressif/esp-idf`, commit `87912cd291`
+- esp32-arduino-lib-builder: `https://github.com/espressif/esp32-arduino-lib-builder`, commit `8cabf2c`
+
+The archive does not contain those trees. Anyone who needs the library
+sources rebuilds them from these revisions with the archived `esp32s3`
+sdkconfig. Recheck both revisions in the archived `versions.txt` whenever the
+platform pin changes.
+
+### Lucide icons (both boards)
+
+Both SDKs (X3 `freeink-sdk` `566fce3`, X4C `freeink-sdk-x4c` `f588436`) pin
+the Lucide icon set as a nested submodule, `libs/assets/Icons/lucide` at
+`c81680e066f45b640743ca78ae36cdedda3f0318`. The firmware's icon headers are
+generated from those SVGs. `git archive` omits nested submodules, so neither
+`corresponding-source.tar.gz` contains them, and the X3 guarded source seal is
+left as is. Instead `stage` and `stage-x4c` add `lucide-icons.tar.gz`
+(`scripts/lucide_assets.py`). It holds Lucide's `LICENSE` (ISC, with the MIT
+notice for Feather-derived icons) and its `icons/` tree, copied from the
+pinned Git objects (not the working tree), plus `LUCIDE-PROVENANCE.json` with
+the SDK commit object and the Git commit/tree objects from it down to the
+Lucide gitlink and the Lucide files.
+
+The release job has no submodules. It takes the SDK commit from its own
+checkout (`git rev-parse $GITHUB_SHA:freeink-sdk` or `:freeink-sdk-x4c`),
+rehashes every recorded Git object and every file, and follows
+SDK commit → trees → Lucide gitlink → Lucide commit → trees → blobs. Any other
+SDK, Lucide revision, extra, missing or edited file is refused. The verified
+archive and `licenses/<sdk>/libs/assets/Icons/lucide/LICENSE` go into each
+ZIP. The archive is also a release asset listed in `SHA256SUMS`, and
+`publish` repeats the check. The binding uses Git's SHA-1 object IDs, the
+same strength as the gitlink itself.
 
 ### On the device
 

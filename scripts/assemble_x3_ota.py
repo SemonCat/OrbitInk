@@ -79,7 +79,8 @@ def source_notices(path, head, record, required=REQUIRED_NOTICES):
                         or sha(source.extractfile(member).read()) != inputs["files"][member.name]):
                     raise ValueError(f"source input hash mismatch: {member.name}")
                 captured.add(member.name)
-            if not NOTICE_NAME.fullmatch(name.name):
+            # Required notices are copied even when their name is not a generic notice name (FTL.TXT).
+            if not NOTICE_NAME.fullmatch(name.name) and member.name not in required:
                 continue
             if not member.isfile() or not 0 < member.size <= 1024 * 1024:
                 raise ValueError(f"invalid source notice: {member.name}")
@@ -121,6 +122,11 @@ def assemble(args):
         "corresponding-source.tar.gz": args.source.read_bytes(),
     }
     files.update(notices)
+    # Separately verified companions (e.g. the SDK's Lucide icons and notice); never overwrite.
+    for name, data in getattr(args, "extra_files", {}).items():
+        if name in files or name == "SHA256SUMS":
+            raise ValueError(f"duplicate delivery member: {name}")
+        files[name] = data
     files["SHA256SUMS"] = "".join(
         f"{sha(data)}  {name}\n" for name, data in sorted(files.items())).encode()
     # Validate all inputs before creating anything. Exclusive create preserves previous deliveries.
