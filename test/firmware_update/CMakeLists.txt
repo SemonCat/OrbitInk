@@ -83,8 +83,8 @@ target_compile_definitions(FirmwareUpdateX4cTest PRIVATE
   CROSSFADE_OTA_TARGET="x4c-zh-TW"
   CROSSFADE_OTA_STABLE_CHANNEL="orbitink-x4c"
   CROSSFADE_OTA_NIGHTLY_CHANNEL="orbitink-x4c-nightly"
-  CROSSFADE_OTA_MANIFEST_URL="https://github.com/SemonCat/OrbitInk/releases/download/x4c-stable/manifest.json"
-  CROSSFADE_OTA_NIGHTLY_MANIFEST_URL="https://github.com/SemonCat/OrbitInk/releases/download/x4c-nightly/manifest.json"
+  CROSSFADE_OTA_MANIFEST_URL="https://github.com/SemonCat/OrbitInk/releases/latest/download/manifest-x4c.json"
+  CROSSFADE_OTA_NIGHTLY_MANIFEST_URL="https://github.com/SemonCat/OrbitInk/releases/download/nightly/manifest-x4c.json"
   CROSSFADE_OTA_RELEASE_PREFIX="https://github.com/SemonCat/OrbitInk/releases/download/"
 )
 gtest_discover_tests(FirmwareUpdateX4cTest TEST_PREFIX "x4c.")

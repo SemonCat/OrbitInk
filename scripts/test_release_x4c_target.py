@@ -156,6 +156,43 @@ class HostDefinesInSync(unittest.TestCase):
         self.assertIn("ORBITINK_TARGET_X4C=1", block)
 
 
+LATEST = "https://github.com/SemonCat/OrbitInk/releases/latest/download/"
+NIGHTLY = "https://github.com/SemonCat/OrbitInk/releases/download/nightly/"
+
+
+def ota_urls(env):
+    urls = {}
+    for line in ini_lines(env):
+        m = re.match(r'-D(CROSSFADE_OTA_(?:[A-Z_]+_URL|RELEASE_PREFIX))=\\"([^"\\]+)\\"$', line)
+        if m:
+            urls[m.group(1)] = m.group(2)
+    return urls
+
+
+class SharedLatestEndpoints(unittest.TestCase):
+    """Both boards read one Latest / nightly release, each its own manifest file (CrossPoint 2.1)."""
+
+    def test_x3_reads_manifest_json_and_keeps_the_legacy_signed_prefix(self):
+        self.assertEqual(ota_urls("x3_zh_tw_custom"), {
+            "CROSSFADE_OTA_MANIFEST_URL": LATEST + "manifest.json",
+            "CROSSFADE_OTA_RELEASE_PREFIX": "https://github.com/SemonCat/BookOrbit-X3/releases/download/",
+        })
+        header = (ROOT / "src/network/OtaChannel.h").read_text()
+        nightly = re.search(r'#define CROSSFADE_OTA_NIGHTLY_MANIFEST_URL "([^"]+)"', header).group(1)
+        self.assertEqual(nightly, NIGHTLY + "manifest.json")
+
+    def test_x4c_reads_manifest_x4c_json_in_the_same_releases(self):
+        urls = ota_urls("x4c_zh_tw_custom")
+        self.assertEqual(urls, {
+            "CROSSFADE_OTA_MANIFEST_URL": LATEST + "manifest-x4c.json",
+            "CROSSFADE_OTA_NIGHTLY_MANIFEST_URL": NIGHTLY + "manifest-x4c.json",
+            "CROSSFADE_OTA_RELEASE_PREFIX": "https://github.com/SemonCat/OrbitInk/releases/download/",
+        })
+        for url in urls.values():
+            self.assertNotIn("BookOrbit-X3", url)
+            self.assertFalse(url.endswith("/manifest.json"), url)
+
+
 class ImageChecks(unittest.TestCase):
     def check(self, img, describe="v1-1-gaaaaaaa"):
         return rel.verify_x4c_image(img, HEAD, describe, "1.3.3")

@@ -1,10 +1,14 @@
 """Channel CI safety and real throwaway-key assembly; never invokes GitHub or a release build."""
 
+import contextlib
 import fnmatch
 import hashlib
+import io
 import json
 import os
+import re
 import subprocess
+import sys
 import tempfile
 import unittest
 import zipfile
@@ -15,7 +19,7 @@ from unittest.mock import patch
 import orbitink_ci as ci
 import make_ota_manifest as manifest
 import test_assemble_x3_ota as fixtures
-from test_make_ota_manifest import Keys, fake_firmware
+from test_make_ota_manifest import Keys, fake_firmware, fake_x4c_firmware
 
 ENV = {"GITHUB_REPOSITORY": ci.REPOSITORY, "GITHUB_REF": "refs/heads/main",
        "GITHUB_EVENT_NAME": "workflow_dispatch", "GITHUB_ACTOR": "SemonCat",
@@ -190,6 +194,19 @@ class ChannelCi(unittest.TestCase):
         with patch.dict(os.environ, {**ENV, "GITHUB_ACTOR": "other"}, clear=True), self.assertRaises(ValueError):
             ci.publish(SimpleNamespace(channel="stable"))
 
+    def test_x3_only_stable_cannot_replace_shared_latest(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            directory = Path(temporary)
+            (directory / "RELEASE-NOTES.md").write_text(NOTES)
+            for name in ("firmware.bin", "manifest.json"):
+                (directory / name).write_bytes(b"signed X3 stable fixture")
+            args = SimpleNamespace(directory=directory, channel="stable", build=1201)
+            with patch.dict(os.environ, ENV, clear=True), patch.object(ci, "gh") as github, \
+                    patch.object(ci, "release_notes", return_value=NOTES), \
+                    self.assertRaisesRegex(ValueError, "X3-only stable.*stage-latest"):
+                ci.publish(args)
+            github.assert_not_called()
+
     def test_stage_carries_dedicated_notes(self):
         with tempfile.TemporaryDirectory() as temporary:
             directory = Path(temporary) / "ci"
@@ -219,6 +236,113 @@ class ChannelCi(unittest.TestCase):
                             operation(args)
                 github.assert_not_called()
                 sign.assert_not_called()
+
+
+class SharedLatest(unittest.TestCase):
+    """Paired X3 + X4C Latest staging with throwaway keys; never calls GitHub or downloads."""
+
+    def setUp(self):
+        self.temp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.temp.cleanup)
+        self.root = Path(self.temp.name)
+        self.key = Keys(self.root)
+        pinned = patch.object(ci.manifest, "PUBKEY_HEADER", self.key.header)
+        pinned.start()
+        self.addCleanup(pinned.stop)
+        self.x3 = self.signed("x3", fake_firmware(build=3501), "orbitink-b3501", ci.LEGACY_REPOSITORY)
+        self.x4c = self.signed("x4c", fake_x4c_firmware(build=3), "orbitink-x4c-b3", ci.REPOSITORY)
+
+    def signed(self, name, firmware, tag, repo, key=None):
+        key = key or self.key
+        firmware_path, manifest_path = self.root / f"{name}.bin", self.root / f"{name}.json"
+        firmware_path.write_bytes(firmware)
+        manifest.cmd_sign(SimpleNamespace(firmware=str(firmware_path), key=str(key.priv), tag=tag, repo=repo,
+                                          out=str(manifest_path), pubkey_header=str(key.header)))
+        return firmware_path, manifest_path
+
+    def copy(self, name, data):
+        path = self.root / name
+        path.write_bytes(data)
+        return path
+
+    def stage(self, x3=None, x4c=None, version="1.3.3", directory=None):
+        x3, x4c = x3 or self.x3, x4c or self.x4c
+        args = SimpleNamespace(x3_firmware=x3[0], x3_manifest=x3[1], x4c_firmware=x4c[0], x4c_manifest=x4c[1],
+                               version=version, directory=directory or self.root / "latest")
+        ci.stage_latest(args)
+        return args.directory
+
+    def test_pair_stages_only_verified_bytes_with_checksums(self):
+        with patch.object(ci, "gh") as github:
+            directory = self.stage()
+        github.assert_not_called()
+        x3, x4c = self.x3[0].read_bytes(), self.x4c[0].read_bytes()
+        expected = {"firmware.bin": x3, "manifest.json": self.x3[1].read_bytes(),
+                    "OrbitInk-1.3.3-x3.bin": x3, "OrbitInk-1.3.3-x4c.bin": x4c,
+                    "manifest-x4c.json": self.x4c[1].read_bytes()}
+        for name, data in expected.items():
+            self.assertEqual((directory / name).read_bytes(), data, name)
+        self.assertEqual((directory / "OrbitInk-1.3.3-SHA256SUMS").read_text(), "".join(
+            f"{hashlib.sha256(data).hexdigest()}  {name}\n" for name, data in expected.items()))
+        # Old X4C firmware polls x4c-stable/manifest.json: the mirror carries the same signed bytes.
+        self.assertEqual(ci.X4C_LEGACY_MANIFEST_URL,
+                         "https://github.com/SemonCat/OrbitInk/releases/download/x4c-stable/manifest.json")
+        self.assertEqual((directory / "x4c-stable/manifest.json").read_bytes(), expected["manifest-x4c.json"])
+        self.assertEqual(sorted(p.relative_to(directory).as_posix() for p in directory.rglob("*") if p.is_file()),
+                         sorted([*expected, "OrbitInk-1.3.3-SHA256SUMS", "x4c-stable/manifest.json"]))
+
+    def test_staged_names_are_the_files_each_board_requests(self):
+        ini = (Path(__file__).resolve().parent.parent / "platformio.ini").read_text()
+        for env, target in (("x3_zh_tw_custom", "x3-zh-TW"), ("x4c_zh_tw_custom", "x4c-zh-TW")):
+            section = re.search(rf"^\[env:{env}\]\n(.*?)(?=^\[)", ini, re.M | re.S).group(1)
+            url = re.search(r'^\s*-DCROSSFADE_OTA_MANIFEST_URL=\\"([^"\\]+)\\"', section, re.M).group(1)
+            self.assertEqual(url, ci.LATEST_ROOT + ci.LATEST_MANIFESTS[target])
+        self.assertNotEqual(ci.LATEST_MANIFESTS["x3-zh-TW"], ci.LATEST_MANIFESTS["x4c-zh-TW"])
+
+    def test_mismatched_or_tampered_pairs_stage_nothing(self):
+        (self.root / "other").mkdir()
+        other = Keys(self.root / "other")
+        x4c_fw, x4c_man = self.x4c
+        signed = json.loads(x4c_man.read_text())
+        tampered_fw = bytearray(x4c_fw.read_bytes())
+        tampered_fw[100] ^= 1
+        cases = {
+            "boards swapped": dict(x3=self.x4c, x4c=self.x3),
+            "X3 manifest for the X4C image": dict(x3=(x4c_fw, self.x3[1])),
+            "other X3 version": dict(x3=self.signed(
+                "v", fake_firmware(build=3502, version="1.3.4"), "orbitink-b3502", ci.LEGACY_REPOSITORY)),
+            "other requested version": dict(version="1.3.4"),
+            "X3 nightly": dict(x3=self.signed(
+                "n3", fake_firmware(build=3503).replace(b"bookorbit-x3", b"orbitink-x3-nightly"),
+                "orbitink-b3503", ci.LEGACY_REPOSITORY)),
+            "X4C nightly": dict(x4c=self.signed(
+                "n4", fake_x4c_firmware(build=4, channel="orbitink-x4c-nightly"), "orbitink-x4c-b4", ci.REPOSITORY)),
+            "X3 URL outside the legacy prefix": dict(x3=self.signed(
+                "r", fake_firmware(build=3504), "orbitink-b3504", ci.REPOSITORY)),
+            "one tag for both boards": dict(x3=self.signed(
+                "t", fake_firmware(build=3505), "orbitink-x4c-b3", ci.LEGACY_REPOSITORY)),
+            "key other than the pinned one": dict(x4c=self.signed(
+                "k", fake_x4c_firmware(build=5), "orbitink-x4c-b5", ci.REPOSITORY, other)),
+            "tampered manifest": dict(x4c=(x4c_fw, self.copy("m.json", json.dumps(
+                {**signed, "build": signed["build"] + 1}).encode()))),
+            "tampered firmware": dict(x4c=(self.copy("f.bin", bytes(tampered_fw)), x4c_man)),
+            "oversized manifest": dict(x4c=(x4c_fw, self.copy("o.json", x4c_man.read_bytes() + b" " * 2048))),
+        }
+        for index, (name, case) in enumerate(cases.items()):
+            directory = self.root / f"out-{index}"
+            with self.subTest(name), self.assertRaises((ValueError, manifest.ManifestError)):
+                self.stage(**case, directory=directory)
+            self.assertFalse(directory.exists(), name)
+
+    def test_cli_without_the_x4c_half_fails_closed_with_the_paired_command(self):
+        directory = self.root / "latest"
+        argv = ["orbitink_ci.py", "stage-latest", "--version", "1.3.3", "--x3-firmware", str(self.x3[0]),
+                "--x3-manifest", str(self.x3[1]), "--directory", str(directory)]
+        error = io.StringIO()
+        with patch.object(sys, "argv", argv), contextlib.redirect_stderr(error):
+            self.assertEqual(ci.main(), 1)
+        self.assertIn("--x4c-manifest", error.getvalue())
+        self.assertFalse(directory.exists())
 
 
 class ReleaseNotes(unittest.TestCase):
