@@ -1,4 +1,4 @@
-<!-- source-sha256: fc5af2f4d1765224e2bd20e2ec9e7f6a6610998fa79d55420fdbbeb0da7b33f7 -->
+<!-- source-sha256: d4e49b39c053058713fcbe551f09ec7f8162eaa135bea13c6316ec1bc2f196e6 -->
 
 - 重整 BookOrbit 書庫的封面、書名列表與閱讀進度卡，長按確認開啟工具，短按返回退一層。
 - 合併封面刷新，移動選書時優先處理按鍵，開啟閱讀動態時才更新統計。
