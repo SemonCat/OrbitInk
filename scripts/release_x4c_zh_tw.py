@@ -194,6 +194,56 @@ def artifact_basename(version: str, short_sha: str) -> str:
     return f"orbitink-x4c-zh-tw-v{version}-{short_sha}"
 
 
+# Build-failure diagnostics: the full `pio run` log stays in a file; the error message carries the
+# first real error with a little context and a short tail, so a CI job log shows the cause.
+FIRST_ERROR_RE = re.compile(
+    r"(?:^|[\s:])(?:fatal )?error:\s"          # GCC/Clang/as/ld: "src/a.cpp:3:7: error: ..."
+    r"|undefined reference to |collect2: error|ld returned \d+ exit status|region `[^']*' overflowed"
+    r"|^Error:\s|^[A-Za-z]*Error: "            # PlatformIO ("Error: ...", "UnknownPackageError: ...")
+    r"|^\*\*\* \[[^\]]*\] Error \d+"            # SCons target failure (only if nothing earlier matched)
+    r"|^Traceback \(most recent call last\):"  # a pre/post extra_script raised
+    r"|^\[x4c-upload-guard\] REFUSED|^embedded_font_build: ")
+ANSI_RE = re.compile(r"\x1b\[[0-9;?]*[ -/]*[@-~]")
+SECRET_RE = re.compile(r"-----BEGIN [A-Z ]*PRIVATE KEY-----|\b(?:gh[opsur]|github_pat)_[A-Za-z0-9_]{20,}")
+DIAG_BEFORE, DIAG_AFTER, DIAG_TAIL = 4, 12, 20
+DIAG_LINE_CHARS, DIAG_TOTAL_CHARS = 240, 6000
+DIAG_PREFIX = "  | "  # never let log text start a line: Actions treats "::cmd" / "##[cmd]" lines as commands
+
+
+def _diagnostic_line(line: str) -> str:
+    line = ANSI_RE.sub("", line)
+    line = "".join(ch if ch.isprintable() else " " for ch in line).rstrip()
+    line = SECRET_RE.sub("[redacted]", line)
+    if len(line) > DIAG_LINE_CHARS:
+        line = line[:DIAG_LINE_CHARS - 1] + "…"
+    return DIAG_PREFIX + line
+
+
+def build_failure_summary(log_text: str) -> str:
+    """Bounded, sanitized excerpt of a failed build log: first recognized error + context, then the tail."""
+    lines = log_text.splitlines()
+    first = next((i for i, line in enumerate(lines) if FIRST_ERROR_RE.search(ANSI_RE.sub("", line))), None)
+    sections, shown_until = [], 0
+    if first is None:
+        sections.append(f"no compiler/PlatformIO error line recognized in {len(lines)} log lines")
+    else:
+        start, shown_until = max(0, first - DIAG_BEFORE), min(len(lines), first + DIAG_AFTER + 1)
+        sections.append(f"first error at log line {first + 1} of {len(lines)}:")
+        sections.extend(_diagnostic_line(line) for line in lines[start:shown_until])
+    tail_start = max(shown_until, len(lines) - DIAG_TAIL)
+    if tail_start < len(lines):
+        sections.append(f"last {len(lines) - tail_start} log lines:")
+        sections.extend(_diagnostic_line(line) for line in lines[tail_start:])
+    out, used = [], 0
+    for line in sections:
+        if used + len(line) + 1 > DIAG_TOTAL_CHARS:
+            out.append(DIAG_PREFIX + "… (diagnostics truncated; see the full log)")
+            break
+        out.append(line)
+        used += len(line) + 1
+    return "\n".join(out)
+
+
 # --------------------------------------------------------------------------- plumbing
 
 
@@ -258,7 +308,11 @@ def build(pio: str, root: Path, snap: dict, log_path: Path) -> float:
     if snapshot(root) != snap:
         raise ReleaseError("HEAD, configuration or submodules changed during the build")
     if proc.returncode:
-        raise ReleaseError(f"pio run failed (exit {proc.returncode}); see {log_path}")
+        try:
+            summary = build_failure_summary(log_path.read_text(encoding="utf-8", errors="replace"))
+        except OSError as error:
+            summary = f"build log unreadable: {error.strerror}"
+        raise ReleaseError(f"pio run failed (exit {proc.returncode}); full log: {log_path}\n{summary}")
     return time.monotonic() - start
 
 
