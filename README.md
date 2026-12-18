@@ -1,202 +1,205 @@
 # OrbitInk
 
-**BookOrbit firmware for Xteink X3**
+OrbitInk 是 Xteink X3 與 Xteink X4 Classic（X4C）的電子書韌體。它把你自己架設的 BookOrbit
+書庫帶到閱讀器上，同步閱讀進度，顯示閱讀狀態與評分。SD 卡上的書和已下載的書不需要網路也能讀。
+介面以繁體中文為主。
 
-OrbitInk continues this CrossFade-derived tree, including the merged CrossInk
-v1.6.1 base (merge `a9898b6c`, upstream `9914146`) and its CrossPoint ancestry.
-See [the channel/build contract](docs/contributing/orbitink-channels.md) and
-[繁體中文安裝說明](docs/OrbitInk-README-zh-TW.md). Stable is the default; nightly
-is experimental. Optional SD Chinese fonts are omitted; preserve existing fonts.
-The inherited CrossFade documentation follows for upstream feature attribution;
-its multi-device support claims do not extend to this X3-only release profile.
+OrbitInk 衍生自 [CrossFade](https://github.com/Chuckthe5th/crossfade) 與
+[CrossPoint Reader](https://github.com/crosspoint-reader/crosspoint-reader)，並整合
+[CrossInk](https://github.com/uxjulia/CrossInk) 的部分功能。本專案與 Xteink 及各上游專案沒有隸屬關係。
 
-## CrossFade ancestry
+> 刷寫韌體有風險。安裝前請先讀完[安裝與更新](#安裝與更新)與 [USB 鎖定警告](#usb-鎖定警告)。
 
-A personal fork of [CrossPoint](https://github.com/crosspoint-reader/crosspoint-reader) firmware for the Xteink X3 and X4 e-readers, focused on making your book covers and library the center of the experience.
+## 支援機型
 
-CrossFade keeps CrossPoint's on-disk format and MIT license, and merges the latest stable updates from CrossPoint 1.5.0. A handful of v1.3.0's features are adapted from [CrossInk](https://github.com/uxjulia/CrossInk), also a CrossPoint fork and also MIT-licensed — see [Credit](#credit).
+| | Xteink X3 | Xteink X4 Classic（X4C） |
+|---|---|---|
+| 晶片 | ESP32-C3 | ESP32-S3，8 MB PSRAM |
+| 穩定版下載 | [Latest](https://github.com/SemonCat/OrbitInk/releases/latest) | 在 [Releases](https://github.com/SemonCat/OrbitInk/releases) 選最新的正式（非預先發行）`orbitink-x4c-b<編號>` 版本，不要使用 Latest |
+| 線上更新來源 | Latest 版本附帶的 `manifest.json` | [x4c-stable](https://github.com/SemonCat/OrbitInk/releases/tag/x4c-stable) 指標版本中的 `manifest.json`，它不是韌體本身 |
+| 每夜版 | 實驗性，只在 Releases 有發布時可選 | 無 |
+| 電量計 | BQ27220 | CW2017 |
+| 建置環境 | `x3_zh_tw_custom` | `x4c_zh_tw_custom` |
 
----
+- 不支援標準版 Xteink X4、X4 Pro 或其他機型。請不要把 OrbitInk 安裝到這些裝置上。
+- X3 與 X4C 的映像不能互換。韌體寫入前會檢查晶片，X4C 另外檢查板卡標記，所以會拒絕另一種機型的映像。
 
-## ⚠️ Read this before flashing
+## 功能
 
-**Flashing custom firmware can permanently brick a locked device.**
+- **BookOrbit 書庫。** 依全部書籍、作者、系列、書庫、收藏與智慧清單瀏覽，可以搜尋、排序並依閱讀狀態篩選。
+  可以下載單本、勾選多本，或下載整個清單。書庫顯示 BookOrbit 的閱讀狀態與半星評分。
+- **閱讀進度同步。** 閱讀進度會與 BookOrbit 同步，也可以手動立即同步。伺服器的位置與本機不同時，
+  可以設定要跳到 BookOrbit 的位置、每次詢問，或停在原處。
+- **封面。** 首頁與書庫直接顯示書本內附的封面。縮圖快取在 SD 卡上，損壞的縮圖會自動重建。
+- **離線閱讀。** 已下載的書和自行放進 SD 卡的書都不需要網路。書庫目錄會保留一份離線快照。
+- **閱讀與介面。** 多種首頁主題、介面字型選擇、按鍵設定分組、跳至百分比、書籤、閱讀統計與藍牙翻頁器。
 
-- Some Xteink units — especially those bought from third-party stores like AliExpress — ship with **USB flashing locked**. On a locked unit, a bad flash can leave the device stuck with no recovery path. Units bought directly from xteink.com are generally not locked.
-- **Check first:** connect the device over USB-C and try the web flasher. If the device shows up and can be read, you're not locked. If it never appears, do not proceed without the Xteink Unlocker.
-- **Back up first:** use the flasher's full-flash backup/read option and save the file somewhere safe. This is your only guaranteed way back.
-- **You flash at your own risk.** This is a hobbyist fork provided as-is, with no warranty. See the license.
-- CrossFade checks that a candidate image matches the running device's chip family — both for manual flashing and OTA — and rejects it before writing if it doesn't, so a mismatched image can't brick the device this way.
+## 繁體中文字型
 
-### Device support status
+1.4.0 的兩款穩定版映像均內嵌 OrbitInk Kai。請以各機型發布頁確認可下載版本。
+內嵌映像在空白 SD 卡上也能直接顯示繁中介面與中文書。
 
-| Device | Status |
-|--------|--------|
-| **Xteink X3** | ✅ Built and tested. |
-| **Xteink X4** | ✅ Built and tested. |
-| **Xteink X4 Pro / other devices** | ❌ Not supported yet — may change in the future. |
+- X3 預設使用 28 pt 的 1 位元字形，文字反鋸齒關閉。
+- X4C 預設使用 20 pt 的四階灰階字形，文字反鋸齒開啟，行距 1.35 倍。
+- 為了騰出空間，內建的 Noto Serif 與 Noto Sans 不含斜體與粗斜體，斜體文字以正體顯示。
+- SD 卡上有完整的 GuanKiapTsingKhai 字型時，內嵌映像仍優先使用 SD 字型。
 
-The X3 and X4 share one binary with runtime device detection, so the same release works on both, and both have been verified on real hardware. X4 Pro and other devices aren't supported at this time.
+CI 產生的一般版本與自行建置的映像不含中文字型。開機前要先把 GuanKiapTsingKhai 的
+14、18、20、22、24、26、28 pt 七個 `.cpfont` 檔放進 SD 卡的 `/fonts/GuanKiapTsingKhai/`，
+才會套用繁中介面與閱讀字型。缺少任何一個尺寸時介面維持英文，下次開機再試。
+本專案不散布這些字型檔，更新韌體也不會刪除它們。
 
----
+1.4.0 穩定版發布頁上的 `firmware.bin` 是維護者另行建置並逐一審查的內嵌映像，發布頁另附
+`OrbitInkKai-OFL.txt` 與字型說明。一般 CI 版本附的 `orbitink.zip` 與 `corresponding-source.tar.gz`
+對應不含字型的一般建置。
 
-## What CrossFade adds
+從內嵌映像換回一般映像時，如果 SD 卡沒有完整字型，介面會先切回英文。詳見[內嵌字型說明](docs/zh-tw-embedded-font.md)（英文）。
 
-Everything below is on top of stock CrossPoint.
+OrbitInk Kai 是 Tony Huang 的 [GuanKiapTsingKhai](https://github.com/tonyhuan/GuanKiapTsingKhai) 1.20
+經修改並改名的版本，依 SIL Open Font License 1.1 授權。
 
-### Browse Books — three ways to see your library
+## 語言
 
-Selectable in **Settings → System → Browse Books view**:
+中文字型可用後，韌體會在開機時改用繁體中文介面與閱讀字型。這只套用一次，之後你的選擇都會保留。
+要改用英文或其他語言，請到「設定 → 系統 → 語言」。X4C 的復原畫面只有英文。
 
-- **Files** — the stock file browser, unchanged.
-- **Titles** — a text list showing each book's title and author.
-- **Covers** — a paginated 3×3 grid of cover thumbnails.
+## 設定 BookOrbit
 
-Covers and Titles show the same library in the same order, with a page-position indicator. Covers view has a **titles on / off** option (with titles off, covers render slightly larger) and a choice of **vertical or horizontal pagination** — vertical turns pages with the side buttons, horizontal with the front rocker. Thumbnails are generated once at the exact cell size and cached, so the grid stays responsive.
+OrbitInk 的書庫與閱讀進度同步需要你自己的 BookOrbit 伺服器，以及它的網址、使用者名稱和密碼。
+設定與下載需要 Wi-Fi。
 
-### Lyra Carousel theme *(new in v1.3.0)*
+1. 在首頁選「設定 BookOrbit」，或到「設定 → 系統 → BookOrbit 同步」。
+2. 選「用網頁設定」，用同一網路的手機或電腦開啟畫面上的網址，填好 BookOrbit 區塊後按 **Save BookOrbit**，
+   再按裝置上的「離開」。
+3. 也可以選「在本機設定」用螢幕鍵盤輸入，或選「稍後再說」之後再設定。
+4. 完成後就能在書庫中瀏覽、下載書籍並開始閱讀。
 
-A new **Settings → Display → UI Theme** option: a large center cover flanked by smaller side covers, dot pagination, and an icon-only button menu. A functional port of [CrossInk](https://github.com/uxjulia/CrossInk)'s Lyra Carousel theme — this version redraws normally on selection change rather than pre-rendering to a disk cache, and side covers are plain scaled rectangles rather than perspective-warped.
+- 回報問題前，請先從截圖、序列埠紀錄與設定檔中移除伺服器網址、帳號和密碼。
+- 韌體目前的 HTTPS 連線不驗證伺服器憑證。請只在信任的網路使用，也不要與其他服務共用這組密碼。
 
-### Reading Dashboard theme
+## 安裝與更新
 
-A **Settings → Display → UI Theme** option: Home becomes a single rounded reading card — the book
-you are continuing, its author, and (with **Track Reading Stats** on) time read, time left and
-pages-per-minute — over rounded action rows for Browse Books, Recent Books, Transfer & Sync and
-Settings. The front **Left/Right** buttons browse your recent books on the card and **Select**
-opens whichever one is showing; the side buttons move between the card and the rows. A pinned book
-is always where the card starts on each return to Home, and browsing never repins it.
+**已安裝 OrbitInk 的裝置**，先到「設定 → 系統 → 更新頻道」選「穩定版」，再到「設定 → 系統 → 檢查更新」。
 
-Home is deliberately cheap: it opens no book and loads no cover art to draw itself. That is also
-why the card shows **no reading percentage** — a truthful book-level percentage can only come from
-opening the book's cached index, and this Home does not open books. Nothing is invented to fill the
-gap: a stat with nothing to say is left out rather than shown as zero, and the card shrinks to fit
-what it actually has. The visual language is adapted from
-[YACP](https://github.com/Sichroteph/YACP)'s Dashboard theme, also a CrossPoint fork, also
-MIT-licensed — without its branding, its reading-stats schema, its progress readout, or its cover
-pipeline; see [NOTICE](NOTICE).
+首次安裝時，裝置上目前的韌體必須已經能安裝 app 映像，例如提供 SD 卡韌體更新或網頁上傳。
+以下步驟不包含從原廠韌體以 USB 刷寫。
 
-### Completion indicator on covers *(new in v1.3.0)*
+### 開始之前
 
-Optional — **Settings → System → Show Completion Indicator** (on by default). Shows each book's real reading progress on its cover in Recent Books and on the Home screen: a bar under the cover in most themes, a filled side line on the Classic theme (which has no room under the cover), and Lyra Carousel's own built-in progress bar. Only shown for Recent Books, not general library browsing, where unread books would just be noise.
+- 備份整張 SD 卡，包括書籍、`/fonts` 與 `.crosspoint` 資料夾。
+- 先充飽電，或接上電源再安裝。X4C 沒有 X3 的低電量保護，復原模式也不檢查電量。
+- 只安裝對應機型的 app 映像 `firmware.bin`。不要使用包含 bootloader 或分割區表的完整 flash 映像。
+- 安裝期間不要斷電、拔出 SD 卡或強制重開。
+- 手動下載的檔案請與該版本附帶的 `SHA256SUMS` 比對。手動安裝會檢查映像格式與機型，但不會確認映像的來源。
 
-### Series grouping
+### 線上更新
 
-Optional — **Settings → System → Group by series**. When enabled, books that share a series collapse into a single entry, and selecting one opens a page of just that series in reading order.
+「檢查更新」會以韌體內建的公鑰驗證更新清單的簽章，只接受機型與頻道相符、且 build 比同一頻道目前版本新的更新。
+下載後會再核對大小與 SHA-256，安裝前會要求你在裝置上確認。
 
-- Reads series and index from Calibre metadata (`calibre:series` / `calibre:series_index`), with EPUB3 collections as a fallback.
-- In Covers view, a series is marked with a stepped stack of lines on the cover.
-- In Titles view, a series entry is labelled `(series)`.
-- Only groups when two or more books share a series.
-- Opening Browse Books lands you in the series of whatever you were last reading.
+X3 也可以選每夜版（實驗性），但只在 Releases 有對應版本時可用，而且可能不穩定。
+切換到另一個頻道的較舊版本時會另外確認，預設為取消。選擇頻道本身不會下載或安裝任何東西。
 
-Powered by a library index cached on the SD card and rebuilt incrementally — only new or changed books are re-parsed, so it stays fast after the first build. A manual **Rebuild Library Index** action is available, and the build can be cancelled.
+### SD 卡安裝
 
-### Recent Books
+1. 依[支援機型](#支援機型)表格下載對應機型的 `firmware.bin`，並與 `SHA256SUMS` 比對。
+2. 把檔案複製到 SD 卡根目錄。
+3. 在「設定 → 系統 → SD 卡韌體更新」選取檔案，在裝置上確認後安裝。
 
-Gains its own **List / Covers** view, sharing the same cover-grid presentation.
+### 網頁上傳
 
-### Per-book context menu
+1. 在裝置上開啟「檔案傳輸」，用同一網路的手機或電腦開啟畫面上的網址。
+2. 進入網頁的 Firmware 頁面，上傳 `firmware.bin`。
+3. 核對網頁顯示的 SHA-256，送出安裝後在裝置上確認。預設選項是取消。
 
-Long-press **Confirm** on a book (in Covers, Titles, or Recent Books) opens a context menu with per-book actions, including **Mark as finished**, which is also available from the in-book reader menu.
+### 發生問題時
 
-### Pin a book to Home *(new in v1.1.0)*
+- 線上更新的下載中斷時，可以改用 SD 卡安裝或網頁上傳。這兩種方式不需要裝置自己連到 GitHub。
+- X4C 有早期復原模式。重開或冷開機時按住「下」側鍵 1 秒，或從睡眠喚醒時按住電源鍵與「下」側鍵 1 秒，
+  就能從 SD 卡選擇 `.bin` 安裝。復原模式只在韌體槽狀態安全時允許安裝，不保證一定能救回裝置。
+  詳見 [X4C 復原模式](docs/x4c-sd-recovery.md)。
+- 能否自動回到上一版，取決於裝置上的 bootloader 是否支援回滾。本專案不更動 bootloader，也不保證一定能回復。
+- 安裝時斷電仍可能讓裝置無法開機。
 
-Optional — **Settings → System → Pin Book to Home**. Long-press **Confirm** on any book and choose **Pin to Home** to give it its own permanent Home-screen entry, independent of Recent Books — useful for a book you return to daily (a devotional, journal, or reference) that isn't necessarily what you read most recently. Selecting it resumes at its saved position, the same as Continue Reading. The entry only appears when there's genuinely enough room for it on screen for your theme and settings; otherwise it stays cleanly hidden rather than crowding out other rows.
+### USB 鎖定警告
 
-### Transfer & Sync *(new in v1.1.0)*
+部分從第三方通路購買的 Xteink 裝置出廠就鎖定 USB 燒錄。在這類裝置上刷入其他韌體，
+可能讓裝置永久無法使用，或卡在該韌體無法回復。
 
-OPDS Browser and File Transfer are combined into a single **Transfer & Sync** Home entry. With no OPDS servers configured it goes straight to File Transfer, the same one-tap experience as before; with servers configured it opens a small picker between the two.
+- 本專案不提供解鎖、USB 燒錄或網頁刷機流程。
+- 不確定裝置是否鎖定時，請先閱讀
+  [CrossPoint Reader 的 USB 鎖定裝置說明](https://github.com/crosspoint-reader/crosspoint-reader/blob/2.1.0/README.md#usb-locked-devices-xteink-unlocker)。
+  解鎖工具只從官方來源取得，風險由你自行承擔。
 
-### Automatic KOReader Sync *(new in v1.3.0)*
+## 電量
 
-Optional — **Settings → KOReader Sync → Auto-Sync on Open/Close/Sleep** (on by default once KOReader Sync is configured). Pushes your progress automatically when you close or sleep from the reader, and pulls the furthest progress between device and server when you open a book — never moving your position backward. Closing a book shows a syncing overlay while the reader's memory is free for TLS; successful open/close syncs show one short confirmation and update the compact last-sync age in the reader status bar, while failures remain silent. All directions are WiFi-gated, skipped entirely with no saved network, and bounded by their connection/transport timeouts.
+- **X3** 使用 BQ27220 電量計。電量低時會暫停背景同步、提前儲存閱讀進度並提示充電，電壓過低時直接進入睡眠。
+- **X4C** 沒有 X3 的低電量保護，請及早充電。顯示的百分比由 CW2017 電量計自行計算，SDK 寫入的電池參數取自
+  X4 Pro，尚未證實適用 X4 Classic 的 920 mAh 電池，低電量時的百分比可能不準。
 
-### Hide button hints *(new in v1.1.0)*
+## 自行建置
 
-Optional — **Settings → System → Hide Button Hints**. Removes the on-screen row showing what each physical button does, and lets whatever's above it reclaim that space — the same behavior touch-capable devices already get automatically.
+CI 使用 Python 3.12 與 PlatformIO 6.1.18。
 
-### Custom device name *(new in v1.3.0)*
-
-**Settings → System → Device Name** lets you set a name for your device, used anywhere it identifies itself (currently, the device field sent to a KOReader Sync server) instead of a generic default.
-
-### Reading Stats *(new in v1.3.2)*
-
-Optional — **Settings → System → Track Reading Stats** (off by default). Tracks per-book and rolling all-books reading time, forward-page pace, and an estimated time-left for the book you're currently in. Turning it on adds a **Reading Stats** entry to the reader menu's Main tab — sessions, time read, pages turned, and time left for the current book, plus an all-time total across every book — and shows a time-read/time-left label under each cover's progress bar on the Lyra Carousel.
-
-### Smarter sleep behavior
-
-Quick Resume now only applies when you're actually reading. If the device sleeps while browsing a grid, list, or menu, it shows the normal sleep screen instead of trying to resume a page that doesn't exist — which also avoids a wasted state-save and a flash of stale content on wake. Upstream's timeout-vs-manual Quick Resume options still apply while reading.
-
-### Reader button remapping
-
-Configurable front-button mapping that applies specifically in the reader.
-
-### Reader menu tabs, with a dedicated Bookmarks tab *(new in v1.3.0)*
-
-The in-book reader menu is now tabbed — Main, Bookmarks, and Text Settings — reached with the same button-based tab-and-list navigation as every other CrossFade menu (no touch involved). Bookmark actions moved to their own tab, and reader font/text options — including a new, smaller 10pt size — moved to theirs. The tab-bar layout is adapted from [CrossInk](https://github.com/uxjulia/CrossInk); navigation is CrossFade's own existing tab+list scheme.
-
-### Arabic and additional languages *(new in v1.3.0)*
-
-Arabic joins the language list, along with Norwegian Bokmål, Indonesian, and Bosnian, via the CrossPoint 1.5.0 merge. Menus and settings render in Arabic, right-to-left layout and contextual letter shaping included. Reader body fonts don't include Arabic glyphs yet, though — an Arabic-language book needs a custom SD-loaded font (see [`docs/sd-card-fonts.md`](docs/sd-card-fonts.md)) to display correctly; only the UI itself is covered out of the box.
-
-### Crash-alert fix *(new in v1.3.0)*
-
-A first-boot crash alert that could incorrectly appear right after flashing over USB — the device mistook its own fresh-flash reset for a firmware crash — no longer shows.
-
-### Performance
-
-- Thumbnails are generated once at the exact cell size and cached as 1-bit BMPs, so rendering is pure streaming with no resize work at page-turn time.
-
----
-
-## Installing
-
-### Flash a release (recommended)
-
-1. Read the warning above and take a full-flash backup.
-2. Download the latest `firmware.bin` from the [Releases page](https://github.com/Chuckthe5th/crossfade/releases).
-3. In **Chrome or Edge** (Firefox is not supported), open the CrossPoint web flasher at [crosspointreader.com](https://crosspointreader.com/#flash-tools), select your device, choose **Custom .bin**, and upload the downloaded file.
-
-If something goes wrong: press Reset, then hold **Back + Power** to reach the home screen. If it boots but behaves oddly around covers, delete the `.crosspoint` folder on the SD card to clear the caches. Worst case, re-flash an official CrossPoint release or restore your backup from the same flasher.
-
-### Build from source
-
-CrossFade builds with [pioarduino](https://github.com/pioarduino/pioarduino) (a PlatformIO fork for the ESP32 Arduino 3.x core).
-
-```
-git clone --recursive https://github.com/Chuckthe5th/crossfade
-cd crossfade
-pio run -e default
+```bash
+git clone --recursive https://github.com/SemonCat/OrbitInk.git
+cd OrbitInk
+python3 -m pip install platformio==6.1.18 -r requirements.txt
+pio run -e x3_zh_tw_custom
+pio run -e x4c_zh_tw_custom
 ```
 
-The build artifact is `firmware.bin`, which you flash via the web flasher's Custom .bin option. Requires Python 3.8+, clang-format 21, and a USB-C data cable.
+- 已經 clone 過的話，執行 `git submodule update --init --recursive` 取得兩個釘選的 SDK。
+- 自行建置的映像沒有簽章，只能用 SD 卡或網頁上傳安裝。
+- 不要對 X4C 使用 `-t upload` 或其他 USB 燒錄目標，建置腳本會拒絕。
+- 主機模擬器可用 `pio run -e simulator_x3_zh_tw` 建置，需要 SDL2。
 
----
+CI 在建置前會執行下列測試。送出變更前也請在本機執行。
 
-## Compatibility
-
-CrossFade uses CrossPoint's standard `.crosspoint` SD-card folder, so switching between the two firmwares does not lose your covers, caches, or reading positions. Its own settings and cache files carry a fork marker so they can't be confused with upstream's, and settings are stored separately (`crossfade-settings.json`) so the two firmwares don't overwrite each other's preferences.
-
-CrossFade checks Chuckthe5th/crossfade releases for over-the-air updates and can install them directly, with rollback if a bad flash fails to boot. You can also update at any time by flashing a new release manually.
-
----
-
-## Credit
-
-CrossFade exists because CrossPoint's codebase is clean and well-documented enough that this was a spare-time project rather than a slog. Huge thanks to [Dave Allie](https://github.com/crosspoint-reader/crosspoint-reader) and the CrossPoint contributors.
-
-Several v1.3.0 features — the reader menu's tab bar and the Lyra Carousel theme — are adapted from [CrossInk](https://github.com/uxjulia/CrossInk), also a CrossPoint fork, also MIT-licensed. The Reading Dashboard theme's home visual language is adapted from [YACP](https://github.com/Sichroteph/YACP), likewise a CrossPoint fork and likewise MIT-licensed. Adapted to CrossFade's own patterns rather than copied wholesale; see [NOTICE](NOTICE) for the specifics of what came from where. Thanks also to the wider fork community (Carousel, CrumBLE) whose work informed other features here.
-
-This is an independent fork and is not affiliated with or endorsed by the CrossPoint project.
-
----
-
-## License
-
-MIT. CrossFade retains CrossPoint's original copyright and MIT terms; see [LICENSE](LICENSE).
-
+```bash
+python3 -m unittest discover -s scripts -p 'test_*ota*.py'
+python3 -m unittest discover -s scripts -p 'test_release*.py'
+python3 -m unittest discover -s scripts -p 'test_orbitink*.py'
+cmake -S test -B /tmp/orbitink-host
+cmake --build /tmp/orbitink-host -j 2
+ctest --test-dir /tmp/orbitink-host --output-on-failure
 ```
-Copyright (c) 2026 Chuckthe5th
-Portions copyright (c) the CrossPoint authors and contributors.
-```
+
+## 參與開發
+
+- main 分支受保護。推送到 main 的程式變更會建置 X3 每夜版，穩定版只在維護者手動觸發並核准後建立。
+- 提交程式變更後，要用 `python3 scripts/orbitink_ci.py notes-hash` 重新產生 `docs/release-notes.md`
+  第一行的來源雜湊。條列維持 1 到 4 點簡短說明。
+- 發版、頻道與簽章規則見下方文件中的 OrbitInk 更新頻道與 CI。
+
+## 文件
+
+- [內嵌字型](docs/zh-tw-embedded-font.md)（英文）
+- [X4C 早期 SD 復原模式](docs/x4c-sd-recovery.md)
+- [CrossPoint 2.1 介面改進](docs/crosspoint-2.1-ux.md)（英文）
+- [OrbitInk 更新頻道與 CI](docs/contributing/orbitink-channels.md)（英文）
+
+歷史技術筆記記錄開發當時的狀態，部分內容可能已過時。
+
+- [X4C 移植與建置筆記](docs/x4c-zh-tw-custom.md)
+- [X3 繁中設定檔](docs/x3-zh-tw-custom.md)（英文）
+- [X3 線上更新與網頁上傳](docs/contributing/x3-ota.md)（英文）
+- [X3 線上更新中斷後的復原](docs/contributing/x3-ota-recovery.md)（英文）
+
+## 致謝
+
+- [CrossPoint Reader](https://github.com/crosspoint-reader/crosspoint-reader)，Dave Allie 與貢獻者，OrbitInk 的基礎。
+- [CrossFade](https://github.com/Chuckthe5th/crossfade)，Chuckthe5th 的 CrossPoint 分支，帶來封面書庫、系列分組與多種主題。
+- [CrossInk](https://github.com/uxjulia/CrossInk)，Lyra Carousel 主題與閱讀選單分頁的來源。
+- [YACP](https://github.com/Sichroteph/YACP)，Dashboard 主題的視覺設計參考。
+- [Free-Ink freeink-sdk](https://github.com/Free-Ink/freeink-sdk)，X3 與 X4C 的硬體支援。
+- [GuanKiapTsingKhai](https://github.com/tonyhuan/GuanKiapTsingKhai)，Tony Huang，OrbitInk Kai 的來源字型。
+- NimBLE-Arduino、FreeType、wolfSSL 等元件。完整來源與修改說明見 [NOTICE](NOTICE)。
+
+## 授權
+
+- OrbitInk 自己的修改採 MIT 授權，並保留上游的著作權聲明，見 [LICENSE](LICENSE) 與 [NOTICE](NOTICE)。
+- 韌體連結了 wolfSSL，因此整個韌體二進位依 GNU GPL 第 3 版散布，全文見
+  [LICENSES/COPYING.GPL3](LICENSES/COPYING.GPL3)。各原始檔仍保留各自的授權。
+- OrbitInk Kai 依 SIL Open Font License 1.1 授權，見 [licenses/OrbitInkKai-OFL.txt](licenses/OrbitInkKai-OFL.txt)。
+- CI 發布的版本附有對應原始碼與授權文件。
