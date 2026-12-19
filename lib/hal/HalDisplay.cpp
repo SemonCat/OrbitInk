@@ -148,12 +148,21 @@ bool HalDisplay::combinedTextGrayscale() const {
   const auto caps = einkDisplay.grayscaleCapabilities(freeink::GrayscaleMode::Overlay);
   return caps.supported() && caps.base == freeink::GrayscaleBase::Combined && caps.stripUploads;
 }
+
+void HalDisplay::imageGrayLevels(uint8_t levels[4]) const { einkDisplay.imageGrayLevels(levels); }
 #else
 void HalDisplay::setReaderRefresh(bool) {}
 
 void HalDisplay::setOverlayFullTone(bool) {}
 
 bool HalDisplay::combinedTextGrayscale() const { return false; }
+
+void HalDisplay::imageGrayLevels(uint8_t levels[4]) const {
+  levels[0] = 0;
+  levels[1] = 85;
+  levels[2] = 170;
+  levels[3] = 255;
+}
 #endif
 
 uint16_t HalDisplay::getDisplayWidth() const { return einkDisplay.getDisplayWidth(); }

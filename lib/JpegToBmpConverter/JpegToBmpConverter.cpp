@@ -514,7 +514,8 @@ int bmpDrawCallback(JPEGDRAW* pDraw) {
 
 // Internal implementation with configurable target size and bit depth
 bool JpegToBmpConverter::jpegFileToBmpStreamInternal(HalFile& jpegFile, Print& bmpOut, int targetWidth,
-                                                     int targetHeight, bool oneBit, bool crop) {
+                                                     int targetHeight, bool oneBit, bool crop,
+                                                     const uint8_t* panelLevels) {
   LOG_DBG("JPG", "Converting JPEG to %s BMP (target: %dx%d)", oneBit ? "1-bit" : "2-bit", targetWidth, targetHeight);
 
   if (ESP.getFreeHeap() < MIN_FREE_HEAP) {
@@ -678,6 +679,12 @@ bool JpegToBmpConverter::jpegFileToBmpStreamInternal(HalFile& jpegFile, Print& b
       LOG_ERR("JPG", "OOM: Atkinson1BitDitherer");
       return false;
     }
+  } else if (panelLevels) {
+    ctx.atkinsonDitherer = makeUniqueNoThrow<AtkinsonDitherer>(outWidth, panelLevels);
+    if (!ctx.atkinsonDitherer) {
+      LOG_ERR("JPG", "OOM: AtkinsonDitherer");
+      return false;
+    }
   } else if (!USE_8BIT_OUTPUT) {
     if (USE_ATKINSON) {
       ctx.atkinsonDitherer = makeUniqueNoThrow<AtkinsonDitherer>(outWidth);
@@ -718,6 +725,13 @@ bool JpegToBmpConverter::jpegFileToBmpStream(HalFile& jpegFile, Print& bmpOut, b
   const int targetWidth = display.getDisplayHeight();
   const int targetHeight = display.getDisplayWidth();
   return jpegFileToBmpStreamInternal(jpegFile, bmpOut, targetWidth, targetHeight, false, crop);
+}
+
+bool JpegToBmpConverter::jpegFileToPanelBmpStream(HalFile& jpegFile, Print& bmpOut, const int targetWidth,
+                                                  const int targetHeight, const bool crop,
+                                                  const uint8_t panelLevels[4]) {
+  if (targetWidth <= 0 || targetHeight <= 0 || !panelLevels) return false;
+  return jpegFileToBmpStreamInternal(jpegFile, bmpOut, targetWidth, targetHeight, false, crop, panelLevels);
 }
 
 // Convert with custom target size (for thumbnails, 2-bit)

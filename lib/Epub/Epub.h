@@ -2,6 +2,7 @@
 
 #include <Print.h>
 
+#include <cstdint>
 #include <memory>
 #include <string>
 #include <unordered_map>
@@ -70,6 +71,14 @@ class Epub {
   float getSeriesIndex() const;
   std::string getCoverBmpPath(bool cropped = false) const;
   bool generateCoverBmp(bool cropped = false) const;
+  // Unfiltered full-screen sleep cover dithered to the panel's gray levels (black, dark, light,
+  // white), callers pass them sanitized. A versioned file per crop mode, target size and levels,
+  // e.g. cover_p1_crop_480x800_002b7dff.bmp, so another panel or screen never reuses it and the
+  // legacy cover.bmp / cover_crop.bmp stay for the cover filters and older firmware.
+  std::string getPanelCoverBmpPath(bool cropped, int width, int height, const uint8_t levels[4]) const;
+  // Writes a .tmp file and renames it only after a complete decode and write, so an interrupted
+  // conversion never leaves a partial cover under the final name. An existing file is kept.
+  bool generatePanelCoverBmp(bool cropped, int width, int height, const uint8_t levels[4]) const;
   std::string getThumbBmpPath() const;
   // Continue Reading card thumbnail: height-only, 0.6:1 width:height assumption,
   // cover-crop scaled (may overflow the nominal width -- see generateThumbBmp(int)).
