@@ -1,4 +1,4 @@
-<!-- source-sha256: 302c5028cc5f4aa24200e083e1f350beca6bd079f3cef8402681b2704c31245a -->
+<!-- source-sha256: 9d06e1873c45c59ecd27e9f47ec4181df405a0b9448343e3818e8f8f52cb8fcb -->
 
 - X3 與 X4 Classic 每夜版內嵌與 1.4.0 穩定版相同的 OrbitInk Kai，空白 SD 卡也能顯示繁中。
 - 重整 BookOrbit 書庫的封面、書名列表與閱讀進度卡，長按確認開啟工具，短按返回退一層。
