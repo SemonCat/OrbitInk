@@ -376,10 +376,12 @@ void enterDeepSleep(bool fromTimeout = false) {
   const bool quickResumeCleanBaseView = activityManager.isQuickResumeBaseViewEligible();
 
   const auto sleepPolicy = SETTINGS.sleepScreenPolicy(APP_STATE.lastSleepFromReader);
-  LOG_DBG("SLP", "Sleep entry trigger=%s reader=%d selected=%u screen=%u preserve=%d resume=%d",
+  LOG_DBG("SLP", "Sleep entry trigger=%s reader=%d selected=%u screen=%u preserve=%d resume=%d direct=%d",
           fromTimeout ? "idle" : "manual", sleepPolicy.fromReader, SETTINGS.sleepScreen, sleepPolicy.screen,
-          sleepPolicy.preserveView, sleepPolicy.resumeReader);
+          sleepPolicy.preserveView, sleepPolicy.resumeReader, sleepPolicy.directReaderWake);
   APP_STATE.showBootScreen = !sleepPolicy.resumeReader;
+  // Cover from the reader: the next power-button wake renders the page without the splash.
+  APP_STATE.directReaderWake = sleepPolicy.directReaderWake;
   // Consumed once at the next QuickResume boot to additionally gate skipping the initial page
   // render (see the BootResume::QuickResume case below). Also requires the on-disk section cache
   // and saved page to validate at boot time -- this bit alone is necessary but not sufficient.
@@ -438,7 +440,7 @@ static void returnToSleep(const ProgressSyncReceipt::Trigger trigger) {
 }
 
 // Panel, render task and the built-in fonts only: no SD access (X4C recovery uses exactly this).
-static void setupDisplayAndBuiltinFonts(const bool seamless) {
+static void setupDisplayAndBuiltinFonts(const bool seamless, const bool directWake = false) {
 #if defined(ORBITINK_TARGET_X4C) && ORBITINK_TARGET_X4C
   // X4C panel auto-detect (SSD1677 / UC8179 / UC8279 on the same pinout): the SDK's half-duplex VER
   // probe picks the driver; it must run before display.begin() selects and initializes one. Same
@@ -451,7 +453,16 @@ static void setupDisplayAndBuiltinFonts(const bool seamless) {
     }
   }
 #endif
+#ifndef SIMULATOR
+  if (directWake) {
+    display.beginForDirectWake();
+  } else {
+    display.begin(seamless);
+  }
+#else
+  (void)directWake;  // the simulator's display has no panel sync to arm
   display.begin(seamless);
+#endif
   renderer.begin();
   activityManager.begin();
   LOG_DBG("MAIN", "Display initialized");
@@ -483,8 +494,8 @@ static void setupDisplayAndBuiltinFonts(const bool seamless) {
   PERF_MARK("boot.builtin_fonts");
 }
 
-void setupDisplayAndFonts(bool seamless = false) {
-  setupDisplayAndBuiltinFonts(seamless);
+void setupDisplayAndFonts(bool seamless = false, bool directWake = false) {
+  setupDisplayAndBuiltinFonts(seamless, directWake);
   // Discover and load SD card fonts
   sdFontSystem.begin(renderer);
 
@@ -849,8 +860,24 @@ void setup() {
   // cache and saved page against the CURRENT render spec -- see EpubReaderActivity::onEnter().
   bool quickResumeSkipRenderRequested = false;
 
+  // After a Cover sleep from the reader (SleepScreenPolicy::directReaderWake), a power-button wake
+  // back into that book skips the splash: the cover stays on the panel until the reader's first
+  // page, an ordinary full render (text AA as set, no Quick Resume frame or skip) whose paint is
+  // the panel's clean sync. Cold boots, Home, Safe Home, recovery, panic, OTA/flash resets, Quick
+  // Resume, silent restarts and a missing or crashed book keep their splash and routing.
+  const bool directReaderWake =
+      sleep_wake::skipSplashForReader(APP_STATE.directReaderWake, wakeupReason == HalGPIO::WakeupReason::PowerButton,
+                                      resume == BootResume::Splash, resumeReaderOnBoot);
+  if (APP_STATE.directReaderWake) {
+    // One-shot, consumed before any painting: a hang or crash below boots with the splash.
+    APP_STATE.directReaderWake = false;
+    APP_STATE.saveToFile();
+  }
+  if (directReaderWake) LOG_INF("MAIN", "Direct reader wake: no splash, normal first page render");
+
   PERF_MARK("boot.resume", static_cast<uint32_t>(resume), resumeReaderOnBoot);
-  setupDisplayAndFonts(resume != BootResume::Splash);
+  PERF_MARK("boot.direct_reader", directReaderWake);
+  setupDisplayAndFonts(resume != BootResume::Splash, directReaderWake);
   PERF_MARK("boot.display_fonts");
 
   // The provider sessions (and their TLS transports) are gone before this can construct Sections
@@ -896,7 +923,7 @@ void setup() {
       break;
     }
     case BootResume::Splash:
-      activityManager.goToBoot();
+      if (!directReaderWake) activityManager.goToBoot();
       break;
   }
 
@@ -939,6 +966,8 @@ void setup() {
         !mappedInputManager.isPressed(MappedInputManager::Button::Back)) {
       zh_tw_hq_font::armFirstHome();
     }
+    // Back pressed after the direct-wake decision: Home still starts behind the splash.
+    if (directReaderWake) activityManager.goToBoot();
     activityManager.goHome();
   } else {
     // Clear app state to avoid getting into a boot loop if the epub doesn't load
@@ -1079,8 +1108,12 @@ void loop() {
   // activity that blocked the main loop for minutes uses it to re-base the inactivity timer once
   // it finishes, instead of having to prevent auto-sleep forever.
   const bool idleBaselineResetRequested = activityManager.consumeIdleTimerReset();
-  if (gpio.wasAnyPressed() || gpio.wasAnyReleased() || gpio.wasTouchActivity() || halTiltSensor.hadActivity() ||
-      remoteActed || activityManager.preventAutoSleep() || idleBaselineResetRequested) {
+  const bool userInput = gpio.wasAnyPressed() || gpio.wasAnyReleased() || gpio.wasTouchActivity() ||
+                         halTiltSensor.hadActivity() || remoteActed;
+  // Before any handler below: render-task idle work (the reader's next-page glyph preload) stops at
+  // its next check, so the input is handled without waiting for it.
+  if (userInput) activityManager.noteUserInput();
+  if (userInput || activityManager.preventAutoSleep() || idleBaselineResetRequested) {
     lastActivityTime = millis();         // Reset inactivity timer
     powerManager.setPowerSaving(false);  // Restore normal CPU frequency on user activity
   }

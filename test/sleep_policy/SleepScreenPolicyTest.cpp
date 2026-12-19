@@ -80,6 +80,61 @@ TEST(SleepScreenPolicy, EntryCapturesOneDecisionBeforeExitAndPassesItToRenderer)
   EXPECT_EQ(sleep.find("fromTimeout"), std::string::npos);
 }
 
+TEST(SleepScreenPolicy, OnlyCoverFromTheReaderArmsTheDirectReaderWake) {
+  auto& settings = SETTINGS;
+  for (uint8_t mode = 0; mode < CrossPointSettings::SLEEP_SCREEN_MODE_COUNT; ++mode) {
+    settings.sleepScreen = mode;
+    const bool cover = mode == CrossPointSettings::COVER || mode == CrossPointSettings::COVER_CUSTOM;
+    EXPECT_EQ(settings.sleepScreenPolicy(true).directReaderWake, cover) << int(mode);
+    EXPECT_FALSE(settings.sleepScreenPolicy(false).directReaderWake) << int(mode);
+    // Cover never preserves the view or arms Quick Resume.
+    if (cover) {
+      EXPECT_FALSE(settings.sleepScreenPolicy(true).preserveView);
+      EXPECT_FALSE(settings.sleepScreenPolicy(true).resumeReader);
+    }
+  }
+}
+
+TEST(SleepScreenPolicy, OnlyAPowerButtonSplashBootBackIntoTheBookSkipsTheSplash) {
+  EXPECT_TRUE(sleep_wake::skipSplashForReader(true, true, true, true));
+  for (int mask = 0; mask < 15; ++mask) {
+    EXPECT_FALSE(sleep_wake::skipSplashForReader(mask & 1, mask & 2, mask & 4, mask & 8)) << mask;
+  }
+}
+
+TEST(SleepScreenPolicy, DirectReaderWakeIsAOneShotThatOnlyDropsTheSplash) {
+  const auto main = source("src/main.cpp");
+  const auto entry = main.substr(main.find("void enterDeepSleep("), main.find("// Boot paths") -
+                                                                         main.find("void enterDeepSleep("));
+  EXPECT_LT(entry.find("APP_STATE.directReaderWake = sleepPolicy.directReaderWake;"), entry.find("APP_STATE.saveToFile();"));
+  const auto setup = main.substr(main.find("void setup()"));
+  const auto decide = setup.find("sleep_wake::skipSplashForReader(APP_STATE.directReaderWake, wakeupReason == "
+                                 "HalGPIO::WakeupReason::PowerButton,");
+  ASSERT_NE(decide, std::string::npos);
+  // Decided after the routing inputs, consumed and saved before any painting.
+  EXPECT_LT(setup.find("const bool resumeReaderOnBoot ="), decide);
+  const auto consume = setup.find("APP_STATE.directReaderWake = false;", decide);
+  const auto display = setup.find("setupDisplayAndFonts(resume != BootResume::Splash, directReaderWake);");
+  ASSERT_NE(display, std::string::npos);
+  EXPECT_LT(consume, display);
+  EXPECT_NE(setup.find("if (!directReaderWake) activityManager.goToBoot();"), std::string::npos);
+  // The reader opens exactly as after the splash: no fast refresh, no Quick Resume skip.
+  EXPECT_NE(setup.find("activityManager.goToReader(path, allowFastInitialReaderRefresh, /*checkRemoteProgress=*/false,\n"
+                       "                               quickResumeSkipRenderRequested);"),
+            std::string::npos);
+  // A late Back still gets Home behind the splash; a critical sleep never arms it.
+  EXPECT_NE(setup.find("if (directReaderWake) activityManager.goToBoot();\n    activityManager.goHome();"),
+            std::string::npos);
+  const auto manager = source("src/activities/ActivityManager.cpp");
+  EXPECT_NE(manager.find("APP_STATE.directReaderWake = false;\n  return APP_STATE.saveToFile() && persisted;"),
+            std::string::npos);
+  // X3: one clean full sync for the first page instead of two promoted FULL paints.
+  const auto hal = source("lib/hal/HalDisplay.cpp");
+  const auto direct = hal.substr(hal.find("void HalDisplay::beginForDirectWake()"));
+  EXPECT_LT(direct.find("begin(false);"), direct.find("begin(true);"));
+  EXPECT_LT(direct.find("begin(true);"), direct.find("einkDisplay.requestResync(1);"));
+}
+
 TEST(SleepScreenPolicy, RetiredKeyStillPersistsButNeitherUiMutatesIt) {
   const auto list = source("src/SettingsList.h");
   const auto base = list.substr(0, list.find("inline bool settingHiddenOnThisBoard"));

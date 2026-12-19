@@ -95,6 +95,27 @@ panel waveform:
    until that SD scan returns. The private profile disables that misleading
    "background" work. The render task's normal page prewarm remains enabled
    and cancellable.
+
+   Instead, the reader preloads the next page on the render task
+   (`EpubReaderActivity::renderIdle()`, `IdlePrewarmPolicy.h`). About 400 ms
+   after a page is shown and after the last input, same chapter only, it scans
+   the next page (scan mode draws nothing) and loads its `.cpfont` glyphs from
+   SD under the render lock, so the turn's own prewarm finds them resident. On
+   the X4C a TTF/OTF reader face such as `KaiVector` is also rasterized ahead,
+   15 ms per slice with the lock released between slices, because the scan
+   alone never runs FreeType. The main loop keeps polling: any button, touch,
+   tilt or page-turner edge, and any render request, stops the step at its next
+   check, and the input is queued or handled as usual. Queued or automatic
+   turns, a building section, a lent framebuffer or a short heap postpone it
+   (bounded retries); it never draws, saves progress or changes settings. There
+   is no setting. The simulator's task shim ignores notification timeouts, so
+   the preload does not run there.
+
+   Evidence: each completed step logs `Idle preload: page N scan+sd ... seeks=
+   read=` or `... vector raster= in ...ms over ... slices`, and leaving the
+   reader logs session totals for the preload and for what page renders still
+   loaded (`sd_seeks`, `sd_read`, `raster`). Trace builds add `idle.scan`,
+   `idle.vector`, `idle.cancel` and `render.vector_raster` marks.
 3. **Text anti-aliasing defaults off.** On X3, anti-aliased text re-renders two
    grayscale planes and submits an additional grayscale waveform. Users may
    still enable it when visual smoothness matters more than page-turn latency;

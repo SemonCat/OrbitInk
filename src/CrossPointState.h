@@ -48,6 +48,10 @@ class CrossPointState : public PersistableStore<CrossPointState> {
   // next QuickResume boot to additionally gate skipping the initial page render; a stale/false
   // value here only ever falls back to the existing full render, never skips one incorrectly.
   bool quickResumeSkipRenderEligible = false;
+  // One-shot, written by every enterDeepSleep() (SleepScreenPolicy::directReaderWake) and cleared by
+  // the next interactive boot and by a critical-battery sleep: a power-button wake back into the
+  // reader after a Cover sleep skips the splash (main.cpp setup()). False falls back to the splash.
+  bool directReaderWake = false;
   // Despite the name (kept to avoid renaming a persisted JSON key), this now means "last
   // successful sync of any kind from any configured provider" -- KOReaderAutoSync's own
   // KOSync push/pull AND BookOrbitAutoSync's independent BookOrbit progress push/pull all update

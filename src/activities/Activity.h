@@ -34,6 +34,12 @@ class Activity {
 
   virtual void render(RenderLock&&) {}
 
+  // Optional deferred work on the render task, run after the activity called
+  // activityManager.scheduleIdleWork() and no render was requested meanwhile. The render lock is
+  // held (generation-tracked: lock.isStale() turns true on any new render request). It must draw
+  // nothing, change no visible or persisted state and return promptly; to continue, schedule again.
+  virtual void renderIdle(RenderLock&) {}
+
   // If immediate is true, the update will be triggered immediately.
   // Otherwise, it will be deferred until the end of the current loop iteration.
   virtual void requestUpdate(bool immediate = false);

@@ -65,6 +65,17 @@ class ActivityManager {
   static void renderTaskTrampoline(void* param);
   [[noreturn]] virtual void renderTaskLoop();
 
+  // Render-task idle work (Activity::renderIdle()). Armed only from the render task, by the current
+  // activity's render()/renderIdle(); disarmed by exitActivity(). While armed, the render task waits
+  // for a render request at most until idleWorkDueMs; a render request always wins.
+  std::atomic<bool> idleWorkArmed{false};
+  std::atomic<uint32_t> idleWorkDueMs{0};
+  uint32_t idleWorkWaitTicks() const;
+  void runIdleWork();
+  // Every main-loop pass with a button, touch, tilt or page-turner edge (noteUserInput()).
+  std::atomic<uint32_t> userInputCount{0};
+  std::atomic<uint32_t> lastUserInputAtMs{0};
+
   // Set by requestUpdateAndWait(); read and cleared by the render task after render completes.
   // Note: only one waiting task is supported at a time
   TaskHandle_t waitingTaskHandle = nullptr;
@@ -229,6 +240,15 @@ class ActivityManager {
   // Trigger a render and block until it completes.
   // Must NOT be called from the render task or while holding a RenderLock.
   void requestUpdateAndWait();
+
+  // Render task only (an activity's render() or renderIdle()): run the current activity's
+  // renderIdle() once no render has been requested for delayMs. Replaces any earlier schedule.
+  // The simulator's task shim ignores notification timeouts, so idle work never runs there.
+  void scheduleIdleWork(uint32_t delayMs);
+  // Main loop: this pass saw user input. Idle work started before it stops at its next check.
+  void noteUserInput();
+  uint32_t userInputGeneration() const { return userInputCount.load(std::memory_order_relaxed); }
+  uint32_t lastUserInputMs() const { return lastUserInputAtMs.load(std::memory_order_relaxed); }
 };
 
 extern ActivityManager activityManager;  // singleton, to be defined in main.cpp

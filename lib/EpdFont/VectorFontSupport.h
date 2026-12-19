@@ -1,6 +1,7 @@
 #pragma once
 
 #include <cstddef>
+#include <cstdint>
 
 // Runtime TTF/OTF/TTC rendering (FreeInkFont/FreeType through TtfEpdFont) is an X4C feature.
 // ORBITINK_VECTOR_FONTS is set only by the x4c_zh_tw_custom environment, which also links
@@ -32,8 +33,12 @@ constexpr bool psramSuffices(const size_t totalBytes, const size_t largestFreeBl
 #if CROSSPOINT_VECTOR_FONTS
 // Reads the live PSRAM heap (TtfEpdFont.cpp).
 bool vectorFontsUsable();
+// FreeType rasterizations since boot (glyph cache misses of every TtfEpdFont face). Trace evidence
+// for the reader's idle next-page preload: what it did ahead, and what page renders still did.
+uint32_t rasterizedGlyphs();
 #else
 constexpr bool vectorFontsUsable() { return false; }
+constexpr uint32_t rasterizedGlyphs() { return 0; }
 #endif
 
 }  // namespace vector_fonts

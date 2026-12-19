@@ -65,6 +65,7 @@ void CrossPointState::toJson(JsonDocument& doc) const {
   doc["lastSleepFromReader"] = lastSleepFromReader;
   doc["showBootScreen"] = showBootScreen;
   doc["quickResumeSkipRenderEligible"] = quickResumeSkipRenderEligible;
+  doc["directReaderWake"] = directReaderWake;
   doc["lastKoSyncEpochMinutes"] = lastKoSyncEpochMinutes;
   doc["koStatsServerId"] = koStatsServerId;
   doc["koStatsServerKind"] = koStatsServerKind;
@@ -143,6 +144,7 @@ bool CrossPointState::fromJson(JsonVariantConst doc) {
   lastSleepFromReader = doc["lastSleepFromReader"] | false;
   showBootScreen = doc["showBootScreen"] | true;
   quickResumeSkipRenderEligible = doc["quickResumeSkipRenderEligible"] | false;
+  directReaderWake = doc["directReaderWake"] | false;
   lastKoSyncEpochMinutes = doc["lastKoSyncEpochMinutes"] | static_cast<uint32_t>(0);
   // A pre-release state.json carrying the old 32-bit koStatsServerKey simply has no
   // koStatsServerId, so detection resets to UNKNOWN and re-probes -- the safe direction.

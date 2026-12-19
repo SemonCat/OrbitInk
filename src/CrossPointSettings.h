@@ -556,7 +556,7 @@ class CrossPointSettings : public PersistableStore<CrossPointSettings> {
   SleepScreenPolicy sleepScreenPolicy(bool fromReader) const {
     const auto screen = static_cast<uint8_t>(sleepScreen == COVER_CUSTOM ? (fromReader ? COVER : CUSTOM) : sleepScreen);
     const bool preserveView = screen == TRANSPARENT_OVERLAY || (screen == QUICK_RESUME && fromReader);
-    return {screen, fromReader, preserveView, preserveView && fromReader};
+    return {screen, fromReader, preserveView, preserveView && fromReader, fromReader && screen == COVER};
   }
 };
 

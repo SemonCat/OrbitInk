@@ -19,6 +19,11 @@ inline constexpr bool DEFAULT_TEXT_ANTI_ALIASING = false;
 // visible input stall rather than useful background work. The render task's
 // normal, cancellable page prewarm remains enabled.
 inline constexpr bool IDLE_PAGE_PREWARM_ENABLED = CROSSFADE_CUSTOM_ZH_TW == 0;
+// Where that main-loop path is off, the reader preloads the next page's glyphs on the render task
+// instead (EpubReaderActivity::renderIdle(), IdlePrewarmPolicy.h): ~400 ms after a page is shown
+// with no input, SD .cpfont glyphs and, on the X4C, TTF/OTF rasterizations. The main loop keeps
+// polling; any input or render request stops it at its next check. Always on, no setting.
+inline constexpr bool RENDER_TASK_PAGE_PREWARM_ENABLED = !IDLE_PAGE_PREWARM_ENABLED;
 
 constexpr uint32_t sizeBit(const uint8_t pointSize) {
   return pointSize < 32 ? (uint32_t{1} << pointSize) : 0;
