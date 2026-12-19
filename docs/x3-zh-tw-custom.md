@@ -108,8 +108,9 @@ panel waveform:
    check, and the input is queued or handled as usual. Queued or automatic
    turns, a building section, a lent framebuffer or a short heap postpone it
    (bounded retries); it never draws, saves progress or changes settings. There
-   is no setting. The simulator's task shim ignores notification timeouts, so
-   the preload does not run there.
+   is no setting. The pinned simulator's task shim ignores notification
+   timeouts, so the host build waits through the owned
+   `sim/CrossFadeSimHal/SimTaskNotify.h` adapter and runs the preload too.
 
    Evidence: each completed step logs `Idle preload: page N scan+sd ... seeks=
    read=` or `... vector raster= in ...ms over ... slices`, and leaving the

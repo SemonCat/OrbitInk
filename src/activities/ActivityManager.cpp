@@ -36,7 +36,22 @@
 #include "util/ProgressSyncNetwork.h"
 #include "util/ProgressSyncDeferred.h"
 
+#ifdef SIMULATOR
+#include <SimTaskNotify.h>
+#endif
+
 static portMUX_TYPE activityManagerSpinlock = portMUX_INITIALIZER_UNLOCKED;
+
+// The render task's wait for a render request, at most `ticks` (portMAX_DELAY: no idle work).
+// Returns 0 on a timeout without one. The simulator's shim ignores timeouts, so the host uses the
+// owned timed adapter (sim/CrossFadeSimHal/SimTaskNotify.h); devices use native FreeRTOS.
+static uint32_t waitForRenderRequest(const uint32_t ticks) {
+#ifdef SIMULATOR
+  return crossfadeSimTaskNotifyTake(ticks);
+#else
+  return ulTaskNotifyTake(pdTRUE, ticks);
+#endif
+}
 
 void ActivityManager::begin() {
 #if defined(configNUM_CORES) && configNUM_CORES > 1
@@ -92,7 +107,7 @@ void ActivityManager::runIdleWork() {
 void ActivityManager::renderTaskLoop() {
   while (true) {
     // A timeout (0) with no notification is the idle slot; any notification is a render request.
-    if (ulTaskNotifyTake(pdTRUE, idleWorkWaitTicks()) == 0) {
+    if (waitForRenderRequest(idleWorkWaitTicks()) == 0) {
       runIdleWork();
       continue;
     }

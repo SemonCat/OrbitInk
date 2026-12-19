@@ -113,7 +113,13 @@ TEST(IdlePrewarmPolicy, VectorFacesGetTheRasterStageAfterTheScan) {
 TEST(IdlePrewarmWiring, TheRenderTaskRunsIdleWorkOnlyOnATimeoutAndNeverWaitsForTheLock) {
   const auto loop = between(kManager, "void ActivityManager::renderTaskLoop()", "\n}\n");
   ASSERT_FALSE(loop.empty());
-  EXPECT_NE(loop.find("if (ulTaskNotifyTake(pdTRUE, idleWorkWaitTicks()) == 0) {"), std::string::npos);
+  EXPECT_NE(loop.find("if (waitForRenderRequest(idleWorkWaitTicks()) == 0) {"), std::string::npos);
+  // Devices wait on native FreeRTOS; the host on the owned timed adapter (the pinned shim ignores
+  // timeouts, so idle work would never run there).
+  const auto wait = between(kManager, "static uint32_t waitForRenderRequest(", "\n}\n");
+  EXPECT_NE(wait.find("#ifdef SIMULATOR\n  return crossfadeSimTaskNotifyTake(ticks);\n#else\n"
+                      "  return ulTaskNotifyTake(pdTRUE, ticks);\n#endif"),
+            std::string::npos);
   EXPECT_LT(loop.find("runIdleWork();"), loop.find("currentActivity->render(std::move(lock));"));
   const auto run = between(kManager, "void ActivityManager::runIdleWork()", "\n}\n");
   EXPECT_NE(run.find("if (!idleWorkArmed.exchange(false)) return;"), std::string::npos);
@@ -193,4 +199,38 @@ TEST(IdlePrewarmWiring, X4cVectorFacesAreRasterizedInSlicesNotOnlyScanned) {
   const auto fault = between(ttf, "const EpdGlyph* TtfEpdFont::faultGlyph(", "\n}\n");
   EXPECT_LT(fault.find("rasterizeGlyph26_6"), fault.find("++vector_fonts::glyphRasterizations;"));
   EXPECT_NE(between(ttf, "const EpdGlyph* TtfEpdFont::missThunk(", "\n}\n").find("faultGlyph"), std::string::npos);
+}
+
+TEST(IdlePrewarmWiring, TheSimulatorAdapterHonoursTimeoutsWithTheShimsOwnNotifyState) {
+  const auto adapter = source("sim/CrossFadeSimHal/SimTaskNotify.h");
+  ASSERT_FALSE(adapter.empty());
+  EXPECT_NE(adapter.find("#ifdef SIMULATOR"), std::string::npos);
+  EXPECT_NE(adapter.find("std::unique_lock<std::mutex> lock(task->mtx);"), std::string::npos);
+  EXPECT_NE(adapter.find("if (ticksToWait == portMAX_DELAY) {\n    task->cv.wait(lock, notified);"),
+            std::string::npos);
+  EXPECT_NE(adapter.find("task->cv.wait_for(lock, std::chrono::milliseconds("), std::string::npos);
+  EXPECT_NE(adapter.find("portTICK_PERIOD_MS"), std::string::npos);
+  EXPECT_NE(adapter.find("return 0;"), std::string::npos);
+  EXPECT_NE(adapter.find("task->notifyCount--;\n  return 1;"), std::string::npos);
+}
+
+TEST(SimulatorWakeReason, TheFirstWakeCauseServesEveryCallInTheProcess) {
+  // setup() asks for the wake reason more than once; the simulator's own getter consumes its
+  // power-button marker, so the owned adapter resolves it once and repeats it.
+  const auto compat = source("sim/CrossFadeSimHal/HalGPIOCompat.cpp");
+  const auto body = between(compat, "HalGPIO::WakeupReason HalGPIO::crossfadeWakeupReason() const {", "\n}\n");
+  ASSERT_FALSE(body.empty());
+  EXPECT_NE(body.find("static const WakeupReason reason = [this] {"), std::string::npos);
+  EXPECT_NE(body.find("return timerWake ? WakeupReason::Timer : simulated;"), std::string::npos);
+  EXPECT_NE(body.find("return reason;"), std::string::npos);
+  size_t calls = 0;
+  for (auto at = body.find("getWakeupReason()"); at != std::string::npos; at = body.find("getWakeupReason()", at + 1)) {
+    ++calls;
+  }
+  EXPECT_EQ(calls, 1u) << "the consuming simulator getter runs once, inside the one-time initializer";
+  const auto main = source("src/main.cpp");
+  const auto setup = main.substr(main.find("void setup()"));
+  EXPECT_LT(setup.find("if (gpio.getWakeupReason() == HalGPIO::WakeupReason::Timer)"),
+            setup.find("const auto wakeupReason = gpio.getWakeupReason();"))
+      << "the early timer check runs first; the wake switch must still see the same cause";
 }
