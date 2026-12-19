@@ -23,6 +23,7 @@
 #include "activities/settings/BookOrbitSettingsActivity.h"
 #include "activities/settings/BookOrbitSetupGuideActivity.h"
 #include "activities/settings/BookOrbitSetupPolicy.h"
+#include "activities/settings/ZhTwHqFontActivity.h"
 #include "components/CompactHeader.h"
 #include "components/HeaderDate.h"
 #include "components/UITheme.h"
@@ -57,6 +58,14 @@ void BookOrbitHomeActivity::onEnter() {
   if (BookOrbitSetupPolicy::shouldShowGuide(CrossPointSettings::isBookOrbitHomeTheme(SETTINGS.uiTheme), missing,
                                             SETTINGS.bookOrbitSetupGuideDismissed != 0)) {
     startActivityForResult(std::make_unique<BookOrbitSetupGuideActivity>(renderer, mappedInput),
+                           [this](const ActivityResult&) { onEnter(); });
+    return;
+  }
+  // zh-TW high-quality font: once, on the first normal Home after an install or upgrade
+  // (zh_tw_hq_font::beginAutoRun, docs/zh-tw-hq-font.md). It returns here via onEnter().
+  if (zh_tw_hq_font::beginAutoRun()) {
+    startActivityForResult(std::make_unique<ZhTwHqFontActivity>(renderer, mappedInput, *zh_tw_hq_font::boardPackage(),
+                                                                ZhTwHqFontActivity::Mode::Auto),
                            [this](const ActivityResult&) { onEnter(); });
     return;
   }

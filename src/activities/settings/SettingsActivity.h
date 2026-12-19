@@ -36,6 +36,7 @@ enum class SettingAction {
   ControlsPower,
   ControlsTouch,
   About,
+  ZhTwHqFont,
 };
 
 struct SettingInfo {

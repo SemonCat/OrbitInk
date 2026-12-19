@@ -21,6 +21,7 @@
 #include "PinnedBookStore.h"
 #include "RecentBooksStore.h"
 #include "activities/reader/EpubReaderUtils.h"
+#include "activities/settings/ZhTwHqFontActivity.h"
 #include "components/UITheme.h"
 #include "components/themes/dashboard/DashboardTheme.h"
 #include "components/themes/lyra/LyraCarouselTheme.h"
@@ -321,6 +322,15 @@ void HomeActivity::stepDashboardBrowse(const int delta) {
 
 void HomeActivity::onEnter() {
   Activity::onEnter();
+
+  // zh-TW high-quality font: once, on the first normal Home after an install or upgrade
+  // (zh_tw_hq_font::beginAutoRun, docs/zh-tw-hq-font.md). It returns here via onEnter().
+  if (zh_tw_hq_font::beginAutoRun()) {
+    startActivityForResult(std::make_unique<ZhTwHqFontActivity>(renderer, mappedInput, *zh_tw_hq_font::boardPackage(),
+                                                                ZhTwHqFontActivity::Mode::Auto),
+                           [this](const ActivityResult&) { onEnter(); });
+    return;
+  }
 
   showKoSyncSuccess = KOReaderAutoSync::consumeSuccessNotice();
   if (showKoSyncSuccess) koSyncSuccessTime = millis();

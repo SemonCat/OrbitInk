@@ -64,7 +64,10 @@ Result get(const char* url, const char* userAgent, size_t maxBytes, size_t expec
 // caller's own size/SHA-256/image validation covers every byte; nothing partial is ever accepted.
 // `diag->detail` names why the last attempt stopped (HEADER_*, PEER_CLOSED, TLS_READ_ERROR, BODY_IDLE,
 // RESUME_BAD_*), `diag->resumes` how many extra requests ran, `retryStop` why retrying ended.
+// `startOffset` > 0 continues a file whose first `startOffset` bytes the caller already holds (the HQ
+// font installer's .part file): the first request already asks for that range and needs the exact 206.
+// A server that does not honour it fails with BAD_RESPONSE / HTTP_STATUS, never with other bytes.
 Result getResumable(const char* url, const char* userAgent, size_t expectedLength, DataFn onData, void* ctx,
-                    int* lastStatus = nullptr, ota_diagnostics::Record* diag = nullptr);
+                    int* lastStatus = nullptr, ota_diagnostics::Record* diag = nullptr, uint64_t startOffset = 0);
 
 }  // namespace ota_fetch

@@ -359,6 +359,7 @@ void TextSettingsActivity::activateRow(int row) {
         // SD write happens outside its RenderLock.
         if (currentFamilyIndex_ == row) {
           SETTINGS.zhTwEmbeddedFontAuto = 0;  // the user's family; see SettingsList.h
+          SETTINGS.zhTwHqFontAuto = 0;
           SETTINGS.saveToFile();
         }
         requestUpdate();
@@ -366,6 +367,7 @@ void TextSettingsActivity::activateRow(int row) {
         // Confirming the family the zh-TW profile picked makes it the user's choice, so a
         // complete SD package found later no longer replaces it.
         SETTINGS.zhTwEmbeddedFontAuto = 0;
+        SETTINGS.zhTwHqFontAuto = 0;
         SETTINGS.saveToFile();
       }
       break;

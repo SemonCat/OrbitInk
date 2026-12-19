@@ -5,6 +5,8 @@ The standard X3 and X4C zh-TW images read Chinese only with the seven
 [x3-zh-tw-custom.md](x3-zh-tw-custom.md)). The **embedded variant** carries the font in
 the image instead. A blank SD card boots straight into the Traditional Chinese UI and
 reads Chinese EPUBs: no fonts folder, network, copy or download is needed.
+Each board can additionally download a higher-quality font once, see [zh-tw-hq-font.md](zh-tw-hq-font.md);
+the embedded font stays the offline fallback.
 
 ## Who builds and signs it
 

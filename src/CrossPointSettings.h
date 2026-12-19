@@ -438,6 +438,13 @@ class CrossPointSettings : public PersistableStore<CrossPointSettings> {
   // X4C embedded-font images only: the one-time reader quality step ran (CustomZhTwProfile::
   // x4cEmbeddedReaderMigration). Set once, never cleared; later choices are the user's.
   uint8_t zhTwX4cReaderProfileApplied = 0;
+  // zh-TW high-quality font (ZhTwHqFont.h): the automatic first-Home run was started once (recorded
+  // before any network use, so it never repeats; Settings can always run it again).
+  uint8_t zhTwHqFontAutoDone = 0;
+  // 1 while the reader font is the HQ family because the installer replaced the profile's embedded
+  // default with it. A family the user picks clears it. When that family is gone or does not load,
+  // embedded images read with OrbitInk Kai again (SdCardFontSystem::begin).
+  uint8_t zhTwHqFontAuto = 0;
   // The first-run BookOrbit setup guide was handled: the user chose "Later", or BookOrbit was seen fully
   // configured once. Set once, never cleared (clearing credentials does not reset it); separate from the
   // credentials. See BookOrbitSetupPolicy.h and BookOrbitSetupGuideActivity::recordHandledIfConfigured.

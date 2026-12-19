@@ -1,0 +1,60 @@
+#pragma once
+
+#include "activities/Activity.h"
+#include "util/ZhTwHqFontInstaller.h"
+
+// Downloads, verifies and installs this board's zh-TW high-quality font, then applies it when the
+// reader font is still the zh-TW profile's managed default (docs/zh-tw-hq-font.md).
+//
+// Mode::Auto is started once by Home on the first boot to Home after an install or upgrade: with a
+// saved network it connects and downloads on its own; without one it asks first (Confirm connects,
+// Back skips). Mode::Manual is the Settings entry, always available: it is also the retry. Both
+// reuse what an earlier run left on the card, and neither connects when the card lacks the space.
+//
+// Back is read while files are hashed and while data arrives. During a TLS connect or a stalled
+// transfer (up to the 20 s ota_fetch idle timeout) it is seen only once data flows again or the
+// request ends, so a held Back stops the run there; a short press in that window can be missed.
+//
+// Leaving the screen with Wi-Fi up, or after the font changed, restarts silently to Home: that frees
+// the TLS heap and loads the new font through the normal boot path (SdCardFontSystem::begin).
+class ZhTwHqFontActivity final : public Activity {
+ public:
+  enum class Mode : uint8_t { Auto, Manual };
+
+  ZhTwHqFontActivity(GfxRenderer& renderer, MappedInputManager& mappedInput, const ZhTwHqFont::Package& package,
+                     Mode mode)
+      : Activity("ZhTwHqFont", renderer, mappedInput), installer_(package), mode_(mode) {}
+
+  void onEnter() override;
+  void onExit() override;
+  void loop() override;
+  void render(RenderLock&&) override;
+  bool preventAutoSleep() override { return busy(); }
+  bool skipLoopDelay() override { return busy(); }
+
+ private:
+  enum class State : uint8_t { Checking, Offer, Wifi, Downloading, Done, Failed };
+
+  zh_tw_hq_font::Installer installer_;
+  const Mode mode_;
+  volatile State state_ = State::Checking;
+  volatile bool cancel_ = false;
+  zh_tw_hq_font::Result failure_ = zh_tw_hq_font::Result::OK;
+  bool applied_ = false;       // the reader font changed to the HQ family
+  bool needRestart_ = false;   // files moved into the family folder or settings changed
+  bool wifiStarted_ = false;
+  bool workPending_ = false;   // loop() runs the next blocking step
+  int lastPaintKey_ = -1;
+
+  bool busy() const { return state_ == State::Checking || state_ == State::Downloading; }
+  void setState(State s);
+  void runCheck();
+  void startNetwork();
+  void onWifiResult(bool connected);
+  void runDownload();
+  void finishInstall();
+  void fail(zh_tw_hq_font::Result r);
+  zh_tw_hq_font::Installer::Hooks hooks();
+  static void onProgress(void* ctx);
+  static void beforeNetwork(void* ctx);
+};

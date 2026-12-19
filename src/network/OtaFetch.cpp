@@ -277,9 +277,10 @@ Result get(const char* urlText, const char* userAgent, const size_t maxBytes, co
 }
 
 Result getResumable(const char* urlText, const char* userAgent, const size_t expectedLength, const DataFn onData,
-                    void* ctx, int* lastStatus, ota_diagnostics::Record* diag) {
+                    void* ctx, int* lastStatus, ota_diagnostics::Record* diag, const uint64_t startOffset) {
   if (expectedLength == 0) return Result::BAD_URL;  // resume needs the signed total to validate against
-  uint64_t delivered = 0;
+  if (startOffset >= expectedLength) return Result::BAD_URL;
+  uint64_t delivered = startOffset;
   int resumes = 0;
   int noProgressAttempts = 0;
   while (true) {
