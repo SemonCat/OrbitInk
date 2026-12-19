@@ -3,12 +3,15 @@
 The embedded OrbitInk Kai keeps every zh-TW image readable offline. On top of it, each board can
 download one fixed high-quality font package and read with it:
 
-| Board | Family folder | Files |
-|---|---|---|
-| X3 | `OrbitInkKaiHD` | `OrbitInkKaiHD_{14,18,20,22,24,26,28}.cpfont` (2-bit v4, public charset; 14 pt is the UI size only) + `OrbitInkKaiHD-OFL.txt`, about 52 MB |
-| X4C | `KaiVector` | `GuanKiapTsingKhai.ttf` (original V1.20, vector path) + `KaiVector-OFL.txt`, about 14 MB |
+| Board | Family folder | Files | Release |
+|---|---|---|---|
+| X3 | `OrbitInkKaiHD` | `OrbitInkKaiHD_{14,18,20,22,24,26,28}.cpfont` (2-bit v4, public charset; 14 pt is the UI size only) + `OrbitInkKaiHD-OFL.txt`, about 52 MB | `orbitink-fonts-v1` |
+| X4C (current) | `KaiPixel` | `KaiPixel_{10,12,14,16,18,20,22,24,26,28}.cpfont` (2-bit v4, 4 styles, 22,551 codepoints) + `KaiPixel-OFL.txt`, 345,092,986 bytes (about 329 MiB) | `orbitink-fonts-v2` |
+| X4C (legacy, kept) | `KaiVector` | `GuanKiapTsingKhai.ttf` (original V1.20, vector path) + `KaiVector-OFL.txt`, about 14 MB | `orbitink-fonts-v1` |
 
-- Source: `https://github.com/SemonCat/OrbitInk/releases/download/orbitink-fonts-v1/<basename>`.
+- Source: `https://github.com/SemonCat/OrbitInk/releases/download/<release>/<basename>`. Both
+  releases are immutable. The X3 and KaiVector keep `orbitink-fonts-v1`; only the X4C KaiPixel
+  package uses `orbitink-fonts-v2`.
 - No manifest is downloaded. Names, lengths and SHA-256 are compiled in
   (`lib/CustomZhTwProfile/ZhTwHqFont.h`). A new font release needs a new firmware.
 - Downloads use the OTA's bounded GitHub fetch (`ota_fetch`): https on the GitHub hosts only, an
@@ -35,6 +38,85 @@ download one fixed high-quality font package and read with it:
     the request ends, so hold Back until "正在停止..." appears.
 - **From Settings, any time:** Settings → Reader → 高畫質中文字型 (zh-TW builds whose board
   has a package). This is the retry, and the way for every other user to install the font.
+
+## X4C: KaiPixel replaces KaiVector
+
+KaiPixel is the same GuanKiapTsingKhai V1.20 design, pre-rendered by the X4C's own TTF rasterizer
+into one `.cpfont` per reader size (regular, bold, italic, bold italic, 2-bit). It reads like
+KaiVector without FreeType work on the device: page glyphs come from the card, not from a
+rasterizer. KaiVector is no longer offered for download, but its definition stays in the firmware,
+its files are never deleted, and it can still be picked by hand.
+
+- **Who gets it automatically, once** (`zhTwHqFontPixelAutoDone`, its own marker): a device whose
+  reader font is still the untouched embedded default and whose v1 automatic run never started,
+  and a device whose reader font is the KaiVector the v1 run applied (`zhTwHqFontAuto`; its
+  `zhTwHqFontAutoDone` may already be 1). The same first-Home rules apply: a normal cold boot to
+  Home only, never on a reader wake. A device that skipped or failed the v1 offer, and every user
+  choice (KaiVector picked by hand, any other family, OrbitInk Kai picked again), is left alone;
+  Settings → Reader → 高畫質中文字型 installs it for them and is the retry.
+- **It shows its size, then starts by itself.** Packages above 64 MiB
+  (`ZhTwHqFont::AUTO_ASK_ABOVE_BYTES`) first show the offer screen with the size still to
+  download. With a saved Wi-Fi network (and the battery allowing unattended work) the screen also
+  says, once, that the download starts by itself in 10 s (`AUTO_START_DELAY_MS`); with no Back
+  press by then it connects and downloads as the v1 run did. Confirm starts it at once; Back
+  (pressed or held) skips, and the offer does not come back by itself. Without a saved network it
+  waits for Confirm and never scans on its own. The Settings entry never shows the offer. The v1
+  packages keep downloading on their own as before.
+- **Size and conditions.** About 329 MiB, plus a 4 MiB reserve, must be free on the card before
+  Wi-Fi starts. The transfer and the read-back check of every file take many minutes on a good
+  network (not measured on hardware yet); keep the device charged and on the screen. Back stops
+  the run; downloaded parts are kept and the next run resumes them with HTTP Range requests.
+  Nothing is downloaded twice, and nothing is checked at boot: files are hashed only during a run
+  (a later run re-reads the installed files once to confirm them, which takes a while for 329 MiB).
+- **Only with PSRAM.** Each style has 6,125 intervals including codepoints beyond the BMP, more
+  than the 4,096 an internal-RAM table allows. The X4C installs a PSRAM allocator at boot
+  (`SdFontPsram.h`) and loads such tables (up to 8,192 intervals) from PSRAM only, one table shared
+  by every style and size of the family (73.5 KB). Without working PSRAM the package is not
+  offered and an installed KaiPixel does not load; there is no internal-RAM fallback.
+- **Sizes.** KaiPixel has exactly ten sizes, 10, 12, ... 28 pt, and never more
+  (`KAI_PIXEL_MAX_POINT_SIZE`): the size menu offers those even if a vector file is copied into its
+  folder. Vector families picked by hand keep every vector size (10 to 36 pt).
+- **Activation.** The embedded default becomes KaiPixel with text AA on, as before. A managed
+  KaiVector becomes KaiPixel with text AA, size, spacing and every other setting as they were.
+  `zhTwHqFontReplacedLegacy` records the switch. Activation never writes the size: a stored 30, 32
+  or 36 pt is changed to 28 pt only when KaiPixel actually loads at the next boot. A failed
+  install, or a KaiPixel that does not load, leaves the stored size as it was.
+- **Fallback.** If the applied KaiPixel is gone or does not load at boot, a device that came from
+  KaiVector reads with KaiVector again (still managed, so a later run can apply KaiPixel again),
+  and otherwise, or when KaiVector fails too, with the embedded font.
+- **A KaiPixel picked by hand is kept.** When it does not load (no PSRAM this boot, a refused
+  PSRAM allocation, a damaged file), this boot reads with the embedded OrbitInk Kai (the built-in
+  font on an image without it) while the setting keeps KaiPixel and its size; the next boot or
+  font change tries KaiPixel again. Only missing files clear it, as for every family.
+- **Recognised by name.** The boot fallback and the selection rules identify KaiPixel and
+  KaiVector by their family names (`KAI_PIXEL_FAMILY`, `KAI_VECTOR_FAMILY`). The X4C installer
+  uses only the KaiPixel package; the v1 KaiVector descriptors and URL stay defined for reference
+  but the X4C code never refers to them, and the X3 code never refers to KaiPixel's.
+- **Card conflicts.** On the X4C any vector file in `KaiPixel/` that is not part of the package
+  stops the run (it would render instead of the `.cpfont` files), as does a different file with a
+  package name.
+
+## X4C: cross-page glyph cache (PSRAM)
+
+Each loaded `.cpfont` keeps the glyphs it read from the card (record and bitmap) in one PSRAM block
+(`SdGlyphCache.h`): 1 MiB of bitmaps and 4,096 entries for the reader size (about 2,900 glyphs at
+20 pt, 1,500 at 28 pt), 192 KiB and 1,024 entries for a UI size. A page, the page after it, a page
+turned back to, and on-demand misses copy cached glyphs from PSRAM instead of seeking on the card,
+also when consecutive pages share no glyphs. The page arena and next-page preload work as before;
+the cache only replaces SD reads.
+
+- Bounded: all caches together hold at most 2 MiB (`GLYPH_CACHE_TOTAL_MAX_BYTES`), and a cache is
+  only allocated while at least 2 MiB of the largest free PSRAM block stays free for TTF faces and
+  gray planes. When either bound refuses, or the allocation fails, the font reads from SD as
+  without the cache and does not retry until the next release.
+- Oldest glyphs leave first when it is full (FIFO); a hit does not refresh a glyph.
+- Released with the other transient font caches: before every Wi-Fi/TLS session (sync, OTA,
+  this installer), for sleep images and dictionaries, on a new load and on unload. The next glyph
+  read from SD allocates it again, so the first pages after a wake read from the card.
+- Keyed by style and codepoint within one loaded file: another size, another family or a reloaded
+  file starts empty. Interval tables, advance tables and the X3 are unaffected; without a PSRAM
+  allocator (X3, simulator, X4C without PSRAM) nothing is allocated.
+- Trace builds report `render.prewarm_cache` (glyphs, bytes copied from the cache).
 
 ## What it changes
 
@@ -80,6 +162,16 @@ download one fixed high-quality font package and read with it:
 
 ## Checks
 
+- `zh_tw_hq_font_pixel_tests` covers the KaiPixel package contract, its auto-run, activation and
+  fallback rules, byte accounting and wiring; set `ORBITINK_HQ_FONT_V2_MANIFEST=<manifest.tsv>` to
+  compare it with the v2 release. `KaiPixelRegistryTest` discovers the package on an X4C zh-TW
+  registry. `SdGlyphCacheTest` covers the PSRAM interval allowance and the glyph cache on the real
+  `SdCardFont.cpp`; set `ORBITINK_KAIPIXEL_DIR` to a folder with `KaiPixel_10.cpfont` and
+  `KaiPixel_14.cpfont` to load the released files.
+  `ZhTwHqFontPixelFixesTest.cpp` (same executable) covers the timed start of the offer, the
+  family-name identification, the 28 pt ceiling and the kept hand-picked KaiPixel;
+  `KaiPixelSizesTest.cpp` checks the size menu on the real registry; `PsramHeadersTest{SdFirst,
+  SdkFirst}` compiles the SDK's `FontPsram.h` with `SdFontPsram.h` in both include orders.
 - `zh_tw_custom_profile_tests` (`ZhTwHqFontTest.cpp`) covers the package contract, the managed and
   auto-run rules, file classification, the free-space and range-refusal rules and the source
   wiring. Set

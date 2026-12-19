@@ -18,6 +18,7 @@
 #include "activities/network/WifiSelectionActivity.h"
 #include "components/UITheme.h"
 #include "fontIds.h"
+#include "util/LowBatteryGuard.h"
 
 using zh_tw_hq_font::Installer;
 using zh_tw_hq_font::Phase;
@@ -121,8 +122,16 @@ void ZhTwHqFontActivity::runCheck() {
     workPending_ = true;
     return;
   }
-  if (mode_ == Mode::Auto && WIFI_STORE.getCredentialCount() == 0) {
-    setState(State::Offer);  // nothing to connect to on its own: ask, never scan uninvited
+  // Ask first: nothing to connect to on its own (never scan uninvited), or a package so large
+  // (KaiPixel, ZhTwHqFont::autoRunAsksFirst) that the screen shows its size first. With a saved
+  // network that offer starts the download by itself after ZhTwHqFont::AUTO_START_DELAY_MS unless
+  // Back is pressed (ZhTwHqFont::offerStartsByItself); without one it waits for Confirm.
+  const bool savedNetwork = WIFI_STORE.getCredentialCount() > 0;
+  if (mode_ == Mode::Auto && (!savedNetwork || ZhTwHqFont::autoRunAsksFirst(installer_.bytesToDownload()))) {
+    offerStartsByItself_ = ZhTwHqFont::offerStartsByItself(
+        true, savedNetwork, LowBatteryGuard::unattendedAllowed() && !LowBatteryGuard::warning());
+    offerShownAt_ = millis();
+    setState(State::Offer);
     activityManager.requestIdleTimerReset();
     return;
   }
@@ -202,14 +211,27 @@ void ZhTwHqFontActivity::loop() {
   const bool back = mappedInput.wasPressed(MappedInputManager::Button::Back);
   const bool confirm = mappedInput.wasPressed(MappedInputManager::Button::Confirm);
   switch (state_) {
-    case State::Offer:
-      if (confirm) {
-        startNetwork();
-      } else if (back) {
-        LOG_INF("HQF", "Skipped; Settings can download it later");
-        finish();
+    case State::Offer: {
+      // Back pressed or still held always wins over Confirm and the countdown.
+      const bool backNow = back || mappedInput.isPressed(MappedInputManager::Button::Back);
+      switch (ZhTwHqFont::offerStep(offerStartsByItself_, millis() - offerShownAt_, backNow, confirm)) {
+        case ZhTwHqFont::OfferStep::Skip:
+          LOG_INF("HQF", "Skipped; Settings can download it later");
+          finish();
+          break;
+        case ZhTwHqFont::OfferStep::Connect:
+          if (!confirm) {
+            LOG_INF("HQF", "No Back within %u s: downloading",
+                    static_cast<unsigned>(ZhTwHqFont::AUTO_START_DELAY_MS / 1000));
+          }
+          offerStartsByItself_ = false;
+          startNetwork();
+          break;
+        case ZhTwHqFont::OfferStep::Wait:
+          break;
       }
       break;
+    }
     case State::Done:
       if (confirm || back) finish();
       break;
@@ -313,6 +335,14 @@ void ZhTwHqFontActivity::render(RenderLock&&) {
                                 megabytes(installer_.bytesToDownload()).c_str());
       renderer.drawCenteredText(UI_10_FONT_ID, centerY + lineHeight + metrics.verticalSpacing * 2,
                                 tr(STR_HQ_FONT_LATER_HINT));
+      if (offerStartsByItself_) {
+        // Drawn once: the countdown is announced, not animated (e-ink).
+        char autoStart[96];
+        snprintf(autoStart, sizeof(autoStart), tr(STR_HQ_FONT_AUTO_START),
+                 static_cast<unsigned>(ZhTwHqFont::AUTO_START_DELAY_MS / 1000));
+        renderer.drawCenteredText(UI_10_FONT_ID, centerY + lineHeight * 2 + metrics.verticalSpacing * 3, autoStart,
+                                  true, EpdFontFamily::BOLD);
+      }
       const auto labels = mappedInput.mapLabels(tr(STR_HQ_FONT_SKIP), tr(STR_CONNECT), "", "");
       GUI.drawButtonHints(renderer, labels.btn1, labels.btn2, labels.btn3, labels.btn4);
       break;

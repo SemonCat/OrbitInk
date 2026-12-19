@@ -1,11 +1,13 @@
 #pragma once
 
 #include <cstdint>
+#include <memory>
 #include <string>
 #include <vector>
 
 #include "EpdFont.h"
 #include "EpdFontData.h"
+#include "SdGlyphCache.h"
 
 // On-disk binary format version for .cpfont files. Defined as a preprocessor
 // macro (rather than a constexpr) so it can be stringified into the SD-fonts
@@ -26,6 +28,21 @@ class SdCardFont {
   using CancellationCallback = bool (*)(const void*);
   static constexpr int PREWARM_FAILED = -1;
   static constexpr int PREWARM_CANCELLED = -2;
+
+  // Interval records a style may have. Up to MAX_INTERVALS the lookup table is allocated as
+  // always (internal RAM on the X3). Above it, and up to MAX_PSRAM_INTERVALS, a style loads only
+  // while a PSRAM allocator is installed (SdFontPsram.h, the X4C), and its table is allocated from
+  // PSRAM only: if that fails, the file does not load. A larger table never loads.
+  static constexpr uint32_t MAX_INTERVALS = 4096;
+  static constexpr uint32_t MAX_PSRAM_INTERVALS = 8192;
+
+  // Cross-page glyph cache (SdGlyphCache.h, PSRAM only): bitmap ring bytes and entries for the
+  // reader-size font and for an additional (UI) size. A 2-bit 20 pt CJK glyph is about 350 bytes,
+  // so the reader cache holds about 2,900 such glyphs (about 1,500 at 28 pt).
+  static constexpr uint32_t READER_GLYPH_CACHE_BYTES = 1024u * 1024u;
+  static constexpr uint16_t READER_GLYPH_CACHE_ENTRIES = 4096;
+  static constexpr uint32_t UI_GLYPH_CACHE_BYTES = 192u * 1024u;
+  static constexpr uint16_t UI_GLYPH_CACHE_ENTRIES = 1024;
 
   SdCardFont() = default;
   ~SdCardFont();
@@ -100,6 +117,16 @@ class SdCardFont {
   // when font/size/family/glyph-table state changes.
   void clearPersistentCache();
 
+  // Turns on the cross-page PSRAM glyph cache for this font with the reader or the UI budget.
+  // No-op (returns false) without a PSRAM allocator (SdFontPsram.h): the X3 never has one. The
+  // PSRAM block itself is allocated by the first glyph read from SD; it is freed by
+  // releaseTransientRenderCache(), a new load() and destruction. Survives load().
+  bool enableGlyphCache(bool readerSize);
+  // The cache object (nullptr until enableGlyphCache() succeeded). Tests and diagnostics.
+  const SdGlyphCache* glyphCache() const { return glyphCache_.get(); }
+  // A PSRAM allocator is installed: large interval tables and glyph caches are possible.
+  static bool psramAvailable();
+
   // Returns pointer to the managed EpdFont for a given style.
   // Returns nullptr if the style is not present.
   EpdFont* getEpdFont(uint8_t style = 0);
@@ -142,6 +169,11 @@ class SdCardFont {
     // page's arena instead of reading them from SD again.
     uint32_t reusedGlyphs = 0;
     uint32_t reusedBitmapBytes = 0;
+    // Glyphs (and their bitmap bytes, included in bitmapBytes) a prewarm copied from the
+    // cross-page PSRAM glyph cache instead of reading them from SD; on-demand misses it served.
+    uint32_t cachedGlyphs = 0;
+    uint32_t cachedBitmapBytes = 0;
+    uint32_t overflowCacheHits = 0;
   };
   void logStats(const char* label = "SDCF");
   void resetStats();
@@ -200,6 +232,9 @@ class SdCardFont {
     // style owns its table privately. Styles of one file and sizes of one family almost always
     // cover the same codepoints; on a CJK family each copy is several KB to tens of KB.
     int8_t sharedTableSlot = -1;
+    // The lookup table came from PSRAM (SdFontPsram.h: more than MAX_INTERVALS intervals) and is
+    // freed there.
+    bool lookupInPsram = false;
 
     // Persistent kern-class + ligature tables (lazy-loaded on first prewarm).
     // The full kern MATRIX is NOT resident — on Literata-class fonts a single
@@ -322,6 +357,8 @@ class SdCardFont {
                              const uint32_t* sortedRequested, uint32_t requestedCount);
 
   Stats stats_;
+  // Cross-page PSRAM glyph cache (enableGlyphCache); nullptr on the X3 and without PSRAM.
+  std::unique_ptr<SdGlyphCache> glyphCache_;
   uint32_t contentHash_ = 0;
   uint32_t fileSize_ = 0;                     // bounds glyph bitmap ranges (glyphEntryValid)
   mutable uint8_t corruptGlyphsLogged_ = 0;  // first few corrupt entries per load are logged

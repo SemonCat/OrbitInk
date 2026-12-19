@@ -8,6 +8,7 @@
 #include <HalStorage.h>
 #include <Logging.h>
 #include <Memory.h>
+#include <SdCardFont.h>
 #include <SdCardFontRegistry.h>
 #include <VectorFontSupport.h>
 #include <mbedtls/sha256.h>
@@ -26,6 +27,12 @@ namespace zh_tw_hq_font {
 
 namespace {
 constexpr size_t PATH_MAX_LEN = 160;
+// The X4C's only package is KaiPixel (boardPackage()); every other board keeps its v1 rules.
+#if defined(ORBITINK_TARGET_X4C) && ORBITINK_TARGET_X4C
+constexpr bool PIXEL_BOARD = true;
+#else
+constexpr bool PIXEL_BOARD = false;
+#endif
 constexpr size_t HASH_CHUNK = 4096;
 bool armed = false;
 
@@ -131,10 +138,16 @@ bool writeChunk(const uint8_t* data, const size_t len, void* ctx) {
 #endif
 }  // namespace
 
+#if CROSSFADE_CUSTOM_ZH_TW && !(defined(ORBITINK_TARGET_X4C) && ORBITINK_TARGET_X4C)
+constexpr const char* X3_PACKAGE_FAMILY = ZhTwHqFont::X3_PACKAGE.family;
+#endif
+
 const ZhTwHqFont::Package* boardPackage() {
 #if CROSSFADE_CUSTOM_ZH_TW
 #if defined(ORBITINK_TARGET_X4C) && ORBITINK_TARGET_X4C
-  return CROSSPOINT_VECTOR_FONTS ? &ZhTwHqFont::X4C_PACKAGE : nullptr;
+  // KaiPixel loads only with the PSRAM interval allowance (installed at boot when PSRAM works):
+  // without it there is nothing worth downloading this boot.
+  return CROSSPOINT_VECTOR_FONTS && SdCardFont::psramAvailable() ? &ZhTwHqFont::X4C_PIXEL_PACKAGE : nullptr;
 #else
   return &ZhTwHqFont::X3_PACKAGE;
 #endif
@@ -151,6 +164,32 @@ bool takeFirstHome() {
   return was;
 }
 
+const char* legacyFamily() {
+#if CROSSFADE_CUSTOM_ZH_TW && defined(ORBITINK_TARGET_X4C) && ORBITINK_TARGET_X4C
+  return ZhTwHqFont::KAI_VECTOR_FAMILY;
+#else
+  return nullptr;
+#endif
+}
+
+AppliedHq appliedPackage(const char* family) {
+  if (family == nullptr || family[0] == '\0') return AppliedHq::None;
+#if CROSSFADE_CUSTOM_ZH_TW
+#if defined(ORBITINK_TARGET_X4C) && ORBITINK_TARGET_X4C
+  if (std::strcmp(family, ZhTwHqFont::KAI_PIXEL_FAMILY) == 0) return AppliedHq::KaiPixel;
+  if (std::strcmp(family, ZhTwHqFont::KAI_VECTOR_FAMILY) == 0) return AppliedHq::KaiVector;
+#else
+  if (std::strcmp(family, X3_PACKAGE_FAMILY) == 0) return AppliedHq::X3Hd;
+#endif
+#endif
+  return AppliedHq::None;
+}
+
+bool selectionIsLegacyHq() {
+  const char* legacy = legacyFamily();
+  return legacy != nullptr && std::strcmp(SETTINGS.sdFontFamilyName, legacy) == 0;
+}
+
 ZhTwHqFont::Selection currentSelection() {
   return {SETTINGS.zhTwCustomProfileApplied != 0, SETTINGS.zhTwEmbeddedFontAuto != 0,
           std::strcmp(SETTINGS.sdFontFamilyName, CustomZhTwProfile::EMBEDDED_FONT_FAMILY) == 0};
@@ -159,10 +198,16 @@ ZhTwHqFont::Selection currentSelection() {
 bool beginAutoRun() {
   if (!takeFirstHome()) return false;
   const bool batteryOk = LowBatteryGuard::unattendedAllowed() && !LowBatteryGuard::warning();
-  if (!ZhTwHqFont::shouldAutoStart(boardPackage() != nullptr, true, SETTINGS.zhTwHqFontAutoDone != 0, batteryOk,
-                                   currentSelection())) {
-    return false;
-  }
+  const auto* package = boardPackage();
+  const bool pixel = PIXEL_BOARD && package != nullptr;
+  const bool start =
+      pixel ? ZhTwHqFont::shouldAutoStartPixel(true, true, SETTINGS.zhTwHqFontPixelAutoDone != 0,
+                                               SETTINGS.zhTwHqFontAutoDone != 0, batteryOk, currentSelection(),
+                                               SETTINGS.zhTwHqFontAuto != 0, selectionIsLegacyHq())
+            : ZhTwHqFont::shouldAutoStart(package != nullptr, true, SETTINGS.zhTwHqFontAutoDone != 0, batteryOk,
+                                          currentSelection());
+  if (!start) return false;
+  if (pixel) SETTINGS.zhTwHqFontPixelAutoDone = 1;
   SETTINGS.zhTwHqFontAutoDone = 1;
   SETTINGS.saveToFile();
   LOG_INF("HQF", "First Home after install: starting the HQ font run");
@@ -170,7 +215,13 @@ bool beginAutoRun() {
 }
 
 bool activateIfManaged(const ZhTwHqFont::Package& package) {
-  const auto step = ZhTwHqFont::activation(currentSelection());
+  ZhTwHqFont::PixelActivation step{};
+  if (PIXEL_BOARD) {
+    step = ZhTwHqFont::pixelActivation(currentSelection(), SETTINGS.zhTwHqFontAuto != 0, selectionIsLegacyHq());
+  } else {
+    const auto v1 = ZhTwHqFont::activation(currentSelection());
+    step = {v1.apply, v1.enableTextAa, false};
+  }
   if (!step.apply) {
     LOG_INF("HQF", "Reader font is the user's choice (%s); %s installed only", SETTINGS.sdFontFamilyName,
             package.family);
@@ -179,9 +230,11 @@ bool activateIfManaged(const ZhTwHqFont::Package& package) {
   snprintf(SETTINGS.sdFontFamilyName, sizeof(SETTINGS.sdFontFamilyName), "%s", package.family);
   SETTINGS.zhTwEmbeddedFontAuto = 0;
   SETTINGS.zhTwHqFontAuto = 1;
+  SETTINGS.zhTwHqFontReplacedLegacy = step.replacesLegacyHq ? 1 : 0;
   if (step.enableTextAa) SETTINGS.textAntiAliasing = 1;
   SETTINGS.saveToFile();
-  LOG_INF("HQF", "Reader font is now %s (size %u, text AA on)", package.family, SETTINGS.fontPointSize);
+  LOG_INF("HQF", "Reader font is now %s (size %u, text AA %u)%s", package.family, SETTINGS.fontPointSize,
+          SETTINGS.textAntiAliasing, step.replacesLegacyHq ? "; KaiVector kept as its fallback" : "");
   return true;
 }
 
@@ -217,11 +270,13 @@ Result Installer::inspect(const Hooks& hooks) {
 
   // A different vector file already in the family folder would compete with ours for the family
   // (SdCardFontRegistry::preferVectorFile): that folder is the user's, leave it alone.
+  // On the X4C a vector file would also take over a .cpfont-only family (the registry renders the
+  // vector file first), so there any foreign vector file in the folder stops the run.
   bool packageHasVector = false;
   for (size_t i = 0; i < package_.count; ++i) {
     packageHasVector = packageHasVector || SdCardFontRegistry::isVectorFontFilename(package_.files[i].name);
   }
-  if (packageHasVector) {
+  if (packageHasVector || CROSSPOINT_VECTOR_FONTS) {
     char dirP[PATH_MAX_LEN];
     snprintf(dirP, sizeof(dirP), "%s/%s", familyRoot(package_.family), package_.family);
     HalFile dir = Storage.open(dirP);
@@ -353,8 +408,9 @@ Result Installer::downloadOne(const size_t index, const Hooks& hooks) {
   return Result::NETWORK;
 #else
   const auto& spec = package_.files[index];
-  char url[sizeof(ZhTwHqFont::BASE_URL) + 64];
-  snprintf(url, sizeof(url), "%s%s", ZhTwHqFont::BASE_URL, spec.name);
+  char url[ZhTwHqFont::URL_MAX];
+  const int urlLen = snprintf(url, sizeof(url), "%s%s", package_.baseUrl, spec.name);
+  if (urlLen <= 0 || static_cast<size_t>(urlLen) >= sizeof(url)) return Result::VERIFY;
   char partP[PATH_MAX_LEN];
   char stagedP[PATH_MAX_LEN];
   partPath(spec.name, partP);

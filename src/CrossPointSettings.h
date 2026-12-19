@@ -445,6 +445,13 @@ class CrossPointSettings : public PersistableStore<CrossPointSettings> {
   // default with it. A family the user picks clears it. When that family is gone or does not load,
   // embedded images read with OrbitInk Kai again (SdCardFontSystem::begin).
   uint8_t zhTwHqFontAuto = 0;
+  // X4C KaiPixel package (ZhTwHqFont::X4C_PIXEL_PACKAGE): its own automatic first-Home run was
+  // started once (also recorded before any network use). Independent of zhTwHqFontAutoDone so a
+  // device whose v1 run applied KaiVector is offered the new package once.
+  uint8_t zhTwHqFontPixelAutoDone = 0;
+  // 1 while the applied KaiPixel replaced a managed KaiVector: if KaiPixel later does not load,
+  // the reader goes back to KaiVector (still on the card) instead of the embedded font.
+  uint8_t zhTwHqFontReplacedLegacy = 0;
   // The first-run BookOrbit setup guide was handled: the user chose "Later", or BookOrbit was seen fully
   // configured once. Set once, never cleared (clearing credentials does not reset it); separate from the
   // credentials. See BookOrbitSetupPolicy.h and BookOrbitSetupGuideActivity::recordHandledIfConfigured.

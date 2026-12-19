@@ -7,8 +7,11 @@
 // reader font is still the zh-TW profile's managed default (docs/zh-tw-hq-font.md).
 //
 // Mode::Auto is started once by Home on the first boot to Home after an install or upgrade: with a
-// saved network it connects and downloads on its own; without one it asks first (Confirm connects,
-// Back skips). Mode::Manual is the Settings entry, always available: it is also the retry. Both
+// saved network it connects and downloads on its own. Without one it asks first (Confirm connects,
+// Back skips; it never scans uninvited). A package above ZhTwHqFont::AUTO_ASK_ABOVE_BYTES (the X4C
+// KaiPixel) shows the same offer with its size; with a saved network and the battery allowing, it
+// says it starts by itself and connects after ZhTwHqFont::AUTO_START_DELAY_MS unless Back is
+// pressed. Mode::Manual is the Settings entry, always available: it is also the retry. Both
 // reuse what an earlier run left on the card, and neither connects when the card lacks the space.
 //
 // Back is read while files are hashed and while data arrives. During a TLS connect or a stalled
@@ -44,6 +47,8 @@ class ZhTwHqFontActivity final : public Activity {
   bool needRestart_ = false;   // files moved into the family folder or settings changed
   bool wifiStarted_ = false;
   bool workPending_ = false;   // loop() runs the next blocking step
+  bool offerStartsByItself_ = false;  // the offer connects after AUTO_START_DELAY_MS unless Back
+  unsigned long offerShownAt_ = 0;
   int lastPaintKey_ = -1;
 
   bool busy() const { return state_ == State::Checking || state_ == State::Downloading; }

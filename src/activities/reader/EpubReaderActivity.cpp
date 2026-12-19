@@ -90,7 +90,8 @@ bool idlePrewarmCancelled(const void* context) {
 }
 
 // SD .cpfont work of the last prewarm, summed over the loaded SD fonts (their stats are reset by
-// every PrewarmScope): seeks, and bitmap bytes actually read (arena bytes minus those reused).
+// every PrewarmScope): seeks, and bitmap bytes actually read (arena bytes minus those reused from
+// the previous page or copied from the X4C PSRAM glyph cache).
 struct SdPrewarmWork {
   uint32_t seeks = 0;
   uint32_t readBytes = 0;
@@ -100,7 +101,8 @@ SdPrewarmWork sdPrewarmWork(const GfxRenderer& renderer) {
   for (const auto& [id, font] : renderer.getSdCardFonts()) {
     const auto& st = font->getStats();
     work.seeks += st.seekCount;
-    work.readBytes += st.bitmapBytes - std::min(st.reusedBitmapBytes, st.bitmapBytes);
+    const uint32_t notRead = std::min(st.reusedBitmapBytes + st.cachedBitmapBytes, st.bitmapBytes);
+    work.readBytes += st.bitmapBytes - notRead;
   }
   return work;
 }
@@ -2602,9 +2604,10 @@ void EpubReaderActivity::renderContents(std::unique_ptr<Page> page, const int or
     // This page's glyph prewarm, summed over all SD fonts. The PrewarmScope constructor resets
     // every SD font's stats, so fonts this page did not touch contribute 0. render.prewarm is
     // (SD seeks, arena bitmap bytes); arena bytes include the bitmaps carried over from the
-    // previous page, reported again in render.prewarm_reuse (glyphs, bytes). Bytes read from
-    // SD = arena bytes - reused bytes.
-    uint32_t seeks = 0, bytes = 0, glyphs = 0, reusedGlyphs = 0, reusedBytes = 0;
+    // previous page, reported again in render.prewarm_reuse (glyphs, bytes), and those copied from
+    // the PSRAM glyph cache, in render.prewarm_cache. Bytes read from SD = arena bytes - reused
+    // bytes - cached bytes.
+    uint32_t seeks = 0, bytes = 0, glyphs = 0, reusedGlyphs = 0, reusedBytes = 0, cachedGlyphs = 0, cachedBytes = 0;
     for (const auto& [id, font] : renderer.getSdCardFonts()) {
       const auto& st = font->getStats();
       seeks += st.seekCount;
@@ -2612,10 +2615,14 @@ void EpubReaderActivity::renderContents(std::unique_ptr<Page> page, const int or
       glyphs += st.uniqueGlyphs;
       reusedGlyphs += st.reusedGlyphs;
       reusedBytes += st.reusedBitmapBytes;
+      cachedGlyphs += st.cachedGlyphs;
+      cachedBytes += st.cachedBitmapBytes;
     }
     PERF_MARK("render.prewarm", seeks, bytes);
     PERF_MARK("render.prewarm_glyphs", glyphs);
     PERF_MARK("render.prewarm_reuse", reusedGlyphs, reusedBytes);
+    // X4C: glyphs copied from the cross-page PSRAM cache (SdGlyphCache.h) instead of read from SD.
+    PERF_MARK("render.prewarm_cache", cachedGlyphs, cachedBytes);
   }
 #endif
 

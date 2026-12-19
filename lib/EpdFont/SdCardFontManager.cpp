@@ -88,6 +88,9 @@ int SdCardFontManager::loadFile(const SdCardFontFileInfo& file, const char* fami
     delete font;
     return 0;
   }
+  // X4C with PSRAM only (no-op elsewhere): glyphs read from SD stay in a bounded PSRAM cache, so a
+  // later page or a page turned back to copies them instead of reading the card again.
+  font->enableGlyphCache(reader);
   renderer.registerSdCardFont(fontId, font);
   loaded_.push_back({font, nullptr, fontId, file.pointSize});
 

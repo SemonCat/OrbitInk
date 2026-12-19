@@ -2,6 +2,10 @@
 
 #include <VectorFontSupport.h>
 
+#if CROSSFADE_CUSTOM_ZH_TW && defined(ORBITINK_TARGET_X4C) && ORBITINK_TARGET_X4C
+#include <ZhTwHqFont.h>
+#endif
+
 #include <algorithm>
 #include <cstring>
 #include <iterator>
@@ -11,6 +15,17 @@ std::vector<uint8_t> readerFontPointSizes(const SdCardFontRegistry* registry, co
     // findFamilyOrEmbedded: a legacy zh-TW name whose files are gone is read through the embedded
     // family at its stored size, so its sizes are offered (and snapped to) unchanged.
     if (const auto* family = registry->findFamilyOrEmbedded(sdFamilyName)) {
+#if CROSSFADE_CUSTOM_ZH_TW && defined(ORBITINK_TARGET_X4C) && ORBITINK_TARGET_X4C
+      // KaiPixel (the X4C HQ package, ZhTwHqFont.h) offers exactly its files, at most 28 pt, even
+      // if a vector file was copied into its folder by hand.
+      if (family->name == ZhTwHqFont::KAI_PIXEL_FAMILY) {
+        auto sizes = family->availableSizes();
+        sizes.erase(std::remove_if(sizes.begin(), sizes.end(),
+                                   [](const uint8_t pt) { return pt > ZhTwHqFont::KAI_PIXEL_MAX_POINT_SIZE; }),
+                    sizes.end());
+        if (!sizes.empty()) return sizes;
+      }
+#endif
       // A vector family renders at any size while the PSRAM gate is open (X4C); its .cpfont sizes
       // are what it offers otherwise.
       if (family->hasVector() && vector_fonts::vectorFontsUsable()) {
