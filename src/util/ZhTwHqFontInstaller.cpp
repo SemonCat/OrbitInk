@@ -16,7 +16,6 @@
 
 #include <cstdio>
 #include <cstring>
-#include <initializer_list>
 
 #include "CrossPointSettings.h"
 #include "CustomZhTwProfile.h"
@@ -28,6 +27,12 @@ namespace zh_tw_hq_font {
 
 namespace {
 constexpr size_t PATH_MAX_LEN = 160;
+// The X4C's only package is KaiPixel (boardPackage()); every other board keeps its v1 rules.
+#if defined(ORBITINK_TARGET_X4C) && ORBITINK_TARGET_X4C
+constexpr bool PIXEL_BOARD = true;
+#else
+constexpr bool PIXEL_BOARD = false;
+#endif
 constexpr size_t HASH_CHUNK = 4096;
 bool armed = false;
 
@@ -133,6 +138,10 @@ bool writeChunk(const uint8_t* data, const size_t len, void* ctx) {
 #endif
 }  // namespace
 
+#if CROSSFADE_CUSTOM_ZH_TW && !(defined(ORBITINK_TARGET_X4C) && ORBITINK_TARGET_X4C)
+constexpr const char* X3_PACKAGE_FAMILY = ZhTwHqFont::X3_PACKAGE.family;
+#endif
+
 const ZhTwHqFont::Package* boardPackage() {
 #if CROSSFADE_CUSTOM_ZH_TW
 #if defined(ORBITINK_TARGET_X4C) && ORBITINK_TARGET_X4C
@@ -155,31 +164,30 @@ bool takeFirstHome() {
   return was;
 }
 
-const ZhTwHqFont::Package* legacyPackage() {
+const char* legacyFamily() {
 #if CROSSFADE_CUSTOM_ZH_TW && defined(ORBITINK_TARGET_X4C) && ORBITINK_TARGET_X4C
-  return &ZhTwHqFont::X4C_PACKAGE;
+  return ZhTwHqFont::KAI_VECTOR_FAMILY;
 #else
   return nullptr;
 #endif
 }
 
-const ZhTwHqFont::Package* appliedPackage(const char* family) {
-  if (family == nullptr || family[0] == '\0') return nullptr;
+AppliedHq appliedPackage(const char* family) {
+  if (family == nullptr || family[0] == '\0') return AppliedHq::None;
 #if CROSSFADE_CUSTOM_ZH_TW
 #if defined(ORBITINK_TARGET_X4C) && ORBITINK_TARGET_X4C
-  for (const auto* p : {&ZhTwHqFont::X4C_PIXEL_PACKAGE, &ZhTwHqFont::X4C_PACKAGE}) {
-    if (std::strcmp(family, p->family) == 0) return p;
-  }
+  if (std::strcmp(family, ZhTwHqFont::KAI_PIXEL_FAMILY) == 0) return AppliedHq::KaiPixel;
+  if (std::strcmp(family, ZhTwHqFont::KAI_VECTOR_FAMILY) == 0) return AppliedHq::KaiVector;
 #else
-  if (std::strcmp(family, ZhTwHqFont::X3_PACKAGE.family) == 0) return &ZhTwHqFont::X3_PACKAGE;
+  if (std::strcmp(family, X3_PACKAGE_FAMILY) == 0) return AppliedHq::X3Hd;
 #endif
 #endif
-  return nullptr;
+  return AppliedHq::None;
 }
 
 bool selectionIsLegacyHq() {
-  const auto* legacy = legacyPackage();
-  return legacy != nullptr && std::strcmp(SETTINGS.sdFontFamilyName, legacy->family) == 0;
+  const char* legacy = legacyFamily();
+  return legacy != nullptr && std::strcmp(SETTINGS.sdFontFamilyName, legacy) == 0;
 }
 
 ZhTwHqFont::Selection currentSelection() {
@@ -191,7 +199,7 @@ bool beginAutoRun() {
   if (!takeFirstHome()) return false;
   const bool batteryOk = LowBatteryGuard::unattendedAllowed() && !LowBatteryGuard::warning();
   const auto* package = boardPackage();
-  const bool pixel = package == &ZhTwHqFont::X4C_PIXEL_PACKAGE;
+  const bool pixel = PIXEL_BOARD && package != nullptr;
   const bool start =
       pixel ? ZhTwHqFont::shouldAutoStartPixel(true, true, SETTINGS.zhTwHqFontPixelAutoDone != 0,
                                                SETTINGS.zhTwHqFontAutoDone != 0, batteryOk, currentSelection(),
@@ -208,7 +216,7 @@ bool beginAutoRun() {
 
 bool activateIfManaged(const ZhTwHqFont::Package& package) {
   ZhTwHqFont::PixelActivation step{};
-  if (&package == &ZhTwHqFont::X4C_PIXEL_PACKAGE) {
+  if (PIXEL_BOARD) {
     step = ZhTwHqFont::pixelActivation(currentSelection(), SETTINGS.zhTwHqFontAuto != 0, selectionIsLegacyHq());
   } else {
     const auto v1 = ZhTwHqFont::activation(currentSelection());

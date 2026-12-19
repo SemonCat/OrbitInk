@@ -5,7 +5,8 @@
 #include <cstdint>
 
 // PSRAM for SD .cpfont data (X4C only). Header-only so every target that compiles SdCardFont.cpp
-// links without another source file.
+// links without another source file. Not the FreeInkFont SDK's FontPsram.h (freeink::font, used by
+// the TTF path): both are included by the same X4C translation units, so the names must differ.
 //
 // Nothing here allocates from PSRAM unless an allocator is installed. The X4C image installs one at
 // boot when PSRAM is present (SdCardFontSystem::begin). The X3, the simulator and other boards never

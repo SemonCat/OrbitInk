@@ -12,7 +12,7 @@
 
 #include "BmpCoverageIndex.h"
 #include "EpdFontFamily.h"
-#include "FontPsram.h"
+#include "SdFontPsram.h"
 #include "GlyphArenaRetry.h"
 #include "SdGlyphCache.h"
 
@@ -1729,6 +1729,7 @@ int SdCardFont::prewarmStyle(uint8_t styleIdx, const uint32_t* codepoints, uint3
       }
       bitmapReadCount = kept;
     }
+    cacheSlot.reset();  // slots are only valid until the first insert below; free the scratch now
 
     // Read bitmap data sorted by file offset
     std::sort(readOrder, readOrder + bitmapReadCount,

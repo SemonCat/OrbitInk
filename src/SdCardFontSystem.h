@@ -96,6 +96,13 @@ class SdCardFontSystem {
   bool loadReaderFamily(const SdCardFontFamilyInfo& family, GfxRenderer& renderer, uint8_t pointSize);
   // The embedded family is standing in for a legacy zh-TW family that did not load.
   bool legacyFallback_ = false;
+  // X4C: the embedded family reads for a KaiPixel the user picked that did not load this boot (no
+  // PSRAM, a refused allocation, a bad file). The setting keeps its family and size; the next boot
+  // or font change tries KaiPixel again. Empty otherwise. `standInSize_`: the size it was asked for.
+  std::string standInFor_;
+  uint8_t standInSize_ = 0;
+  // A failed load of this family keeps the saved selection (ZhTwHqFont::pixelFailureKeepsSelection).
+  static bool keepsSelectionOnFailure(const std::string& family);
   // Embedded-font images: any UI role still without a CJK fallback (a built-in or Latin-only
   // reader family, or one without the UI size) gets OrbitInk Kai at the UI size, so the zh-TW UI
   // never shows tofu whatever the reader font is. Unused instances drop their glyph cache.

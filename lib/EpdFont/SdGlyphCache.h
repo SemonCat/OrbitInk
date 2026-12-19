@@ -5,9 +5,9 @@
 #include <cstring>
 
 #include "EpdFontData.h"
-#include "FontPsram.h"
+#include "SdFontPsram.h"
 
-// Cross-page glyph cache of one loaded .cpfont (X4C, PSRAM only; see FontPsram.h).
+// Cross-page glyph cache of one loaded .cpfont (X4C, PSRAM only; see SdFontPsram.h).
 //
 // The page arena (SdCardFont's mini data) holds one page's glyphs and keeps the previous page's
 // glyphs only while they are on the next page too. Turning back from page B to page A, or reading

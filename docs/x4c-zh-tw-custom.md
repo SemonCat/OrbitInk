@@ -77,7 +77,7 @@ CI（`.github/workflows/orbitink.yml`）以 `submodules: recursive` 取出，兩
   （字型 arena、封面解碼緩衝）優先放在 PSRAM，PSRAM 不存在或用盡時自動退回內部 RAM
   （`CONFIG_SPIRAM_IGNORE_NOTFOUND=1`）。字型快取的容量門檻沿用原值、以內部 RAM 計算，
   屬保守設定；開機紀錄會印出 `PSRAM: present/ABSENT`。
-- SD `.cpfont` 的 PSRAM 用途（只在 X4C、開機偵測到 PSRAM 時啟用，`lib/EpdFont/FontPsram.h`）：
+- SD `.cpfont` 的 PSRAM 用途（只在 X4C、開機偵測到 PSRAM 時啟用，`lib/EpdFont/SdFontPsram.h`）：
   每個樣式超過 4,096 個區間（最多 8,192）的字型查表只放在 PSRAM，配置失敗就不載入，不退回內部 RAM；
   KaiPixel 四個樣式與各大小共用一份 73.5 KB 的表。另有跨頁字形快取（`SdGlyphCache.h`）：
   閱讀大小 1 MiB、介面大小 192 KiB，全部合計不超過 2 MiB，且只在 PSRAM 最大可用區塊另留 2 MiB 時配置；

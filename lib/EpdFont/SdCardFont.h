@@ -31,7 +31,7 @@ class SdCardFont {
 
   // Interval records a style may have. Up to MAX_INTERVALS the lookup table is allocated as
   // always (internal RAM on the X3). Above it, and up to MAX_PSRAM_INTERVALS, a style loads only
-  // while a PSRAM allocator is installed (FontPsram.h, the X4C), and its table is allocated from
+  // while a PSRAM allocator is installed (SdFontPsram.h, the X4C), and its table is allocated from
   // PSRAM only: if that fails, the file does not load. A larger table never loads.
   static constexpr uint32_t MAX_INTERVALS = 4096;
   static constexpr uint32_t MAX_PSRAM_INTERVALS = 8192;
@@ -118,7 +118,7 @@ class SdCardFont {
   void clearPersistentCache();
 
   // Turns on the cross-page PSRAM glyph cache for this font with the reader or the UI budget.
-  // No-op (returns false) without a PSRAM allocator (FontPsram.h): the X3 never has one. The
+  // No-op (returns false) without a PSRAM allocator (SdFontPsram.h): the X3 never has one. The
   // PSRAM block itself is allocated by the first glyph read from SD; it is freed by
   // releaseTransientRenderCache(), a new load() and destruction. Survives load().
   bool enableGlyphCache(bool readerSize);
@@ -232,7 +232,7 @@ class SdCardFont {
     // style owns its table privately. Styles of one file and sizes of one family almost always
     // cover the same codepoints; on a CJK family each copy is several KB to tens of KB.
     int8_t sharedTableSlot = -1;
-    // The lookup table came from PSRAM (FontPsram.h: more than MAX_INTERVALS intervals) and is
+    // The lookup table came from PSRAM (SdFontPsram.h: more than MAX_INTERVALS intervals) and is
     // freed there.
     bool lookupInPsram = false;
 

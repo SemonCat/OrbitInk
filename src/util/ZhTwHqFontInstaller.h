@@ -17,12 +17,13 @@ namespace zh_tw_hq_font {
 // This board's package, or nullptr (no zh-TW profile, or the X4C without vector font support or
 // without PSRAM this boot). X4C: KaiPixel (ZhTwHqFont::X4C_PIXEL_PACKAGE).
 const ZhTwHqFont::Package* boardPackage();
-// The package KaiPixel replaces on the X4C (KaiVector, never deleted); nullptr elsewhere.
-const ZhTwHqFont::Package* legacyPackage();
-// The package of this board's HQ families named `family` (current or legacy), whatever PSRAM does
-// this boot; nullptr for every other family. Used by the boot fallback.
-const ZhTwHqFont::Package* appliedPackage(const char* family);
-// The reader font setting names the legacy package's family.
+// Which of this board's HQ families `family` names, by name only (current or legacy, whatever
+// PSRAM does this boot). Used by the boot fallback and the selection rules; never a download.
+enum class AppliedHq : uint8_t { None, X3Hd, KaiPixel, KaiVector };
+AppliedHq appliedPackage(const char* family);
+// The X4C's legacy HQ family name (KaiVector, never deleted); nullptr on other boards.
+const char* legacyFamily();
+// The reader font setting names the legacy family.
 bool selectionIsLegacyHq();
 
 // The boot routing marks the one boot whose first Home entry may start the automatic run (main.cpp:

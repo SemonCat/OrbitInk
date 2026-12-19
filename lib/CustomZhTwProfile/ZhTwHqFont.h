@@ -52,6 +52,24 @@ inline constexpr File X4C_FILES[] = {
 };
 inline constexpr Package X4C_PACKAGE{"KaiVector", X4C_FILES, sizeof(X4C_FILES) / sizeof(X4C_FILES[0])};
 
+// Family names alone identify an applied HQ family at boot and in the selection rules, so the X4C
+// image recognises KaiVector without the v1 URL or file descriptors, and the X3 image never
+// carries KaiPixel's v2 ones (the installer refers only to its own board's package).
+inline constexpr char KAI_VECTOR_FAMILY[] = "KaiVector";
+inline constexpr char KAI_PIXEL_FAMILY[] = "KaiPixel";
+constexpr bool sameName(const char* a, const char* b) {
+  while (*a != '\0' && *a == *b) {
+    ++a;
+    ++b;
+  }
+  return *a == *b;
+}
+static_assert(sameName(X4C_PACKAGE.family, KAI_VECTOR_FAMILY), "KaiVector family name");
+
+// KaiPixel's largest size, for good: its reader sizes are exactly 10, 12, ... 28 pt. A larger
+// stored size reads at 28 pt (snapped only once KaiPixel loads). Vector families keep every size.
+inline constexpr uint8_t KAI_PIXEL_MAX_POINT_SIZE = 28;
+
 // X4C (current): KaiPixel, the same GuanKiapTsingKhai V1.20 design pre-rendered by the X4C's own
 // TtfEpdFont rasterizer into 2-bit v4 .cpfont files (regular, bold, italic, bold italic), one per
 // reader size; 14 pt also serves the UI. 22,551 codepoints in 6,125 intervals per style, beyond the
@@ -70,7 +88,7 @@ inline constexpr File X4C_PIXEL_FILES[] = {
     {"KaiPixel_28.cpfont", 65405744, "c8e85ec4b326d4bcb9a86df8f256ece6f4c0517b5cf213b25c6ce0b8f644f3ae"},
     {"KaiPixel-OFL.txt", 4187, "b25cd70b4f61cd420daecd45aa79115914c1cef771f4b4b9811e2005d2761fb4"},
 };
-inline constexpr Package X4C_PIXEL_PACKAGE{"KaiPixel", X4C_PIXEL_FILES,
+inline constexpr Package X4C_PIXEL_PACKAGE{KAI_PIXEL_FAMILY, X4C_PIXEL_FILES,
                                            sizeof(X4C_PIXEL_FILES) / sizeof(X4C_PIXEL_FILES[0]), PIXEL_BASE_URL};
 
 inline constexpr size_t MAX_FILES = 16;
@@ -187,6 +205,33 @@ constexpr PixelRevert pixelRevert(const bool hqAuto, const bool selectionIsPixel
 // X4C, 52 MB on the X3) keep downloading on their own as before.
 inline constexpr uint64_t AUTO_ASK_ABOVE_BYTES = 64ull << 20;
 constexpr bool autoRunAsksFirst(const uint64_t bytesToDownload) { return bytesToDownload > AUTO_ASK_ABOVE_BYTES; }
+
+// The automatic run's offer of such a package, with a saved network and the battery allowing
+// unattended work, starts the download by itself after AUTO_START_DELAY_MS: the screen says so
+// once and Back skips. Without a saved network it waits for Confirm (it never scans uninvited);
+// the Settings entry never shows the offer.
+inline constexpr uint32_t AUTO_START_DELAY_MS = 10000;
+constexpr bool offerStartsByItself(const bool automaticRun, const bool savedNetwork, const bool batteryOk) {
+  return automaticRun && savedNetwork && batteryOk;
+}
+
+enum class OfferStep : uint8_t { Wait, Connect, Skip };
+// One loop pass of the offer screen. Back (pressed or held) always wins, then Confirm, then the
+// countdown. `elapsedMs` is millis() - shownAt (unsigned, so a millis() wrap is harmless).
+constexpr OfferStep offerStep(const bool startsByItself, const uint32_t elapsedMs, const bool back,
+                              const bool confirm) {
+  if (back) return OfferStep::Skip;
+  if (confirm) return OfferStep::Connect;
+  return startsByItself && elapsedMs >= AUTO_START_DELAY_MS ? OfferStep::Connect : OfferStep::Wait;
+}
+
+// Boot or a font change: KaiPixel did not load (no PSRAM this boot, a refused allocation, a bad
+// file). A KaiPixel the user picked keeps its selection and size for a later boot; this boot reads
+// with the embedded font (or the built-in one). A KaiPixel this feature applied falls back as
+// pixelRevert() says.
+constexpr bool pixelFailureKeepsSelection(const bool selectionIsPixel, const bool hqAuto) {
+  return selectionIsPixel && !hqAuto;
+}
 
 // Boot: the HQ family this feature applied is gone from the card or does not load. On images with
 // the embedded font, the reader goes back to it as the managed default (and a later run can apply

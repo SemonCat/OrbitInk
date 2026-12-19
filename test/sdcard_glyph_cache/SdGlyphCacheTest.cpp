@@ -1,4 +1,4 @@
-// X4C PSRAM use by SD .cpfont fonts (FontPsram.h), on the REAL SdCardFont.cpp:
+// X4C PSRAM use by SD .cpfont fonts (SdFontPsram.h), on the REAL SdCardFont.cpp:
 //  * the bounded interval allowance: more than SdCardFont::MAX_INTERVALS intervals load only with a
 //    PSRAM allocator, from PSRAM only (no internal-RAM fallback), shared across styles and sizes;
 //  * the cross-page glyph cache (SdGlyphCache.h): A -> B -> A with disjoint glyphs reads nothing
