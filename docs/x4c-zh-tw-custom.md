@@ -114,13 +114,15 @@ pio run -e x4c_zh_tw_custom
 pio run -e x3_zh_tw_custom
 ```
 
-**繁體中文字型（前置條件，與 X3 相同）**：韌體只帶繁中 UI 翻譯與預設偏好。七個 SD 字型
+**繁體中文字型（一般映像的前置條件，與 X3 相同）**：一般映像（自行建置的映像，以及 build 4002 與更早的每夜版）只帶繁中 UI 翻譯與預設偏好。七個 SD 字型
 `/fonts/GuanKiapTsingKhai/GuanKiapTsingKhai_{14,18,20,22,24,26,28}.cpfont` 必須在開機前已放在 SD 卡上，
-才會套用一次性的繁中移轉；缺少任一大小時 UI 維持英文，並在下次開機重試。本套件**不散布**這些字型
-（授權未確認），請沿用 X3 既有 SD 卡上的同一組檔案（見 `docs/x3-zh-tw-custom.md`）。
-另有可選擇建置的內嵌字型版本（OrbitInk Kai），空白 SD 卡也能顯示繁中；SD 上的字型檔仍優先，
-見 `docs/zh-tw-embedded-font.md`。它只以獨立的 GitHub release 提供、經 SD 卡韌體更新安裝（附
-`licenses/OrbitInkKai-OFL.txt` 的 OFL 授權與保留字型名稱聲明），CI 與 OTA 發佈流程都不變。
+才會套用一次性的繁中移轉；缺少任一大小時 UI 維持英文，並在下次開機重試。本專案**不散布**這些 SD 字型檔，
+請沿用 X3 既有 SD 卡上的同一組檔案（見 `docs/x3-zh-tw-custom.md`）。
+另有內嵌字型版本（OrbitInk Kai），空白 SD 卡也能顯示繁中；SD 上的字型檔仍優先，
+見 `docs/zh-tw-embedded-font.md`。1.4.0 穩定版與 build 4002 之後的 CI 每夜版都是內嵌版：每夜版以
+`release_x4c_zh_tw.py --nightly-kai` 連結從公開 1.4.0 X3 映像取出、核對過 SHA-256 的同一份字型資料
+（`scripts/orbitink_kai.py`），發布時附 `licenses/OrbitInkKai-OFL.txt` 的 OFL 授權與保留字型名稱聲明。
+每夜版 4002 與更早的版本，以及不加該選項的建置，仍是不含字型、需要上述 SD 字型的一般映像。
 X4C 內嵌版的閱讀字型改為 2 位元灰階覆蓋（文字反鋸齒開啟時筆畫邊緣有灰階；黑白頁面與原本 1 位元逐像素相同），
 預設 20 pt、行距 1.35 倍；仍是舊預設（28 pt、反鋸齒關、標準行距、由設定檔自動選用的內嵌字型）的既有裝置
 會在第一次開機時轉換一次，任何使用者自訂都保留、不再重套。UI 與 X3 不變。
@@ -257,7 +259,7 @@ GPIO8/9 當前光 PWM 輸出，正好是 X4C 的確認/返回鍵——板卡標�
   （尤其低電量區段）屬於未驗證項目；本專案沒有修改電池參數，也不做數值校正。
 - 讀取式閒置省電（ActivityManager 的 X3 快速輪詢）只在 X3 啟用。
 - CI 的每夜版同時建置 X3 與 X4C（同一提交、同一 build 編號，X4C 在獨立 job 中建置），兩者都成功才一起發佈，
-  見 `docs/contributing/orbitink-channels.md` 的「Paired nightly」。X4C 穩定版仍由維護者另行簽章，再用
+  見 `docs/contributing/orbitink-channels.md` 的「Paired nightly」。build 4002 之後的兩款每夜版都內嵌 OrbitInk Kai。X4C 穩定版仍由維護者另行簽章，再用
   `orbitink_ci.py stage-latest` 與 X3 配對後手動發佈。
 
 ## 9. 來源與授權

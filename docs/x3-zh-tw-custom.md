@@ -144,13 +144,14 @@ card (`fonts/GuanKiapTsingKhai/*.cpfont`, see
 boot**. Missing or incomplete assets leave the UI in English and are retried
 at the next boot; no settings-file deletion is required. See
 `dist/x3-zh-tw/README-zh-TW.md` for the exact install steps.
-An opt-in local test variant embeds the font in the image instead, so a blank card
-works too; the SD files still win when present. See
-[zh-tw-embedded-font.md](zh-tw-embedded-font.md).
-The new OTA release package supplies firmware without optional SD font assets.
-Existing users must keep all seven installed font sizes; the update preserves
-them. Their unresolved redistribution provenance is not evidence of permission
-to copy them into a public package.
+That applies to ordinary images: manual local builds and nightlies up to and
+including 4002. Embedded images carry the font (OrbitInk Kai) in the image
+instead, so a blank card works too; the SD files still win when present. The
+paired nightlies after 4002 and the reviewed 1.4.0 stable images are embedded
+images. See [zh-tw-embedded-font.md](zh-tw-embedded-font.md).
+No release package contains the optional SD font files, and the project does not
+redistribute them; updates never remove installed ones, so users of ordinary
+images keep all seven sizes.
 
 The profile disables the stock online firmware and font update feeds: neither
 contains this custom image or its corpus-derived assets, and following their

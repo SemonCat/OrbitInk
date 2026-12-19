@@ -39,25 +39,28 @@ OrbitInk 衍生自 [CrossFade](https://github.com/Chuckthe5th/crossfade) 與
 
 ## 繁體中文字型
 
-1.4.0 的兩款穩定版映像均內嵌 OrbitInk Kai，都在 Latest 發布頁下載。
-內嵌映像在空白 SD 卡上也能直接顯示繁中介面與中文書。
+1.4.0 的兩款穩定版映像（在 Latest 發布頁下載）與 build 4002 之後的 X3／X4C 每夜版均內嵌 OrbitInk Kai，
+每夜版使用與 1.4.0 穩定版完全相同的字型資料。內嵌映像在空白 SD 卡上也能直接顯示繁中介面與中文書。
 
 - X3 預設使用 28 pt 的 1 位元字形，文字反鋸齒關閉。
 - X4C 預設使用 20 pt 的四階灰階字形，文字反鋸齒開啟，行距 1.35 倍。
 - 為了騰出空間，內建的 Noto Serif 與 Noto Sans 不含斜體與粗斜體，斜體文字以正體顯示。
 - SD 卡上有完整的 GuanKiapTsingKhai 字型時，內嵌映像仍優先使用 SD 字型。
 
-CI 產生的一般版本與自行建置的映像不含中文字型。開機前要先把 GuanKiapTsingKhai 的
+每夜版 4002 與更早的每夜版，以及自行建置的一般映像，不含中文字型。使用這些映像時，開機前要先把 GuanKiapTsingKhai 的
 14、18、20、22、24、26、28 pt 七個 `.cpfont` 檔放進 SD 卡的 `/fonts/GuanKiapTsingKhai/`，
 才會套用繁中介面與閱讀字型。缺少任何一個尺寸時介面維持英文，下次開機再試。
 本專案不散布這些字型檔，更新韌體也不會刪除它們。
 
 1.4.0 穩定版的 `OrbitInk-1.4.0-x3.bin`（與 Latest 上的 X3 `firmware.bin` 相同）和 `OrbitInk-1.4.0-x4c.bin`
 是維護者另行建置並逐一審查的內嵌映像，發布頁另附
-`OrbitInkKai-OFL.txt` 與字型說明。一般 CI 版本附的 `orbitink.zip` 與 `corresponding-source.tar.gz`
-對應不含字型的一般建置。
+`OrbitInkKai-OFL.txt` 與字型說明。4002 之後的每夜版由 CI 從這個公開的 X3 1.4.0 映像取出同一份字型資料，
+先核對整個檔案與字型的 SHA-256，並確認繁中介面字串的每個字都有字形才建置；簽章前與發佈前也會再確認映像內確實含有這份字型。
+每夜版發布頁同樣附 `OrbitInkKai-OFL.txt`，`orbitink.zip`／`orbitink-x4c.zip` 與 `corresponding-source.tar.gz`
+也附授權、字型來源紀錄和重現步驟；字型資料本身不放進原始碼。
 
-從內嵌映像換回一般映像時，如果 SD 卡沒有完整字型，介面會先切回英文。詳見[內嵌字型說明](docs/zh-tw-embedded-font.md)（英文）。
+從內嵌映像換回不含字型的映像（例如 4002 與更早的每夜版，或自行建置的一般映像）時，如果 SD 卡沒有完整字型，
+介面會先切回英文。詳見[內嵌字型說明](docs/zh-tw-embedded-font.md)（英文）。
 
 OrbitInk Kai 是 Tony Huang 的 [GuanKiapTsingKhai](https://github.com/tonyhuan/GuanKiapTsingKhai) 1.20
 經修改並改名的版本，依 SIL Open Font License 1.1 授權。
@@ -107,17 +110,18 @@ X3 與 X4C 現在共用同一個 Latest 版本，各自讀取自己的更新清�
 每夜版的兩種機型則使用同一個 build 編號。
 
 X3 與 X4C 都可以選每夜版（實驗性）。每夜版由 main 的每次程式變更自動產生，兩種機型同時發佈，可能不穩定。
+build 4002 之後的每夜版與 1.4.0 穩定版一樣內嵌 OrbitInk Kai，從穩定版切換過去不需要先準備 SD 字型。
 
-> **切換前注意中文字型。** 每夜版是 CI 的一般建置，**不含**內嵌的 OrbitInk Kai 字型（1.4.0 穩定版的
-> `OrbitInk-1.4.0-x3.bin`／`-x4c.bin` 才有）。從內嵌穩定版改裝每夜版後，SD 卡的
-> `/fonts/GuanKiapTsingKhai/` 必須有 14、18、20、22、24、26、28 pt 七個 `.cpfont` 檔，
-> 否則介面會先改回英文，中文書也會缺字（見[繁體中文字型](#繁體中文字型)）。
-
-1. 先備份 SD 卡並充飽電，確認 SD 卡上已有上述七個字型檔。
+1. 先備份 SD 卡並充飽電。
 2. 到「設定 → 系統 → 更新頻道」選「每夜版（實驗性）」。
 3. 到「設定 → 系統 → 檢查更新」，畫面顯示有新版本後，在裝置上確認安裝。
 4. 想回到穩定版時，把更新頻道改回「穩定版」再檢查更新。較舊的穩定版會另外顯示降版確認，預設為取消。
-   回到內嵌字型的穩定版後，空白 SD 卡也能再顯示繁中。
+   1.4.0 穩定版也內嵌字型，空白 SD 卡仍能顯示繁中。
+
+> **每夜版 4002 與更早的版本不含內嵌字型。** 線上更新只會提供 build 編號比目前更新的每夜版。
+> 若以 SD 卡或網頁上傳手動安裝 4002 或更早的每夜版，SD 卡的 `/fonts/GuanKiapTsingKhai/`
+> 必須有 14、18、20、22、24、26、28 pt 七個 `.cpfont` 檔，否則介面會先改回英文，中文書也會缺字
+> （見[繁體中文字型](#繁體中文字型)）。改回內嵌字型的版本後，空白 SD 卡就能再顯示繁中。
 
 選擇頻道本身不會下載或安裝任何東西。每夜版的映像也可以從對應的 `orbitink-b<N>`（X3）或
 `orbitink-x4c-b<N>`（X4C）發布頁下載 `firmware.bin`，以 SD 卡或網頁上傳安裝。
@@ -173,6 +177,8 @@ pio run -e x4c_zh_tw_custom
 
 - 已經 clone 過的話，執行 `git submodule update --init --recursive` 取得兩個釘選的 SDK。
 - 自行建置的映像沒有簽章，只能用 SD 卡或網頁上傳安裝。
+- 上面的指令建置不含 OrbitInk Kai 的一般映像。要重現每夜版的內嵌字型，用 `python3 scripts/orbitink_kai.py fetch`
+  從釘選的公開 1.4.0 映像取出字型資料，步驟見[內嵌字型說明](docs/zh-tw-embedded-font.md#nightly-the-pinned-public-input)。
 - 不要對 X4C 使用 `-t upload` 或其他 USB 燒錄目標，建置腳本會拒絕。
 - 主機模擬器可用 `pio run -e simulator_x3_zh_tw` 建置，需要 SDL2。
 
@@ -229,3 +235,4 @@ ctest --test-dir /tmp/orbitink-host --output-on-failure
   [LICENSES/COPYING.GPL3](LICENSES/COPYING.GPL3)。各原始檔仍保留各自的授權。
 - OrbitInk Kai 依 SIL Open Font License 1.1 授權，見 [licenses/OrbitInkKai-OFL.txt](licenses/OrbitInkKai-OFL.txt)。
 - CI 發布的版本附有對應原始碼與授權文件。SDK 內嵌的 Lucide 圖示（ISC）另以 `lucide-icons.tar.gz` 與授權一起附上。
+  內嵌 OrbitInk Kai 的每夜版另附 `OrbitInkKai-OFL.txt`，發布說明也註明字型來源與授權。

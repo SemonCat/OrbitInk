@@ -122,13 +122,21 @@ deterministic ZIP with SHA256SUMS, and reads every member back. It never builds,
 signs, pushes, creates repositories, changes visibility, or publishes. Notice
 presence checks are not a determination of license compliance.
 
-This firmware-only package omits all optional SD fonts and has no font input
-arguments. Existing users must retain the seven installed GuanKiapTsingKhai sizes
-(14/18/20/22/24/26/28) under `fonts/GuanKiapTsingKhai/`; firmware updates do not
-replace them. The Chinese README must state this prerequisite. Unresolved source
-font copyright/license and reserved-name questions prevent redistribution of
-those optional assets, not this firmware-only packaging path. Built-in font
-sources and their actual notices remain part of the corresponding build inputs.
+This firmware-only package never contains the seven optional SD fonts
+(GuanKiapTsingKhai 14/18/20/22/24/26/28 under `fonts/GuanKiapTsingKhai/`); the
+project does not redistribute those `.cpfont` files, and firmware updates never
+replace or delete them. Whether an image needs them depends on the image:
+
+- ordinary images (manual local builds, and nightlies up to and including 4002)
+  read Chinese only from those seven SD sizes;
+- paired nightlies after 4002 embed OrbitInk Kai (CI's `--nightly-kai`, from the
+  pinned public input) and need no SD fonts;
+- the reviewed 1.4.0 stable images embed the same OrbitInk Kai.
+
+OrbitInk Kai is a modified, renamed GuanKiapTsingKhai 1.20 under the SIL OFL 1.1;
+every embedded image ships `OrbitInkKai-OFL.txt` (see
+`docs/zh-tw-embedded-font.md`). Built-in font sources and their actual notices
+remain part of the corresponding build inputs.
 
 ## Verification
 

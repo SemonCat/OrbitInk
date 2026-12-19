@@ -1,5 +1,6 @@
-<!-- source-sha256: d4e49b39c053058713fcbe551f09ec7f8162eaa135bea13c6316ec1bc2f196e6 -->
+<!-- source-sha256: 9d06e1873c45c59ecd27e9f47ec4181df405a0b9448343e3818e8f8f52cb8fcb -->
 
+- X3 與 X4 Classic 每夜版內嵌與 1.4.0 穩定版相同的 OrbitInk Kai，空白 SD 卡也能顯示繁中。
 - 重整 BookOrbit 書庫的封面、書名列表與閱讀進度卡，長按確認開啟工具，短按返回退一層。
 - 合併封面刷新，移動選書時優先處理按鍵，開啟閱讀動態時才更新統計。
 - X3 與 X4 Classic 共用每夜版，同一提交與 build 一起發佈，各自讀取符合機型的簽章清單。

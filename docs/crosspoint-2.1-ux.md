@@ -90,5 +90,6 @@ tab row jumps to the last row.
   - the side-button mapping in all four orientations, with the setting off and on;
   - keypad digits, the 0–100 limit, delete and focus wrapping;
   - SD figures, including unreadable or implausible values and large cards.
-- `scripts/check_zh_tw_embedded_glyphs.py --asset <OrbitInkKai-*.oief>` checks that every
+- `scripts/check_zh_tw_embedded_glyphs.py --asset <OrbitInkKai-*.oief>` (run by both Nightly CI
+  build jobs on the pinned asset) checks that every
   code point of every CJK-containing zh-TW string has a glyph in the embedded font.

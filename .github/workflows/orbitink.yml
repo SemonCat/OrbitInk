@@ -60,12 +60,21 @@ jobs:
           ctest --test-dir /tmp/orbitink-host --output-on-failure
       - name: Seed pinned platform and dependencies (no signing key)
         run: pio pkg install -e x3_zh_tw_custom
+      # OrbitInk Kai: extracted from the pinned public 1.4.0 image (whole-file and asset digests
+      # checked), kept outside the checkout, linked only through the explicit Nightly opt-in.
+      - id: kai
+        name: Fetch pinned OrbitInk Kai input and check zh-TW UI glyph coverage
+        run: |
+          asset="$(python scripts/orbitink_kai.py fetch --out-dir "$RUNNER_TEMP/orbitink-kai")"
+          python scripts/check_zh_tw_embedded_glyphs.py --asset "$asset"
+          echo "asset=$asset" >> "$GITHUB_OUTPUT"
       - name: Guarded Linux build and matching source capture
         env:
           CHANNEL: ${{ steps.configure.outputs.channel }}
           BUILD: ${{ steps.configure.outputs.build }}
+          KAI_ASSET: ${{ steps.kai.outputs.asset }}
         run: |
-          python scripts/release_x3_zh_tw.py --cold
+          python scripts/release_x3_zh_tw.py --cold --nightly-kai "$KAI_ASSET"
           python scripts/orbitink_ci.py stage --channel "$CHANNEL" --build "$BUILD"
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
@@ -101,12 +110,19 @@ jobs:
         run: python scripts/orbitink_ci.py configure --board x4c --channel "$CHANNEL" --version "$VERSION" --confirm "$CONFIRM"
       - name: Seed pinned platform and dependencies (no signing key)
         run: pio pkg install -e x4c_zh_tw_custom
+      - id: kai
+        name: Fetch pinned OrbitInk Kai input and check zh-TW UI glyph coverage
+        run: |
+          asset="$(python scripts/orbitink_kai.py fetch --out-dir "$RUNNER_TEMP/orbitink-kai")"
+          python scripts/check_zh_tw_embedded_glyphs.py --asset "$asset"
+          echo "asset=$asset" >> "$GITHUB_OUTPUT"
       - name: Guarded X4C build and matching source capture
         env:
           CHANNEL: ${{ steps.configure.outputs.channel }}
           BUILD: ${{ steps.configure.outputs.build }}
+          KAI_ASSET: ${{ steps.kai.outputs.asset }}
         run: |
-          python scripts/release_x4c_zh_tw.py
+          python scripts/release_x4c_zh_tw.py --nightly-kai "$KAI_ASSET"
           python scripts/orbitink_ci.py stage-x4c --channel "$CHANNEL" --build "$BUILD"
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:

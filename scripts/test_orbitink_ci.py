@@ -7,6 +7,7 @@ import io
 import json
 import os
 import re
+import shutil
 import subprocess
 import sys
 import tarfile
@@ -20,6 +21,7 @@ from unittest.mock import patch
 import orbitink_ci as ci
 import make_ota_manifest as manifest
 import test_assemble_x3_ota as fixtures
+import test_orbitink_kai as kai_fixtures
 import test_orbitink_lucide as lucide_fixtures
 from test_make_ota_manifest import Keys, fake_firmware, fake_x4c_firmware
 
@@ -27,11 +29,17 @@ ENV = {"GITHUB_REPOSITORY": ci.REPOSITORY, "GITHUB_REF": "refs/heads/main",
        "GITHUB_EVENT_NAME": "workflow_dispatch", "GITHUB_ACTOR": "SemonCat",
        "GITHUB_SHA": fixtures.HEAD, "GITHUB_RUN_NUMBER": "8", "GITHUB_RUN_ATTEMPT": "1"}
 NOTES = "- Recover interrupted downloads without abandoning a temporary empty continuation.\n"
+BODY = NOTES + ci.KAI_NOTICE  # staged release body: the bullets, then the fixed OrbitInk Kai notice
 BUILD = 1801
 LUCIDE = {}  # sdk path -> (sdk commit, lucide-icons.tar.gz bytes) from a fixture Git checkout
+KAI_LICENSE = (Path(__file__).resolve().parent.parent / ci.kai.LICENSE_PATH).read_bytes()
 
 
 def setUpModule():
+    # Every Nightly carries OrbitInk Kai: a small synthetic asset stands in for the pinned 1 MB one.
+    pin = kai_fixtures.synthetic_pin()
+    pin.start()
+    LUCIDE["_pin"] = pin
     temporary = tempfile.TemporaryDirectory()
     LUCIDE["_temp"] = temporary
     base = Path(temporary.name)
@@ -43,48 +51,65 @@ def setUpModule():
 
 def tearDownModule():
     LUCIDE.pop("_temp").cleanup()
+    LUCIDE.pop("_pin").stop()
 
 
 def fixture_gitlink(head, path):
     return LUCIDE[path][0]
 
 
-def board_firmware(board, build=BUILD, channel="nightly", head=fixtures.HEAD):
+def board_firmware(board, build=BUILD, channel="nightly", head=fixtures.HEAD, embedded=True):
     if board == "x4c":
         image = bytearray(fake_x4c_firmware(build=build, channel=ci.X4C_CHANNELS[channel]))
     else:
         image = bytearray(fake_firmware(build=build).replace(b"bookorbit-x3", ci.CHANNELS[channel].encode()))
     marker = f"CrossFade-HEAD:{head}\0".encode()
     image[30000:30000 + len(marker)] = marker
-    return bytes(image)
+    return kai_fixtures.with_asset(bytes(image)) if embedded else bytes(image)
 
 
-def stage_board(directory, board, firmware, head=fixtures.HEAD):
-    """Unsigned CI artifact for one board, shaped like stage/stage-x4c output (fake source/notices)."""
+def kai_source_members():
+    """Corresponding-source members of a Kai Nightly: OFL text, reproduction script and notes."""
+    return {ci.kai.SOURCE_LICENSE: KAI_LICENSE,
+            **{name: f"fixture {name}\n".encode() for name in ci.KAI_SOURCE_MEMBERS}}
+
+
+def stage_board(directory, board, firmware, head=fixtures.HEAD, source_members=None, provenance=None):
+    """Unsigned CI artifact for one board, shaped like stage/stage-x4c output (fake source/notices).
+
+    source_members: overrides of corresponding-source members (None removes one);
+    provenance: extra SOURCE-PROVENANCE.json fields (embedded_font=None removes the font record)."""
     directory.mkdir(parents=True)
     fixtures.release.package_firmware(directory / "guarded.tar.gz", firmware)
     generated = {"build-inputs/project/platformio.ini": b"effective config\n",
                  "project/src/main.cpp": b"application source fixture\n"}
     inputs = {"schema": 1, "files": {name: fixtures.a.sha(data) for name, data in generated.items()}}
+    offsets = ci.kai.locate(firmware)
+    font = {"embedded_font": ci.kai.provenance(offsets[0])} if len(offsets) == 1 else {}
     record = {"commit": head, "artifact": "guarded.tar.gz", "sdk_key": f"{board}-sdk",
               "tar_sha256": fixtures.a.sha((directory / "guarded.tar.gz").read_bytes()),
               "firmware_sha256": fixtures.a.sha(firmware), "source_inputs": inputs,
               **({"board": "x4c", "sdk_pointers": {"freeink-sdk-x4c": LUCIDE["freeink-sdk-x4c"][0]}}
-                 if board == "x4c" else {})}
+                 if board == "x4c" else {}), **font}
     notices = ci.x4c_source.REQUIRED_NOTICES if board == "x4c" else fixtures.a.REQUIRED_NOTICES
-    members = {"SOURCE-PROVENANCE.json": json.dumps({
-        "commit": head, "sdk_key": f"{board}-sdk", "firmware_sha256": fixtures.a.sha(firmware),
-        "source_inputs_sha256": fixtures.a.digest(inputs)}).encode(), **generated}
+    stated = {"commit": head, "sdk_key": f"{board}-sdk", "firmware_sha256": fixtures.a.sha(firmware),
+              "source_inputs_sha256": fixtures.a.digest(inputs), **font, **(provenance or {})}
+    members = {"SOURCE-PROVENANCE.json": json.dumps({k: v for k, v in stated.items() if v is not None}).encode(),
+               **generated, **kai_source_members()}
     members.update({name: f"actual {board} notice: {name}\n".encode() for name in notices})
+    members.update(source_members or {})
     with tarfile.open(directory / "corresponding-source.tar.gz", "w:gz") as tar:
         for name, content in sorted(members.items()):
+            if content is None:
+                continue
             info = tarfile.TarInfo(name)
             info.size = len(content)
             tar.addfile(info, io.BytesIO(content))
     (directory / "record.json").write_text(json.dumps(record))
     (directory / ci.lucide_assets.NAME).write_bytes(LUCIDE[ci.BOARDS[board]["sdk"]][1])
     (directory / "firmware.bin").write_bytes(firmware)
-    (directory / "RELEASE-NOTES.md").write_text(NOTES)
+    (directory / ci.kai.LICENSE_NAME).write_bytes(KAI_LICENSE)
+    (directory / "RELEASE-NOTES.md").write_text(BODY)
     return directory
 
 
@@ -94,6 +119,8 @@ def write_docs(root):
     (docs / "OrbitInk-README-zh-TW.md").write_text("X3 @HEAD@ @BUILD@ @SHA256@")
     (docs / "OrbitInk-README-x4c-zh-TW.md").write_text("X4C @HEAD@ @BUILD@ @SHA256@")
     (docs / "contributing/orbitink-channels.md").write_text("fixture documentation")
+    (root / "licenses").mkdir(exist_ok=True)
+    (root / ci.kai.LICENSE_PATH).write_bytes(KAI_LICENSE)
 
 
 class FakeGitHub:
@@ -309,16 +336,51 @@ class ChannelCi(unittest.TestCase):
             directory = Path(temporary) / "ci"
             tar = Path(temporary) / "guarded.tar.gz"
             tar.write_bytes(b"guarded fixture")
-            firmware = fake_firmware()
+            firmware = board_firmware("x3", build=2)
+            record = {"artifact": str(tar), "embedded_font": ci.kai.provenance(60000)}
             with patch.object(ci.subprocess, "check_output", return_value=fixtures.HEAD), \
                     patch.object(ci, "release_notes", return_value=NOTES) as notes, \
-                    patch.object(ci.assembler, "load_firmware", return_value=(firmware, {"artifact": str(tar)})), \
+                    patch.object(ci.assembler, "load_firmware", return_value=(firmware, record)), \
                     patch.object(ci.source, "prepare"), patch.object(ci.lucide_assets, "capture") as capture:
-                ci.stage(SimpleNamespace(directory=directory, channel="stable", build=2))
+                ci.stage(SimpleNamespace(directory=directory, channel="nightly", build=2))
             notes.assert_called_once_with(fixtures.HEAD)
             capture.assert_called_once_with(ci.ROOT, "freeink-sdk", directory / "lucide-icons.tar.gz")
-            self.assertEqual((directory / "RELEASE-NOTES.md").read_text(), NOTES)
+            self.assertEqual((directory / "RELEASE-NOTES.md").read_text(), BODY)
             self.assertEqual((directory / "firmware.bin").read_bytes(), firmware)
+            self.assertEqual((directory / "OrbitInkKai-OFL.txt").read_bytes(), KAI_LICENSE)
+
+    def test_kai_notice_points_to_the_per_board_build_releases(self):
+        # The same body goes to the manifest-only nightly/x4c-nightly pointer releases.
+        for text in ("OrbitInk Kai", "GuanKiapTsingKhai 1.20", "SIL Open Font License 1.1", "不得單獨販售",
+                     "`OrbitInkKai-OFL.txt`", "`corresponding-source.tar.gz`",
+                     "`project/docs/zh-tw-embedded-font.md`", "`orbitink-b<build>`", "`orbitink-x4c-b<build>`",
+                     "`nightly` 與 `x4c-nightly` 頻道發布頁只放更新清單"):
+            self.assertIn(text, ci.KAI_NOTICE)
+        self.assertNotIn("本版本", ci.KAI_NOTICE)
+        self.assertNotRegex(ci.KAI_NOTICE, r"https?://|@[A-Z_]+@")
+
+    def test_stage_refuses_plain_or_stable_images_and_writes_nothing(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            directory = Path(temporary) / "ci"
+            tar = Path(temporary) / "guarded.tar.gz"
+            tar.write_bytes(b"guarded fixture")
+            font = {"embedded_font": ci.kai.provenance(60000)}
+            cases = {
+                "plain nightly image": ("nightly", board_firmware("x3", build=2, embedded=False), font),
+                "record without the font": ("nightly", board_firmware("x3", build=2), {}),
+                "stable channel": ("stable", board_firmware("x3", build=2, channel="stable"), font),
+            }
+            for name, (channel, firmware, extra) in cases.items():
+                with self.subTest(name), patch.object(ci.subprocess, "check_output", return_value=fixtures.HEAD), \
+                        patch.object(ci, "release_notes", return_value=NOTES), \
+                        patch.object(ci.assembler, "load_firmware", return_value=(firmware, {"artifact": str(tar), **extra})), \
+                        patch.object(ci.source, "prepare") as prepare, \
+                        patch.object(ci.lucide_assets, "capture") as capture, \
+                        self.assertRaisesRegex(ValueError, "OrbitInk Kai|paired Nightly"):
+                    ci.stage(SimpleNamespace(directory=directory, channel=channel, build=2))
+                prepare.assert_not_called()
+                capture.assert_not_called()
+                self.assertFalse(directory.exists(), name)
 
     def test_missing_or_tampered_staged_notes_block_signing_and_publication(self):
         with tempfile.TemporaryDirectory() as temporary:
@@ -422,6 +484,9 @@ class PairedNightly(unittest.TestCase):
                 self.assertEqual(archive.read("lucide-icons.tar.gz"), LUCIDE[sdk][1])
                 self.assertEqual(archive.read(f"licenses/{sdk}/libs/assets/Icons/lucide/LICENSE"),
                                  lucide_fixtures.LICENSE)
+                # OrbitInk Kai: the reviewed OFL text at the top and from the corresponding source.
+                self.assertEqual(archive.read("OrbitInkKai-OFL.txt"), KAI_LICENSE)
+                self.assertEqual(archive.read("licenses/project/licenses/OrbitInkKai-OFL.txt"), KAI_LICENSE)
                 if board == "x4c":
                     for notice in ("dependencies/SdFat/LICENSE.md",
                                    "freeink-sdk-x4c/libs/font/FreeInkFont/third_party/freetype/FTL.TXT",
@@ -479,6 +544,143 @@ class PairedNightly(unittest.TestCase):
             sign.assert_not_called()
             self.assertFalse((self.x3 / "manifest.json").exists(), name)
 
+    def test_package_refuses_nightlies_without_the_pinned_font_or_its_licence_before_signing(self):
+        firmware = self.firmware["x4c"]
+        corrupt = bytearray(firmware)
+        corrupt[60000 + 100] ^= 1
+
+        def staged(name, image=firmware, **kwargs):
+            return stage_board(self.root / name, "x4c", image, **kwargs)
+
+        cases = {
+            "plain X4C image": staged("plain", board_firmware("x4c", embedded=False)),
+            "corrupt asset in the image": staged("corrupt", bytes(corrupt)),
+            "asset twice in the image": staged("twice", kai_fixtures.with_asset(firmware, 120000)),
+            "staged OFL missing": staged("ofl-missing"),
+            "staged OFL tampered": staged("ofl-tampered"),
+            "source archive without the OFL": staged("src-ofl", source_members={ci.kai.SOURCE_LICENSE: None}),
+            "source archive OFL tampered": staged("src-ofl-t", source_members={
+                ci.kai.SOURCE_LICENSE: KAI_LICENSE.replace(b"Tony Huang", b"Someone Else")}),
+            "source archive without reproduction notes": staged("src-doc", source_members={
+                "project/docs/zh-tw-embedded-font.md": None}),
+            "source archive without the extraction script": staged("src-script", source_members={
+                "project/scripts/orbitink_kai.py": None}),
+            "source provenance without the font": staged("prov-none", provenance={"embedded_font": None}),
+            "source provenance of another input": staged("prov-other", provenance={"embedded_font": {
+                **ci.kai.provenance(60000), "source_url": "https://github.com/SemonCat/OrbitInk/releases/latest"}}),
+            "source provenance for another image": staged("prov-image", provenance={"firmware_sha256": "0" * 64}),
+            "release record without the font": staged("record"),
+            "release record at another offset": staged("record-offset"),
+            "release body without the font notice": staged("body"),
+        }
+        (cases["staged OFL missing"] / "OrbitInkKai-OFL.txt").unlink()
+        (cases["staged OFL tampered"] / "OrbitInkKai-OFL.txt").write_bytes(KAI_LICENSE + b"edited\n")
+        record = json.loads((cases["release record without the font"] / "record.json").read_text())
+        del record["embedded_font"]
+        (cases["release record without the font"] / "record.json").write_text(json.dumps(record))
+        record = json.loads((cases["release record at another offset"] / "record.json").read_text())
+        record["embedded_font"]["firmware_offset"] += 1
+        (cases["release record at another offset"] / "record.json").write_text(json.dumps(record))
+        (cases["release body without the font notice"] / "RELEASE-NOTES.md").write_text(NOTES)
+        plain_x3 = stage_board(self.root / "plain-x3", "x3", board_firmware("x3", embedded=False))
+        for name, change in {**{name: dict(x4c_directory=d) for name, d in cases.items()},
+                             "plain X3 image": dict(directory=plain_x3)}.items():
+            args = SimpleNamespace(**{**vars(self.args), **change})
+            with self.subTest(name), patch.object(ci.manifest, "cmd_sign") as sign, \
+                    patch.dict(os.environ, {**ENV, "OTA_SIGNING_KEY_PEM": "not used"}, clear=True), \
+                    self.assertRaises((ValueError, OSError)):
+                ci.package(args)
+            sign.assert_not_called()
+            self.assertFalse((self.x3 / "manifest.json").exists(), name)
+        # Stable is never packaged here, even when everything else matches.
+        with patch.object(ci.manifest, "cmd_sign") as sign, patch.dict(os.environ, ENV, clear=True), \
+                self.assertRaisesRegex(ValueError, "only the paired Nightly"):
+            ci.package(SimpleNamespace(**{**vars(self.args), "channel": "stable"}))
+        sign.assert_not_called()
+
+    def resigned_x4c(self, name, firmware=None, staged=None, zip_members=None):
+        """A packaged X4C copy changed as given, then re-signed and re-summed with the pinned test key,
+        so that only the OrbitInk Kai checks can refuse it at publication."""
+        directory = self.root / name
+        shutil.copytree(self.x4c, directory)
+        if firmware is not None:
+            (directory / "firmware.bin").write_bytes(firmware)
+            manifest.cmd_sign(SimpleNamespace(
+                firmware=str(directory / "firmware.bin"), key=str(self.key.priv),
+                tag=ci.BOARDS["x4c"]["tag"].format(BUILD), repo=ci.BOARDS["x4c"]["repo"],
+                out=str(directory / "manifest.json"), pubkey_header=str(self.key.header)))
+        for staged_name, data in (staged or {}).items():
+            (directory / staged_name).write_bytes(data)
+        members = {"firmware.bin": (directory / "firmware.bin").read_bytes(),
+                   "manifest.json": (directory / "manifest.json").read_bytes(), **(zip_members or {})}
+        with zipfile.ZipFile(self.x4c / "orbitink-x4c.zip") as source, \
+                zipfile.ZipFile(directory / "orbitink-x4c.zip", "w") as target:
+            for item in source.namelist():
+                data = members.get(item, source.read(item))
+                if data is not None:
+                    target.writestr(item, data)
+        self.rewrite_sums(directory, "x4c")
+        return directory
+
+    def test_publication_rechecks_the_pinned_font_and_licence_before_any_github_call(self):
+        self.package()
+        other_image = stage_board(self.root / "other-image", "x4c", self.firmware["x4c"],
+                                  provenance={"firmware_sha256": "0" * 64})
+        no_provenance = stage_board(self.root / "no-provenance", "x4c", self.firmware["x4c"],
+                                    provenance={"embedded_font": None})
+        tampered = KAI_LICENSE.replace(b"Tony Huang", b"Someone Else")
+        ofl, source_ofl = "OrbitInkKai-OFL.txt", "licenses/project/licenses/OrbitInkKai-OFL.txt"
+        cases = {
+            "plain image, validly signed": dict(x4c_directory=self.resigned_x4c(
+                "plain", firmware=board_firmware("x4c", embedded=False))),
+            "staged OFL tampered": dict(x4c_directory=self.resigned_x4c("ofl", staged={ofl: tampered})),
+            "OFL missing from the ZIP": dict(x4c_directory=self.resigned_x4c("zip-ofl", zip_members={ofl: None})),
+            "OFL tampered in the ZIP": dict(x4c_directory=self.resigned_x4c("zip-ofl-t", zip_members={ofl: tampered})),
+            "source OFL missing from the ZIP": dict(x4c_directory=self.resigned_x4c(
+                "zip-src", zip_members={source_ofl: None})),
+            "source archive without font provenance": dict(x4c_directory=self.resigned_x4c(
+                "source", staged={"corresponding-source.tar.gz":
+                                  (no_provenance / "corresponding-source.tar.gz").read_bytes()})),
+            "source archive for another image": dict(x4c_directory=self.resigned_x4c(
+                "source-image", staged={"corresponding-source.tar.gz":
+                                        (other_image / "corresponding-source.tar.gz").read_bytes()})),
+            "ZIP source archive without font provenance": dict(x4c_directory=self.resigned_x4c(
+                "zip-source", zip_members={"corresponding-source.tar.gz":
+                                           (no_provenance / "corresponding-source.tar.gz").read_bytes()})),
+            "release body without the font notice": dict(x4c_directory=self.resigned_x4c(
+                "body", staged={"RELEASE-NOTES.md": NOTES.encode()})),
+        }
+        for name, change in cases.items():
+            github = self.github()
+            with self.subTest(name), self.assertRaises((ValueError, KeyError)):
+                self.publish(github, SimpleNamespace(**{**vars(self.args), **change}))
+            self.assertEqual(github.calls, [], name)
+        # The untouched pair still publishes.
+        github = self.github()
+        self.publish(github)
+        self.assertIn("orbitink-x4c-b1801", github.releases)
+
+    def test_publication_needs_only_the_public_release_assets(self):
+        """publish() reads the files it uploads (plus the body), never the private staging record."""
+        self.package()
+        public = {}
+        for board, directory in (("x3", self.x3), ("x4c", self.x4c)):
+            target = self.root / f"public-{board}"
+            target.mkdir()
+            names = [name.format(zip=ci.BOARDS[board]["zip"]) for name in ci.STAGED_ASSETS]
+            for name in [*names, "SHA256SUMS", "RELEASE-NOTES.md"]:
+                shutil.copyfile(directory / name, target / name)
+            public[board] = target
+        self.assertFalse(any((public["x4c"] / name).exists()
+                             for name in ("record.json", "signing-record.json", "guarded.tar.gz")))
+        github = self.github()
+        self.publish(github, SimpleNamespace(**{**vars(self.args), "directory": public["x3"],
+                                                "x4c_directory": public["x4c"]}))
+        for board in ("x3", "x4c"):
+            assets = github.releases[ci.BOARDS[board]["tag"].format(BUILD)]["assets"]
+            self.assertEqual(assets["OrbitInkKai-OFL.txt"], KAI_LICENSE)
+            self.assertEqual(ci.kai.require_embedded(assets["firmware.bin"]), 60000)
+
     def test_publish_stages_both_immutable_releases_before_moving_all_pointers(self):
         self.package()
         github = self.github()
@@ -489,7 +691,9 @@ class PairedNightly(unittest.TestCase):
             zip_name = ci.BOARDS[board]["zip"]
             self.assertEqual(sorted(release["assets"]), sorted(["firmware.bin", "manifest.json", "SHA256SUMS",
                                                                 "corresponding-source.tar.gz", zip_name,
-                                                                "README-zh-TW.md", "lucide-icons.tar.gz"]))
+                                                                "README-zh-TW.md", "lucide-icons.tar.gz",
+                                                                "OrbitInkKai-OFL.txt"]))
+            self.assertEqual(release["assets"]["OrbitInkKai-OFL.txt"], KAI_LICENSE)
             self.assertEqual(release["assets"]["lucide-icons.tar.gz"], LUCIDE[ci.BOARDS[board]["sdk"]][1])
             self.assertEqual(release["assets"]["firmware.bin"], self.firmware[board])
         nightly, mirror = github.releases["nightly"], github.releases["x4c-nightly"]
@@ -509,7 +713,9 @@ class PairedNightly(unittest.TestCase):
                 self.assertIn("--prerelease", call)
                 self.assertIn("--latest=false", call)
             if "--notes-file" in call:
-                self.assertEqual(Path(call[call.index("--notes-file") + 1]).name, "RELEASE-NOTES.md")
+                notes_file = Path(call[call.index("--notes-file") + 1])
+                self.assertEqual(notes_file.name, "RELEASE-NOTES.md")
+                self.assertEqual(notes_file.read_text(), BODY)
         create = next(call for call in github.calls if call[1:3] == ("create", "orbitink-b1801"))
         self.assertEqual(create[create.index("--title") + 1], "nightly")
         self.assertIn("README-zh-TW.md", [Path(arg).name for arg in create])
@@ -704,7 +910,7 @@ class PairedNightly(unittest.TestCase):
                 patch.object(ci.lucide_assets, "capture") as capture, \
                 patch.object(ci, "X4C_REPORT", self.x4c / "record.json"):
             for firmware in (board_firmware("x4c", build=BUILD + 1), board_firmware("x4c", channel="stable"),
-                             board_firmware("x3")):
+                             board_firmware("x3"), board_firmware("x4c", embedded=False)):
                 with patch.object(ci.x4c_source, "guarded_firmware", return_value=(firmware, None)), \
                         self.assertRaises((ValueError, manifest.ManifestError)):
                     ci.stage_x4c(args)
@@ -718,7 +924,8 @@ class PairedNightly(unittest.TestCase):
             capture.assert_called_once_with(self.root, "freeink-sdk-x4c", directory / "lucide-icons.tar.gz")
         self.assertEqual(json.loads((directory / "record.json").read_text())["artifact"], "guarded.tar.gz")
         self.assertEqual((directory / "firmware.bin").read_bytes(), self.firmware["x4c"])
-        self.assertEqual((directory / "RELEASE-NOTES.md").read_text(), NOTES)
+        self.assertEqual((directory / "RELEASE-NOTES.md").read_text(), BODY)
+        self.assertEqual((directory / "OrbitInkKai-OFL.txt").read_bytes(), KAI_LICENSE)
 
 
 class WorkflowContract(unittest.TestCase):

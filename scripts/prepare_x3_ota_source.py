@@ -73,6 +73,9 @@ def prepare(root, record_path, head, output):
                     "source_inputs_sha256": digest(expected),
                     "note": "Source snapshot, no private Git history. Inspect licenses before publication.",
                 }
+                if "embedded_font" in record:
+                    # The pinned public font input (not its bytes) and how to reproduce it.
+                    provenance["embedded_font"] = record["embedded_font"]
                 add(tar, "SOURCE-PROVENANCE.json", (json.dumps(provenance, indent=2) + "\n").encode())
                 add(tar, "SOURCE-SHA256SUMS", "".join(sums).encode())
         verify(cache, expected)

@@ -12,7 +12,9 @@ PROJECT_PATHS = ["src", "lib", "scripts", "sim", "test", "platformio.ini", "part
                  "requirements.txt", "LICENSE", "LICENSES", "NOTICE", ".gitmodules", ".gitignore",
                  "docs/contributing/x3-release.md", "docs/contributing/x3-ota.md",
                  "docs/x3-zh-tw-custom.md", "README.md", ".github/workflows",
-                 "docs/contributing/orbitink-channels.md", "docs/OrbitInk-README-zh-TW.md"]
+                 "docs/contributing/orbitink-channels.md", "docs/OrbitInk-README-zh-TW.md",
+                 # OrbitInk Kai (paired Nightly): its reviewed OFL text and the reproduction notes.
+                 "licenses", "docs/zh-tw-embedded-font.md"]
 EXCLUDED_DIRS = {".git", "__pycache__", ".pio", "build", "node_modules", ".cache"}
 BINARY_SUFFIXES = {".a", ".o", ".elf", ".bin", ".pyc", ".exe", ".dll", ".so", ".dylib", ".pio-link"}
 

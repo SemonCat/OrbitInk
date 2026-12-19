@@ -1,4 +1,5 @@
-"""PlatformIO pre-script: opt-in embedded zh-TW font ("OrbitInk Kai") for LOCAL test images.
+"""PlatformIO pre-script: opt-in embedded zh-TW font ("OrbitInk Kai") for LOCAL test images
+(and, through the release scripts' --nightly-kai only, the pinned paired Nightly images).
 
     ORBITINK_EMBEDDED_ZH_TW_FONT_ASSET=/private/dir/OrbitInkKai-<sha12>.oief \\
         pio run -e x3_zh_tw_custom -e x4c_zh_tw_custom
@@ -18,7 +19,10 @@ entries is compiled in but never sees one).
 Guards: the asset must be a readable "OIEF" file outside the project whose name carries the first
 12 hex digits of its own sha256 (so a new asset always changes the build flags and recompiles --
 SCons does not track .incbin inputs); a release build (scripts/release_*.py sets
-CROSSFADE_RELEASE_ROOT) refuses the variable outright -- these images are never releases.
+CROSSFADE_RELEASE_ROOT) refuses the variable, with one deliberate exception: the paired Nightly
+path (`release_*_zh_tw.py --nightly-kai`, see scripts/orbitink_kai.py) also sets
+ORBITINK_NIGHTLY_KAI_SHA256 to the pinned digest below, and then only that exact asset, outside the
+release root too, is accepted. Any other asset or a missing marker still fails the release build.
 """
 import hashlib
 import os
@@ -29,6 +33,10 @@ Import("env")  # noqa: F821  (PlatformIO SCons global)
 
 VARIABLE = "ORBITINK_EMBEDDED_ZH_TW_FONT_ASSET"
 ENVS = {"x3_zh_tw_custom", "x4c_zh_tw_custom", "simulator_x3_zh_tw"}
+# Same value as scripts/orbitink_kai.py ASSET_SHA256 (enforced by scripts/test_orbitink_kai.py).
+NIGHTLY_MARKER = "ORBITINK_NIGHTLY_KAI_SHA256"
+NIGHTLY_KAI_SHA256 = "a6dffac61a870c51dfb406906c16edd065da2e543a826bba7aff87213e140ea9"
+RELEASE_ENVS = {"x3_zh_tw_custom", "x4c_zh_tw_custom"}
 
 
 def fail(message: str) -> None:
@@ -38,8 +46,9 @@ def fail(message: str) -> None:
 
 asset = os.environ.get(VARIABLE, "").strip()
 pioenv = env["PIOENV"]  # noqa: F821
+release_root = os.environ.get("CROSSFADE_RELEASE_ROOT")
 if asset:
-    if os.environ.get("CROSSFADE_RELEASE_ROOT"):
+    if release_root and (os.environ.get(NIGHTLY_MARKER) != NIGHTLY_KAI_SHA256 or pioenv not in RELEASE_ENVS):
         fail(f"{VARIABLE} is set during a release build; embedded-font images are local test images only")
     if pioenv not in ENVS:
         print(f"embedded_font_build: {VARIABLE} ignored for env {pioenv} (only {', '.join(sorted(ENVS))})")
@@ -56,6 +65,12 @@ if asset:
         digest = hashlib.sha256(data).hexdigest()
         if digest[:12] not in path.name:
             fail(f"{path.name} does not carry its sha256 prefix {digest[:12]} (rebuild it with build_embedded_font.py)")
+        if release_root:
+            root = Path(release_root).resolve()
+            if digest != NIGHTLY_KAI_SHA256:
+                fail(f"a release build embeds only the pinned Nightly asset sha256 {NIGHTLY_KAI_SHA256}")
+            if root == path or root in path.parents:
+                fail("the asset must live outside the release checkout")
         if '"' in str(path) or "\\" in str(path):
             fail("asset path must not contain quotes or backslashes")
         env.Append(CPPDEFINES=[  # noqa: F821
