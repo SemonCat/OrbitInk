@@ -483,4 +483,26 @@ TEST(PanelCoverWiring, OnlyUnfilteredEpubSleepCoversOptInAndX4cLevelsComeFromThe
             std::string::npos);
 }
 
+TEST(PanelCoverWiring, ThePanelCoverLogsTheCommonCoverDiagnosticOnlyOnceItCanRender) {
+  const std::string sleep = source("/src/activities/boot_sleep/SleepActivity.cpp");
+  const auto start = sleep.find("bool SleepActivity::renderPanelCoverSleepScreen(");
+  ASSERT_NE(start, std::string::npos);
+  const auto panel = sleep.substr(start, sleep.find("\n}\n", start) - start);
+  const auto open = panel.find("if (!Storage.openFileForRead(\"SLP\", path, file)) return false;");
+  const auto parse = panel.find("if (bitmap.parseHeaders() != BmpReaderError::Ok) return false;");
+  const auto common = panel.find("LOG_DBG(\"SLP\", \"Rendering sleep cover: %s\", path.c_str());");
+  const auto specific = panel.find("LOG_DBG(\"SLP\", \"Rendering panel sleep cover: %s\", path.c_str());");
+  const auto render = panel.find("renderBitmapSleepScreen(bitmap);");
+  ASSERT_NE(open, std::string::npos);
+  ASSERT_NE(parse, std::string::npos);
+  ASSERT_NE(common, std::string::npos) << "the shared cover diagnostic the sleep smoke relies on";
+  ASSERT_NE(specific, std::string::npos);
+  EXPECT_LT(open, parse);
+  EXPECT_LT(parse, common);
+  EXPECT_LT(common, render);
+  EXPECT_LT(specific, render);
+  // The legacy cover path keeps its own copy.
+  EXPECT_NE(sleep.find("LOG_DBG(\"SLP\", \"Rendering sleep cover: %s\", coverBmpPath.c_str());"), std::string::npos);
+}
+
 }  // namespace

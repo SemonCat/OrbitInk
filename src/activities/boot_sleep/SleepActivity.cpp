@@ -377,6 +377,8 @@ bool SleepActivity::renderPanelCoverSleepScreen(const Epub& epub, const bool cro
   if (!Storage.openFileForRead("SLP", path, file)) return false;
   Bitmap bitmap(file);
   if (bitmap.parseHeaders() != BmpReaderError::Ok) return false;
+  // The common cover diagnostic (also logged by the legacy path) plus the panel-specific one.
+  LOG_DBG("SLP", "Rendering sleep cover: %s", path.c_str());
   LOG_DBG("SLP", "Rendering panel sleep cover: %s", path.c_str());
   renderBitmapSleepScreen(bitmap);
   return true;
