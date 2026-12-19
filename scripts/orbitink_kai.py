@@ -174,11 +174,14 @@ def provenance(offset=None):
     return record
 
 
-def require_provenance(record, what):
-    """A release record/report or SOURCE-PROVENANCE names exactly this pin."""
+def require_provenance(record, what, offset=None):
+    """A release record/report or SOURCE-PROVENANCE names exactly this pin (and, given the offset
+    found in the image, exactly that firmware offset)."""
     stated = record.get("embedded_font") if isinstance(record, dict) else None
-    if not isinstance(stated, dict) or {k: v for k, v in stated.items() if k != "firmware_offset"} != provenance():
-        raise KaiError(f"{what} does not record the pinned {DISPLAY_NAME} input")
+    if offset is None and isinstance(stated, dict):
+        stated = {k: v for k, v in stated.items() if k != "firmware_offset"}
+    if not isinstance(stated, dict) or stated != provenance(offset):
+        raise KaiError(f"{what} does not record the pinned {DISPLAY_NAME} input of this image")
 
 
 def configured_channel(root, board):

@@ -55,7 +55,7 @@ OrbitInk 衍生自 [CrossFade](https://github.com/Chuckthe5th/crossfade) 與
 1.4.0 穩定版的 `OrbitInk-1.4.0-x3.bin`（與 Latest 上的 X3 `firmware.bin` 相同）和 `OrbitInk-1.4.0-x4c.bin`
 是維護者另行建置並逐一審查的內嵌映像，發布頁另附
 `OrbitInkKai-OFL.txt` 與字型說明。4002 之後的每夜版由 CI 從這個公開的 X3 1.4.0 映像取出同一份字型資料，
-先核對整個檔案與字型的 SHA-256 才建置，簽章前與發佈前也會再確認映像內確實含有這份字型。
+先核對整個檔案與字型的 SHA-256，並確認繁中介面字串的每個字都有字形才建置；簽章前與發佈前也會再確認映像內確實含有這份字型。
 每夜版發布頁同樣附 `OrbitInkKai-OFL.txt`，`orbitink.zip`／`orbitink-x4c.zip` 與 `corresponding-source.tar.gz`
 也附授權、字型來源紀錄和重現步驟；字型資料本身不放進原始碼。
 

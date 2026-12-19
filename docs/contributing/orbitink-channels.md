@@ -227,15 +227,19 @@ build job runs `python scripts/orbitink_kai.py fetch --out-dir
 "$RUNNER_TEMP/orbitink-kai"`: it downloads the immutable
 `orbitink-b3501/OrbitInk-1.4.0-x3.bin`, verifies its size and SHA-256, cuts the
 pinned 1,092,536-byte asset out, verifies its SHA-256 and writes it outside the
-checkout. The release scripts then take `--nightly-kai <asset>`, which refuses
+checkout. `check_zh_tw_embedded_glyphs.py --asset` then fails the job if any
+CJK zh-TW UI string has a code point the asset lacks. The release scripts then take `--nightly-kai <asset>`, which refuses
 any other bytes, a path in the checkout or a non-nightly channel before the
 build, and an image without exactly one copy of the asset after it. Without the
 option they still refuse the font variable and any image that contains it.
-`stage`/`stage-x4c`, `package` (before the key is written) and `publish`
-(before any GitHub call) each check again that the image contains the asset
-exactly once, that the release record and `SOURCE-PROVENANCE.json` name the
-pin, and that `OrbitInkKai-OFL.txt` (staged, in the ZIP and in the source
-archive) is the reviewed text. The release body is the notes bullets followed
+`stage`/`stage-x4c` and `package` (before the key is written) also require the
+private build record to name the pin at the image's offset. `package` and
+`publish` (before any GitHub call) check, on the public release files alone,
+that the image contains the asset exactly once, that `SOURCE-PROVENANCE.json`
+is for that image and names the pin at that offset, that the source archive
+carries the extraction script and notes, and that `OrbitInkKai-OFL.txt`
+(staged, in the ZIP and in the source archive) is the reviewed text; `publish`
+never reads `record.json`. The release body is the notes bullets followed
 by a fixed font attribution. CI stages, signs and publishes only the nightly
 channel. Details and reproduction: `docs/zh-tw-embedded-font.md`.
 

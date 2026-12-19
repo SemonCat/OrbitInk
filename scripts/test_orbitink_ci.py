@@ -558,7 +558,9 @@ class PairedNightly(unittest.TestCase):
             "source provenance without the font": staged("prov-none", provenance={"embedded_font": None}),
             "source provenance of another input": staged("prov-other", provenance={"embedded_font": {
                 **ci.kai.provenance(60000), "source_url": "https://github.com/SemonCat/OrbitInk/releases/latest"}}),
+            "source provenance for another image": staged("prov-image", provenance={"firmware_sha256": "0" * 64}),
             "release record without the font": staged("record"),
+            "release record at another offset": staged("record-offset"),
             "release body without the font notice": staged("body"),
         }
         (cases["staged OFL missing"] / "OrbitInkKai-OFL.txt").unlink()
@@ -566,6 +568,9 @@ class PairedNightly(unittest.TestCase):
         record = json.loads((cases["release record without the font"] / "record.json").read_text())
         del record["embedded_font"]
         (cases["release record without the font"] / "record.json").write_text(json.dumps(record))
+        record = json.loads((cases["release record at another offset"] / "record.json").read_text())
+        record["embedded_font"]["firmware_offset"] += 1
+        (cases["release record at another offset"] / "record.json").write_text(json.dumps(record))
         (cases["release body without the font notice"] / "RELEASE-NOTES.md").write_text(NOTES)
         plain_x3 = stage_board(self.root / "plain-x3", "x3", board_firmware("x3", embedded=False))
         for name, change in {**{name: dict(x4c_directory=d) for name, d in cases.items()},
@@ -609,8 +614,8 @@ class PairedNightly(unittest.TestCase):
 
     def test_publication_rechecks_the_pinned_font_and_licence_before_any_github_call(self):
         self.package()
-        record = json.loads((self.x4c / "record.json").read_text())
-        del record["embedded_font"]
+        other_image = stage_board(self.root / "other-image", "x4c", self.firmware["x4c"],
+                                  provenance={"firmware_sha256": "0" * 64})
         no_provenance = stage_board(self.root / "no-provenance", "x4c", self.firmware["x4c"],
                                     provenance={"embedded_font": None})
         tampered = KAI_LICENSE.replace(b"Tony Huang", b"Someone Else")
@@ -623,11 +628,15 @@ class PairedNightly(unittest.TestCase):
             "OFL tampered in the ZIP": dict(x4c_directory=self.resigned_x4c("zip-ofl-t", zip_members={ofl: tampered})),
             "source OFL missing from the ZIP": dict(x4c_directory=self.resigned_x4c(
                 "zip-src", zip_members={source_ofl: None})),
-            "release record without the font": dict(x4c_directory=self.resigned_x4c(
-                "record", staged={"record.json": json.dumps(record).encode()})),
             "source archive without font provenance": dict(x4c_directory=self.resigned_x4c(
                 "source", staged={"corresponding-source.tar.gz":
                                   (no_provenance / "corresponding-source.tar.gz").read_bytes()})),
+            "source archive for another image": dict(x4c_directory=self.resigned_x4c(
+                "source-image", staged={"corresponding-source.tar.gz":
+                                        (other_image / "corresponding-source.tar.gz").read_bytes()})),
+            "ZIP source archive without font provenance": dict(x4c_directory=self.resigned_x4c(
+                "zip-source", zip_members={"corresponding-source.tar.gz":
+                                           (no_provenance / "corresponding-source.tar.gz").read_bytes()})),
             "release body without the font notice": dict(x4c_directory=self.resigned_x4c(
                 "body", staged={"RELEASE-NOTES.md": NOTES.encode()})),
         }
@@ -640,6 +649,27 @@ class PairedNightly(unittest.TestCase):
         github = self.github()
         self.publish(github)
         self.assertIn("orbitink-x4c-b1801", github.releases)
+
+    def test_publication_needs_only_the_public_release_assets(self):
+        """publish() reads the files it uploads (plus the body), never the private staging record."""
+        self.package()
+        public = {}
+        for board, directory in (("x3", self.x3), ("x4c", self.x4c)):
+            target = self.root / f"public-{board}"
+            target.mkdir()
+            names = [name.format(zip=ci.BOARDS[board]["zip"]) for name in ci.STAGED_ASSETS]
+            for name in [*names, "SHA256SUMS", "RELEASE-NOTES.md"]:
+                shutil.copyfile(directory / name, target / name)
+            public[board] = target
+        self.assertFalse(any((public["x4c"] / name).exists()
+                             for name in ("record.json", "signing-record.json", "guarded.tar.gz")))
+        github = self.github()
+        self.publish(github, SimpleNamespace(**{**vars(self.args), "directory": public["x3"],
+                                                "x4c_directory": public["x4c"]}))
+        for board in ("x3", "x4c"):
+            assets = github.releases[ci.BOARDS[board]["tag"].format(BUILD)]["assets"]
+            self.assertEqual(assets["OrbitInkKai-OFL.txt"], KAI_LICENSE)
+            self.assertEqual(ci.kai.require_embedded(assets["firmware.bin"]), 60000)
 
     def test_publish_stages_both_immutable_releases_before_moving_all_pointers(self):
         self.package()

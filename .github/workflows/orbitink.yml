@@ -63,9 +63,10 @@ jobs:
       # OrbitInk Kai: extracted from the pinned public 1.4.0 image (whole-file and asset digests
       # checked), kept outside the checkout, linked only through the explicit Nightly opt-in.
       - id: kai
-        name: Fetch pinned OrbitInk Kai input
+        name: Fetch pinned OrbitInk Kai input and check zh-TW UI glyph coverage
         run: |
           asset="$(python scripts/orbitink_kai.py fetch --out-dir "$RUNNER_TEMP/orbitink-kai")"
+          python scripts/check_zh_tw_embedded_glyphs.py --asset "$asset"
           echo "asset=$asset" >> "$GITHUB_OUTPUT"
       - name: Guarded Linux build and matching source capture
         env:
@@ -110,9 +111,10 @@ jobs:
       - name: Seed pinned platform and dependencies (no signing key)
         run: pio pkg install -e x4c_zh_tw_custom
       - id: kai
-        name: Fetch pinned OrbitInk Kai input
+        name: Fetch pinned OrbitInk Kai input and check zh-TW UI glyph coverage
         run: |
           asset="$(python scripts/orbitink_kai.py fetch --out-dir "$RUNNER_TEMP/orbitink-kai")"
+          python scripts/check_zh_tw_embedded_glyphs.py --asset "$asset"
           echo "asset=$asset" >> "$GITHUB_OUTPUT"
       - name: Guarded X4C build and matching source capture
         env:

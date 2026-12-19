@@ -69,13 +69,20 @@ from the pinned release above.
 
 Checks, all fail closed (`scripts/orbitink_kai.py`, `scripts/orbitink_ci.py`):
 
-- before the build: the asset file has the pinned name, size and SHA-256, lies outside the
-  checkout, and the configured channel is the Nightly; the PlatformIO script accepts the variable in
-  a release build only with that marker and that exact digest;
+- before the build: `scripts/check_zh_tw_embedded_glyphs.py --asset` confirms that every code
+  point of every CJK zh-TW UI string has a glyph in the pinned asset (a new string with a glyph
+  the font lacks stops the Nightly); the asset file has the pinned name, size and SHA-256, lies
+  outside the checkout, and the configured channel is the Nightly; the PlatformIO script accepts
+  the variable in a release build only with that marker and that exact digest;
 - after the build: the asset is in the image exactly once, under the Nightly identity;
-- staging, then again before the signing key is written, then again before anything is uploaded:
-  the image still contains the asset exactly once, the release record and source provenance name
-  this pin, and the licence (staged, in the ZIP and in the source archive) is the reviewed text.
+- staging and again before the signing key is written: the image contains the asset exactly once,
+  and the private build record names this pin at exactly that image offset;
+- before signing and again before anything is uploaded, on the public release files only
+  (`publish` never reads the private staging record): the image contains the asset exactly once,
+  `SOURCE-PROVENANCE.json` is for this image and names the pin at that offset, the source archive
+  carries the licence, `scripts/orbitink_kai.py` and this page, and the licence (staged, at the top
+  of the ZIP and under `licenses/project/licenses/` in it) is the reviewed text; the ZIP's copy of
+  the source archive must equal the published one.
 
 The size, target, board, build, version and SDK checks, the paired publication and every
 legacy URL are unchanged.

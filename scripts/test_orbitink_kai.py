@@ -10,6 +10,8 @@ import io
 import json
 import os
 import re
+import subprocess
+import sys
 import tempfile
 import unittest
 from pathlib import Path
@@ -191,6 +193,15 @@ class PinnedInput(unittest.TestCase):
             with self.subTest(record=record), self.assertRaises(kai.KaiError):
                 kai.require_provenance(record, "record")
         record = kai.provenance(7)
+        kai.require_provenance({"embedded_font": record}, "record", 7)
+        for offset in (8, None):
+            if offset is None:  # an offset-free record does not satisfy an offset check
+                stated = {"embedded_font": kai.provenance()}
+                with self.assertRaises(kai.KaiError):
+                    kai.require_provenance(stated, "record", 7)
+            else:
+                with self.assertRaises(kai.KaiError):
+                    kai.require_provenance({"embedded_font": record}, "record", offset)
         self.assertNotIn("latest", json.dumps(record))
         self.assertEqual(record["reproduce"], kai.REPRODUCE)
 
@@ -489,6 +500,32 @@ class ReleaseScripts(unittest.TestCase):
         self.assertEqual(calls, [])
 
 
+class EmbeddedGlyphGate(unittest.TestCase):
+    """The CI glyph gate (scripts/check_zh_tw_embedded_glyphs.py) on synthetic cmaps, offline."""
+
+    def run_check(self, missing=()):
+        cmap = bytearray(b"\xff" * 8192)
+        for cp in missing:
+            cmap[cp >> 3] &= ~(1 << (cp & 7)) & 0xFF
+        header = bytearray(96)
+        header[:4] = b"OIEF"
+        header[32:36] = (96).to_bytes(4, "little")
+        with tempfile.TemporaryDirectory() as temporary:
+            asset = Path(temporary) / "OrbitInkKai-test.oief"
+            asset.write_bytes(bytes(header) + bytes(cmap))
+            return subprocess.run([sys.executable, "-I", str(ROOT / "scripts/check_zh_tw_embedded_glyphs.py"),
+                                   "--asset", str(asset)], capture_output=True, text=True)
+
+    def test_full_coverage_passes_and_a_missing_ui_glyph_fails(self):
+        self.assertEqual(self.run_check().returncode, 0)
+        import check_zh_tw_ui_glyphs as ui
+        strings = ui.parse_strings((ROOT / ui.YAML).read_text(encoding="utf-8"))
+        cp = next(ord(c) for value in strings.values() for c in value if 0x4E00 <= ord(c) <= 0x9FFF)
+        result = self.run_check(missing=(cp,))
+        self.assertEqual(result.returncode, 1)
+        self.assertIn(f"U+{cp:04X}", result.stdout)
+
+
 class SourceAndWorkflow(unittest.TestCase):
     WORKFLOW = (ROOT / ".github/workflows/orbitink.yml").read_text()
 
@@ -514,6 +551,10 @@ class SourceAndWorkflow(unittest.TestCase):
             self.assertIn(command, text)
             self.assertLess(text.index(fetch), text.index(command))
             self.assertIn("KAI_ASSET: ${{ steps.kai.outputs.asset }}", text)
+            glyphs = 'python scripts/check_zh_tw_embedded_glyphs.py --asset "$asset"'
+            self.assertIn(glyphs, text)
+            self.assertLess(text.index(fetch), text.index(glyphs))
+            self.assertLess(text.index(glyphs), text.index(command))
             self.assertNotIn("secrets.", text)
         self.assertNotIn("orbitink_kai.py", self.job("release"))  # the signing job never downloads
 

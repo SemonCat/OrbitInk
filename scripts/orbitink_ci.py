@@ -5,6 +5,7 @@ import argparse
 import configparser
 import contextlib
 import hashlib
+import io
 import json
 import os
 import re
@@ -126,30 +127,34 @@ def require_nightly(args):
                          f"stable uses the verified offline pair: {PAIRED_STABLE_COMMAND}")
 
 
-def kai_source(path, what):
-    """The corresponding source names the pinned font input and carries its licence and notes."""
+def kai_source(data, what, firmware, offset):
+    """The corresponding source (bytes) is for this image, names the pinned font input at the
+    image's offset and carries the reviewed licence, the extraction script and the notes."""
     try:
-        with tarfile.open(path, "r:gz") as archive:
+        with tarfile.open(fileobj=io.BytesIO(data), mode="r:gz") as archive:
             provenance = json.load(archive.extractfile("SOURCE-PROVENANCE.json"))
             license_text = archive.extractfile(kai.SOURCE_LICENSE).read()
             missing = [name for name in KAI_SOURCE_MEMBERS if not archive.getmember(name).isfile()]
-    except (KeyError, AttributeError) as error:
+    except (KeyError, AttributeError, ValueError) as error:
         raise ValueError(f"{what} corresponding source omits {kai.DISPLAY_NAME} licence/provenance/notes") from error
     if missing:
         raise ValueError(f"{what} corresponding source omits {missing}")
-    kai.require_provenance(provenance, f"{what} SOURCE-PROVENANCE.json")
+    if not isinstance(provenance, dict) or provenance.get("firmware_sha256") != hashlib.sha256(firmware).hexdigest():
+        raise ValueError(f"{what} corresponding source is for another firmware image")
+    kai.require_provenance(provenance, f"{what} SOURCE-PROVENANCE.json", offset)
     kai.require_license(license_text, f"{what} corresponding source {kai.SOURCE_LICENSE}")
 
 
-def kai_files(board, directory, firmware, record):
-    """Every check that one board's Nightly carries the pinned font, run before signing and again
-    before publication. Returns the delivery companions (the reviewed OFL text)."""
-    kai.require_embedded(firmware, f"{board} Nightly image")
-    kai.require_provenance(record, f"{board} release record")
+def kai_public(board, directory, firmware):
+    """OrbitInk Kai checks on the public release assets only (image, OFL text, source archive);
+    shared by signing and publication. Returns the image offset and the ZIP companions."""
+    offset = kai.require_embedded(firmware, f"{board} Nightly image")
     staged = directory / kai.LICENSE_NAME
-    kai.require_license(staged.read_bytes() if staged.is_file() else None, f"{board} staged {kai.LICENSE_NAME}")
-    kai_source(directory / "corresponding-source.tar.gz", board)
-    return {kai.LICENSE_NAME: staged.read_bytes()}
+    license_text = staged.read_bytes() if staged.is_file() else None
+    kai.require_license(license_text, f"{board} staged {kai.LICENSE_NAME}")
+    source_archive = (directory / "corresponding-source.tar.gz").read_bytes()
+    kai_source(source_archive, board, firmware, offset)
+    return offset, {kai.LICENSE_NAME: license_text}
 
 
 def build_number(run_number, attempt):
@@ -200,8 +205,8 @@ def stage(args):
     if ident["channel"] != CHANNELS[args.channel] or ident["build"] != args.build:
         raise ValueError("guarded image does not match allocated channel/build")
     # Nothing is staged for an image without the pinned font (an ordinary build fails here).
-    kai.require_embedded(firmware, "guarded X3 Nightly image")
-    kai.require_provenance(record, "X3 release record")
+    offset = kai.require_embedded(firmware, "guarded X3 Nightly image")
+    kai.require_provenance(record, "X3 release record", offset)
     license_text = kai.license_bytes(ROOT)
     args.directory.mkdir(parents=True, exist_ok=False)
     source.prepare(ROOT, record_path, head, args.directory / "corresponding-source.tar.gz")
@@ -225,8 +230,8 @@ def stage_x4c(args):
     ident = manifest.read_identity(firmware)
     if (ident["target"], ident["channel"], ident["build"]) != ("x4c-zh-TW", X4C_CHANNELS[args.channel], args.build):
         raise ValueError("guarded X4C image does not match allocated channel/build")
-    kai.require_embedded(firmware, "guarded X4C Nightly image")
-    kai.require_provenance(report, "X4C release report")
+    offset = kai.require_embedded(firmware, "guarded X4C Nightly image")
+    kai.require_provenance(report, "X4C release report", offset)
     license_text = kai.license_bytes(ROOT)
     directory = args.x4c_directory
     directory.mkdir(parents=True, exist_ok=False)
@@ -298,7 +303,10 @@ def staged_firmware(board, directory, head, channel, build):
     if board == "x4c" and record.get("sdk_pointers", {}).get(BOARDS[board]["sdk"]) != sdk_gitlink(
             head, BOARDS[board]["sdk"]):
         raise ValueError("X4C record SDK pointer differs from the committed gitlink")
-    companions = {**lucide_files(board, directory, head), **kai_files(board, directory, firmware, record)}
+    offset, kai_companions = kai_public(board, directory, firmware)
+    # Before signing only: the private build record must name the pin at exactly this offset.
+    kai.require_provenance(record, f"{board} release record", offset)
+    companions = {**lucide_files(board, directory, head), **kai_companions}
     return firmware, ident, signing_record, companions
 
 
@@ -456,16 +464,18 @@ def publishable(board, directory, head, channel, build, point):
         raise ValueError(f"{board} manifest is not the {channel} build {build} at {tag}")
     if firmware.count(f"CrossFade-HEAD:{head}".encode() + b"\0") != 1:
         raise ValueError(f"{board} firmware is not built from {head}")
-    companions = {**lucide_files(board, directory, head),
-                  **kai_files(board, directory, firmware, json.loads((directory / "record.json").read_text())),
-                  f"licenses/{kai.SOURCE_LICENSE}": kai.license_bytes(ROOT)}
+    # Only the public asset set (the files listed in SHA256SUMS), never the private staging record.
+    _, kai_companions = kai_public(board, directory, firmware)
+    companions = {**lucide_files(board, directory, head), **kai_companions,
+                  f"licenses/{kai.SOURCE_LICENSE}": kai.license_bytes(ROOT),
+                  "corresponding-source.tar.gz": (directory / "corresponding-source.tar.gz").read_bytes()}
     with zipfile.ZipFile(directory / spec["zip"]) as archive:
         names_in_zip = set(archive.namelist())
         if (not {"firmware.bin", "manifest.json", *companions} <= names_in_zip
                 or archive.read("firmware.bin") != firmware or archive.read("manifest.json") != raw
                 or any(archive.read(name) != data for name, data in companions.items())):
             raise ValueError(f"{board} delivery archive differs from the staged firmware/manifest/"
-                             f"Lucide/{kai.LICENSE_NAME} files")
+                             f"Lucide/{kai.LICENSE_NAME}/source files")
     return {"tag": tag, "title": spec["title"], "firmware": firmware, "raw": raw, "signed": signed,
             "assets": [directory / name for name in [*names, "SHA256SUMS"]]}
 
