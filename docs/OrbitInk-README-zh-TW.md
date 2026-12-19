@@ -27,7 +27,7 @@ SD 須已有下方七個字型，否則介面會先改回英文。
 此公開套件**不含七個選用的 SD 中文字型**。現有使用者可保留 SD
 `/fonts` 中原已安裝的 GuanKiapTsingKhai 14、18、20、22、24、26、28pt
 字型；完整的 SD 字型仍優先於內嵌字型。本套件不會安裝或刪除它們，
-未取得精確字型授權前也不另行散布。
+本專案也不另行散布這些 SD 字型檔。
 
 內嵌字型 OrbitInk Kai 是 Tony Huang 的 GuanKiapTsingKhai 1.20 版經修改並改名的版本
 （原字型保留「原俠」與「GuanKiap」字型名稱），依 SIL Open Font License 1.1 散布，

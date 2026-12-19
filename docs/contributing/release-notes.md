@@ -11,8 +11,10 @@ the mutable nightly channel use the dedicated staged `RELEASE-NOTES.md`.
 
 One fixed exception: every nightly embeds OrbitInk Kai, so CI appends the fixed
 font attribution `KAI_NOTICE` of `scripts/orbitink_ci.py` (modified, renamed
-GuanKiapTsingKhai under the SIL OFL 1.1, see `OrbitInkKai-OFL.txt`) after the
-bullets. It is not part of `docs/release-notes.md`; signing and publication
+GuanKiapTsingKhai under the SIL OFL 1.1) after the bullets. The same body also
+goes to the manifest-only `nightly` and `x4c-nightly` pointer releases, so the
+notice points to each board's build release (`orbitink-bN`, `orbitink-x4c-bN`)
+for `OrbitInkKai-OFL.txt` and `corresponding-source.tar.gz`. It is not part of `docs/release-notes.md`; signing and publication
 compare the staged body with the bullets plus exactly that paragraph.
 Configure, stage, package and publish reject missing/stale notes; signing and
 publication also compare the staged body with the committed source.

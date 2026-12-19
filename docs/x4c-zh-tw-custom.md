@@ -114,10 +114,10 @@ pio run -e x4c_zh_tw_custom
 pio run -e x3_zh_tw_custom
 ```
 
-**繁體中文字型（前置條件，與 X3 相同）**：韌體只帶繁中 UI 翻譯與預設偏好。七個 SD 字型
+**繁體中文字型（一般映像的前置條件，與 X3 相同）**：一般映像（自行建置的映像，以及 build 4002 與更早的每夜版）只帶繁中 UI 翻譯與預設偏好。七個 SD 字型
 `/fonts/GuanKiapTsingKhai/GuanKiapTsingKhai_{14,18,20,22,24,26,28}.cpfont` 必須在開機前已放在 SD 卡上，
-才會套用一次性的繁中移轉；缺少任一大小時 UI 維持英文，並在下次開機重試。本套件**不散布**這些字型
-（授權未確認），請沿用 X3 既有 SD 卡上的同一組檔案（見 `docs/x3-zh-tw-custom.md`）。
+才會套用一次性的繁中移轉；缺少任一大小時 UI 維持英文，並在下次開機重試。本專案**不散布**這些 SD 字型檔，
+請沿用 X3 既有 SD 卡上的同一組檔案（見 `docs/x3-zh-tw-custom.md`）。
 另有內嵌字型版本（OrbitInk Kai），空白 SD 卡也能顯示繁中；SD 上的字型檔仍優先，
 見 `docs/zh-tw-embedded-font.md`。1.4.0 穩定版與 build 4002 之後的 CI 每夜版都是內嵌版：每夜版以
 `release_x4c_zh_tw.py --nightly-kai` 連結從公開 1.4.0 X3 映像取出、核對過 SHA-256 的同一份字型資料

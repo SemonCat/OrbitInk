@@ -349,6 +349,16 @@ class ChannelCi(unittest.TestCase):
             self.assertEqual((directory / "firmware.bin").read_bytes(), firmware)
             self.assertEqual((directory / "OrbitInkKai-OFL.txt").read_bytes(), KAI_LICENSE)
 
+    def test_kai_notice_points_to_the_per_board_build_releases(self):
+        # The same body goes to the manifest-only nightly/x4c-nightly pointer releases.
+        for text in ("OrbitInk Kai", "GuanKiapTsingKhai 1.20", "SIL Open Font License 1.1", "不得單獨販售",
+                     "`OrbitInkKai-OFL.txt`", "`corresponding-source.tar.gz`",
+                     "`project/docs/zh-tw-embedded-font.md`", "`orbitink-b<build>`", "`orbitink-x4c-b<build>`",
+                     "`nightly` 與 `x4c-nightly` 頻道發布頁只放更新清單"):
+            self.assertIn(text, ci.KAI_NOTICE)
+        self.assertNotIn("本版本", ci.KAI_NOTICE)
+        self.assertNotRegex(ci.KAI_NOTICE, r"https?://|@[A-Z_]+@")
+
     def test_stage_refuses_plain_or_stable_images_and_writes_nothing(self):
         with tempfile.TemporaryDirectory() as temporary:
             directory = Path(temporary) / "ci"

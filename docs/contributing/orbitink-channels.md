@@ -240,8 +240,12 @@ is for that image and names the pin at that offset, that the source archive
 carries the extraction script and notes, and that `OrbitInkKai-OFL.txt`
 (staged, in the ZIP and in the source archive) is the reviewed text; `publish`
 never reads `record.json`. The release body is the notes bullets followed
-by a fixed font attribution. CI stages, signs and publishes only the nightly
-channel. Details and reproduction: `docs/zh-tw-embedded-font.md`.
+by a fixed font attribution that points to each board's build release
+(`orbitink-bN`, `orbitink-x4c-bN`) for the licence and corresponding source,
+since the `nightly` and `x4c-nightly` pointer releases hold only manifests. CI
+never builds, stages or publishes a stable image; its only stable signing is the
+reviewed one-shot `dual-stable-140` manifest job. Details and reproduction:
+`docs/zh-tw-embedded-font.md`.
 
 Each nightly creates, for build N:
 
@@ -413,7 +417,7 @@ After extracting the inspected snapshot into the clean public checkout, stage
 its regular files and explicitly recreate the SDK gitlink before committing:
 
 ```sh
-git add -- .gitmodules .gitignore src lib scripts sim test platformio.ini partitions.csv requirements.txt LICENSE LICENSES NOTICE README.md docs .github/workflows PUBLIC-SOURCE-PROVENANCE.json
+git add -- .gitmodules .gitignore src lib scripts sim test platformio.ini partitions.csv requirements.txt LICENSE LICENSES licenses NOTICE README.md docs .github/workflows PUBLIC-SOURCE-PROVENANCE.json
 python3 - <<'PY'
 import json, re, subprocess
 from pathlib import Path
@@ -450,5 +454,8 @@ framework/managed-component/effective-config corresponding-source archive and
 actual license notices, verified against that guarded binary. These archives
 are still required: the public application tree alone omits patched generated
 dependencies and is insufficient corresponding source for the linked firmware.
-No optional GuanKiapTsingKhai SD font files are distributed; installed fonts
-remain required for the existing Traditional Chinese profile.
+No optional GuanKiapTsingKhai SD font files are distributed. Paired nightlies
+after 4002, like the reviewed 1.4.0 stable images, embed OrbitInk Kai and need
+no SD fonts; ordinary images (manual local builds, nightlies up to and including
+4002) still need the seven installed SD sizes for the Traditional Chinese
+profile.

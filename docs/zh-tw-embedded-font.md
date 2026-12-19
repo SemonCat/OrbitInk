@@ -16,7 +16,8 @@ reads Chinese EPUBs: no fonts folder, network, copy or download is needed.
   `--nightly-kai`, build exactly the ordinary images. The release scripts refuse the build
   variable unless `--nightly-kai` names the pinned asset and the configured channel is the
   board's Nightly; without the option, an image that contains the asset is refused too. CI never
-  builds or signs a stable image.
+  builds, stages or publishes a stable image; its only stable signing is the reviewed one-shot
+  manifest job below.
 - **SD-card releases.** The owner may publish an embedded image built locally from a tagged
   commit as an independent GitHub release for SD-card installation (Settings → SD card firmware
   update, or the X4C recovery screen), as was done for the embedded build of `9f4f4c3`.
@@ -100,7 +101,9 @@ signed manifest, carries next to `firmware.bin` and its SHA-256:
 
 Each paired Nightly release does this automatically: `OrbitInkKai-OFL.txt` is a release asset
 listed in `SHA256SUMS`, it is at the top of `orbitink.zip` / `orbitink-x4c.zip` and under
-`licenses/project/licenses/`, and the release body ends with the fixed note.
+`licenses/project/licenses/`, and the release body ends with the fixed note. The `nightly` and
+`x4c-nightly` pointer releases carry only manifests, so that note points to each board's build
+release (`orbitink-bN`, `orbitink-x4c-bN`) for the licence and the corresponding source.
 
 An OTA install downloads only the manifest and `firmware.bin`, so these files must be on the
 release before any channel points at it.

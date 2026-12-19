@@ -49,14 +49,18 @@ BOARDS = {
 # reviewed OFL text ships beside each binary, at the top of each ZIP and in the source archive.
 STAGED_ASSETS = ("firmware.bin", "manifest.json", "corresponding-source.tar.gz", lucide_assets.NAME, "{zip}",
                  "README-zh-TW.md", kai.LICENSE_NAME)
-# Fixed attribution appended to every Nightly release body after the maintainer's bullets.
+# Fixed attribution appended to every Nightly release body after the maintainer's bullets. The same
+# body also goes to the manifest-only nightly/x4c-nightly pointer releases, so it names the
+# per-board build releases that actually carry the licence and the corresponding source.
 KAI_NOTICE = (
     "\n---\n\n"
     f"內嵌字型 {kai.DISPLAY_NAME} 是 Tony Huang 的 GuanKiapTsingKhai 1.20 版經修改並改名的版本"
     "（原字型保留「原俠」與「GuanKiap」字型名稱），依 SIL Open Font License 1.1 散布，"
-    "不得單獨販售。授權與著作權聲明見本版本的 "
-    f"`{kai.LICENSE_NAME}`，重現方式見 `corresponding-source.tar.gz` 的 "
-    "`project/docs/zh-tw-embedded-font.md`。\n")
+    "不得單獨販售。授權與著作權聲明 "
+    f"`{kai.LICENSE_NAME}` 與對應原始碼 `corresponding-source.tar.gz`"
+    "（重現步驟在其中的 `project/docs/zh-tw-embedded-font.md`）"
+    "附在各機型同一 build 的發布頁：X3 為 `orbitink-b<build>`，X4C 為 `orbitink-x4c-b<build>`；"
+    "`nightly` 與 `x4c-nightly` 頻道發布頁只放更新清單。\n")
 # Corresponding-source members that make the Nightly font input reproducible from the pin.
 KAI_SOURCE_MEMBERS = ("project/scripts/orbitink_kai.py", "project/docs/zh-tw-embedded-font.md")
 X4C_REPORT = ROOT / "dist/x4c/last-release.json"
