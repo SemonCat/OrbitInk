@@ -140,6 +140,9 @@ upload or SD installation: manual selection validates image structure but
 does **not** authenticate an image's publisher. These application-only paths
 do not reset books, fonts or settings. Keep the installed SD fonts. This
 documents a recovery route, not a claim that a device has been updated.
+(Build 2101, like every nightly up to and including 4002, has no embedded
+OrbitInk Kai and needs the seven SD fonts for the Chinese UI; the 1.4.0 stable
+images and nightlies after 4002 embed it. See `docs/zh-tw-embedded-font.md`.)
 
 This scoped candidate has not been published, signed or flashed. Its guarded
 local build is validation only, with the checkout's existing build metadata;

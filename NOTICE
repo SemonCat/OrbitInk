@@ -13,6 +13,11 @@ Individual source files retain their original MIT, Apache, LGPL, font and other
 notices; this does not relabel all source files as GPL-only. Binary releases
 include matching corresponding source and actual component notices.
 Optional SD Chinese fonts are not distributed.
+The 1.4.0 stable images and the paired nightlies after build 4002 embed OrbitInk Kai, a
+modified and renamed version of GuanKiapTsingKhai 1.20 (Copyright 2022-2025 Tony Huang, Reserved
+Font Names "原俠" and "GuanKiap") under the SIL Open Font License 1.1; see
+licenses/OrbitInkKai-OFL.txt. The font data itself is not part of this source tree; see
+docs/zh-tw-embedded-font.md for its pinned public input.
 
 CrossFade
 Copyright (c) 2026 Chuckthe5th

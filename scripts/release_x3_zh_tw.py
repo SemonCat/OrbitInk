@@ -2,6 +2,8 @@
 """Build a guarded X3 zh-TW release using a verified incremental SDK cache.
 
 Use --cold to reconstruct the private SDK. No global packages are modified.
+--nightly-kai ASSET (paired Nightly CI only) links the pinned OrbitInk Kai asset into the app build
+(scripts/orbitink_kai.py); without it the image must not contain the asset.
 See docs/contributing/x3-release.md for cache provenance and verification.
 """
 
@@ -27,6 +29,7 @@ import fcntl
 import signal
 
 from release_sdk import SdkCache, digest, effective_config, sha, trusted, protected_command
+import orbitink_kai
 import x3_ota_source_inputs as ota_sources
 from pathlib import Path
 from typing import Optional
@@ -561,13 +564,26 @@ def package_firmware(tar_path, binary):
     verify_release_tarball(tar_path, checksum)
 
 
-def build_release(root, cold=False):
+def kai_gate(check, *args):
+    """Run an orbitink_kai check, reporting its refusal as a release failure."""
+    try:
+        return check(*args)
+    except orbitink_kai.KaiError as error:
+        raise ReleaseError(str(error)) from error
+
+
+def build_release(root, cold=False, kai=None):
+    """kai: path of the pinned OrbitInk Kai asset (paired Nightly only, scripts/orbitink_kai.py)."""
     started = time.monotonic()
     snapshot = release_snapshot(root)
     version = read_crosspoint_version(root)
     if not re.fullmatch(r"\d+\.\d+\.\d+", version):
         raise ReleaseError("Product version must be plain X.Y.Z")
     validate_x3_zh_tw_build_flag(root)
+    if kai is not None:
+        # Before any build: the exact pinned bytes, outside the checkout, for the Nightly channel.
+        kai = kai_gate(orbitink_kai.verify_asset_file, Path(kai), root)[0]
+        kai_gate(orbitink_kai.require_nightly_config, root, "x3")
     pio = find_pio()
     config = effective_config(root, pio)
     cache = SdkCache(root, pio, config)
@@ -578,6 +594,11 @@ def build_release(root, cold=False):
     cold = cold or not trusted(manifest, key, cache.artifacts())
     environment = cache.environment()
     environment.update(CROSSFADE_RELEASE_ROOT=str(root), CROSSFADE_RELEASE_HEAD=snapshot["head"])
+    # Only the app build sees the opt-in; the cold SDK build stays exactly the ordinary one.
+    environment = orbitink_kai.build_environment(environment)
+    if kai is not None:
+        environment.pop(orbitink_kai.FONT_ENV, None)
+    app_environment = orbitink_kai.build_environment(environment, kai)
     sdk_elapsed = 0
     if cold:
         print("[release] No matching trusted SDK: controlled cold rebuild", flush=True)
@@ -589,12 +610,13 @@ def build_release(root, cold=False):
     else:
         print("[release] Verified SDK manifest: warm incremental build", flush=True)
     cache.prepare_app()
-    output, app_elapsed = run_build(pio, cache.project, environment, root, snapshot,
+    output, app_elapsed = run_build(pio, cache.project, app_environment, root, snapshot,
                                     cache.state / "app.log")
     build_dir = cache.project / ".pio/build" / ENV_NAME
     binary = (build_dir / "firmware.bin").read_bytes()
     nm = cache.core / "packages/toolchain-riscv32-esp/bin/riscv32-esp-elf-nm"
     descriptor = verify_firmware(binary, build_dir / "firmware.elf", snapshot, version, nm)
+    embedded_font = kai_gate(orbitink_kai.release_check, binary, "x3", kai is not None)
     verify_snapshot(root, snapshot)
     if effective_config(root, pio) != config or cache.inputs() != inputs:
         raise ReleaseError("Effective configuration or SDK inputs changed during build")
@@ -619,6 +641,8 @@ def build_release(root, cold=False):
                   source_inputs=source_inputs,
                   firmware_sha256=hashlib.sha256(binary).hexdigest(),
                   tar_sha256=sha(tar_path), artifact=str(tar_path), size=parse_size_summary(output))
+    if embedded_font is not None:
+        report["embedded_font"] = embedded_font
     (cache.state / "last-release.json").write_text(json.dumps(report, indent=2) + "\n")
     print(json.dumps(report, indent=2))
     return report
@@ -627,6 +651,9 @@ def build_release(root, cold=False):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--cold", action="store_true", help="Rebuild the private SDK from seed inputs")
+    parser.add_argument("--nightly-kai", type=Path, metavar="ASSET",
+                        help="paired Nightly only: embed the pinned OrbitInk Kai asset "
+                             "(from scripts/orbitink_kai.py fetch; never for stable or ordinary builds)")
     args = parser.parse_args()
     state = REPO_ROOT / ".release-sdk"
     state.mkdir(exist_ok=True)
@@ -636,7 +663,7 @@ def main():
                 fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
             except BlockingIOError:
                 raise ReleaseError("Another release build owns the project SDK cache")
-            build_release(REPO_ROOT, args.cold)
+            build_release(REPO_ROOT, args.cold, args.nightly_kai)
         return 0
     except (ReleaseError, RuntimeError, OSError, subprocess.CalledProcessError) as error:
         print(f"[release] ERROR: {error}", file=sys.stderr)

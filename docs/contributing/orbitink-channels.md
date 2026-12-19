@@ -193,8 +193,10 @@ host tests alone are insufficient evidence.
 Unsigned X3 build job (`build`): Python/host tests, package installation,
 guarded build, source capture, relocatable guarded artifact receipt. Unsigned
 X4C build job (`build-x4c`): its own fresh checkout and runner, `configure
---board x4c`, `pio pkg install -e x4c_zh_tw_custom`, `release_x4c_zh_tw.py`,
-then `stage-x4c` (X4C source capture, see below). Release job (`needs` both):
+--board x4c`, `pio pkg install -e x4c_zh_tw_custom`, `release_x4c_zh_tw.py
+--nightly-kai`, then `stage-x4c` (X4C source capture, see below). Both build
+jobs first fetch the pinned OrbitInk Kai input (see "OrbitInk Kai in every
+nightly" below). Release job (`needs` both):
 checks out the same commit without persisted credentials, verifies both
 artifacts' HEAD/image and the same allocation, signs both with the existing
 key, verifies that key against the compiled public key, assembles each
@@ -217,12 +219,32 @@ publication).
 There is no X3-only nightly path: `package` and `publish` require
 `--x4c-build` equal to `--build`.
 
+### OrbitInk Kai in every nightly
+
+Nightlies after build 4002 embed OrbitInk Kai on both boards, the asset of the
+reviewed 1.4.0 stable images (build 4002 and earlier nightlies are plain). Each
+build job runs `python scripts/orbitink_kai.py fetch --out-dir
+"$RUNNER_TEMP/orbitink-kai"`: it downloads the immutable
+`orbitink-b3501/OrbitInk-1.4.0-x3.bin`, verifies its size and SHA-256, cuts the
+pinned 1,092,536-byte asset out, verifies its SHA-256 and writes it outside the
+checkout. The release scripts then take `--nightly-kai <asset>`, which refuses
+any other bytes, a path in the checkout or a non-nightly channel before the
+build, and an image without exactly one copy of the asset after it. Without the
+option they still refuse the font variable and any image that contains it.
+`stage`/`stage-x4c`, `package` (before the key is written) and `publish`
+(before any GitHub call) each check again that the image contains the asset
+exactly once, that the release record and `SOURCE-PROVENANCE.json` name the
+pin, and that `OrbitInkKai-OFL.txt` (staged, in the ZIP and in the source
+archive) is the reviewed text. The release body is the notes bullets followed
+by a fixed font attribution. CI stages, signs and publishes only the nightly
+channel. Details and reproduction: `docs/zh-tw-embedded-font.md`.
+
 Each nightly creates, for build N:
 
 | Release | Assets | Read by |
 |---|---|---|
-| `orbitink-x4c-bN` (immutable) | `firmware.bin`, `manifest.json`, `corresponding-source.tar.gz`, `lucide-icons.tar.gz`, `orbitink-x4c.zip`, `README-zh-TW.md`, `SHA256SUMS` | signed X4C URL `…/OrbitInk/releases/download/orbitink-x4c-bN/firmware.bin` |
-| `orbitink-bN` (immutable) | `firmware.bin`, `manifest.json`, `corresponding-source.tar.gz`, `lucide-icons.tar.gz`, `orbitink.zip`, `README-zh-TW.md`, `SHA256SUMS` | signed X3 URL `…/BookOrbit-X3/releases/download/orbitink-bN/firmware.bin` |
+| `orbitink-x4c-bN` (immutable) | `firmware.bin`, `manifest.json`, `corresponding-source.tar.gz`, `lucide-icons.tar.gz`, `orbitink-x4c.zip`, `README-zh-TW.md`, `OrbitInkKai-OFL.txt`, `SHA256SUMS` | signed X4C URL `…/OrbitInk/releases/download/orbitink-x4c-bN/firmware.bin` |
+| `orbitink-bN` (immutable) | `firmware.bin`, `manifest.json`, `corresponding-source.tar.gz`, `lucide-icons.tar.gz`, `orbitink.zip`, `README-zh-TW.md`, `OrbitInkKai-OFL.txt`, `SHA256SUMS` | signed X3 URL `…/BookOrbit-X3/releases/download/orbitink-bN/firmware.bin` |
 | `nightly` (pointer) | `manifest.json` (X3), `manifest-x4c.json` (X4C) | X3 all versions; X4C after 1.4.0 |
 | `x4c-nightly` (pointer) | `manifest.json`, byte-identical to `nightly/manifest-x4c.json` | X4C 1.4.0 |
 
@@ -234,7 +256,8 @@ first failure:
    the committed `OtaPublicKey.h`, exact target/channel/build/tag URL (chip and
    X4C board tag through `verify_manifest`), the HEAD literal, the committed
    runtime version, `lucide-icons.tar.gz` against the SDK gitlink (see below),
-   and the ZIP copies of the firmware, manifest, Lucide archive and notice.
+   the OrbitInk Kai asset in the image and its licence and provenance (above),
+   and the ZIP copies of the firmware, manifest, Lucide archive and notices.
 2. Refuse a stale or repeated run: any `orbitink-bM` or `orbitink-x4c-bM`
    release or draft with M ≥ N, or any existing pointer manifest whose build is
    ≥ N or unreadable. Nothing is written in that case.

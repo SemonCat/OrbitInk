@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Build, verify and package the Xteink X4 Classic (X4C) zh-TW firmware locally.
 
-    python3 scripts/release_x4c_zh_tw.py [--pio PATH] [--reproduce]
+    python3 scripts/release_x4c_zh_tw.py [--pio PATH] [--reproduce] [--nightly-kai ASSET]
 
 Local only: no signing key, no upload, no network publication, no device access. The output is an
 APP-ONLY package under dist/x4c/ -- firmware.bin + CHECKSUMS.sha256, never a bootloader or a
@@ -21,7 +21,10 @@ Verification (fails closed):
     exactly the board tag "x4c", no X3 identity;
   * ELF: one strong project esp_app_desc, no C3 eFuse shim, Xtensa panic capture linked, and a
     strong verifyRollbackLater (OTA confirmation deferred to the end of setup());
-  * --reproduce: a clean second build must produce a byte-identical firmware.bin.
+  * --reproduce: a clean second build must produce a byte-identical firmware.bin;
+  * --nightly-kai ASSET (paired Nightly CI only): the pinned OrbitInk Kai asset is verified before
+    the build and must be linked exactly once into an orbitink-x4c-nightly image; without it the
+    image must not contain the asset (scripts/orbitink_kai.py).
 """
 
 from __future__ import annotations
@@ -39,9 +42,11 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import make_ota_manifest as manifest_tool  # noqa: E402
+import orbitink_kai  # noqa: E402
 from release_x3_zh_tw import (  # noqa: E402  (pure helpers shared with the X3 release, unchanged)
     ReleaseError,
     check_runtime_version_embedded,
+    kai_gate,
     package_firmware,
     parse_app_descriptor,
     read_crosspoint_version,
@@ -336,9 +341,11 @@ def find_nm() -> Path:
     raise ReleaseError(f"Xtensa nm not found under {core_dir() / 'packages'}")
 
 
-def build(pio: str, root: Path, snap: dict, log_path: Path) -> float:
+def build(pio: str, root: Path, snap: dict, log_path: Path, kai: Path | None = None) -> float:
     env = dict(os.environ, CROSSFADE_RELEASE_ROOT=str(root), CROSSFADE_RELEASE_HEAD=snap["head"],
                SOURCE_DATE_EPOCH="0", TZ="UTC", PYTHONDONTWRITEBYTECODE="1")
+    # The marker exists only with the explicit opt-in; without it a stray font variable still fails.
+    env = orbitink_kai.build_environment(env, kai)
     start = time.monotonic()
     with log_path.open("w") as log:
         proc = subprocess.run([pio, "run", "-e", ENV_NAME], cwd=root, env=env, stdout=log, stderr=subprocess.STDOUT)
@@ -353,7 +360,8 @@ def build(pio: str, root: Path, snap: dict, log_path: Path) -> float:
     return time.monotonic() - start
 
 
-def release(root: Path, pio: str, reproduce: bool) -> dict:
+def release(root: Path, pio: str, reproduce: bool, kai: Path | None = None) -> dict:
+    """kai: path of the pinned OrbitInk Kai asset (paired Nightly only, scripts/orbitink_kai.py)."""
     started = time.monotonic()
     snap = snapshot(root)
     version = read_crosspoint_version(root)
@@ -361,13 +369,18 @@ def release(root: Path, pio: str, reproduce: bool) -> dict:
         raise ReleaseError("Product version must be plain X.Y.Z")
     validate_x4c_ini((root / "platformio.ini").read_text(encoding="utf-8"))
     validate_partitions((root / "partitions_x4c.csv").read_text(encoding="utf-8"))
+    if kai is not None:
+        # Before any build: the exact pinned bytes, outside the checkout, for the Nightly channel.
+        kai = kai_gate(orbitink_kai.verify_asset_file, Path(kai), root)[0]
+        kai_gate(orbitink_kai.require_nightly_config, root, "x4c")
     out = root / "dist" / "x4c"
     out.mkdir(parents=True, exist_ok=True)
     build_dir = root / ".pio" / "build" / ENV_NAME
-    seconds = build(pio, root, snap, out / "build.log")
+    seconds = build(pio, root, snap, out / "build.log", kai)
     binary = (build_dir / "firmware.bin").read_bytes()
     elf = build_dir / "firmware.elf"
     checks = verify_x4c_image(binary, snap["head"], snap["describe"], version)
+    embedded_font = kai_gate(orbitink_kai.release_check, binary, "x4c", kai is not None)
     if binary[32 + 144:32 + 176] != hashlib.sha256(elf.read_bytes()).digest():
         raise ReleaseError("Embedded ELF SHA256 does not match firmware.elf")
     verify_symbols(subprocess.check_output([str(find_nm()), "-g", "--defined-only", str(elf)], text=True))
@@ -375,7 +388,7 @@ def release(root: Path, pio: str, reproduce: bool) -> dict:
     reproduced = None
     if reproduce:
         shutil.rmtree(build_dir)
-        build(pio, root, snap, out / "build-reproduce.log")
+        build(pio, root, snap, out / "build-reproduce.log", kai)
         second = hashlib.sha256((build_dir / "firmware.bin").read_bytes()).hexdigest()
         if second != firmware_sha:
             raise ReleaseError(f"Clean rebuild is not byte-identical: {firmware_sha} != {second}")
@@ -393,6 +406,8 @@ def release(root: Path, pio: str, reproduce: bool) -> dict:
         "build_seconds": round(seconds, 1), "total_seconds": round(time.monotonic() - started, 1),
         "delivery": "app-only (no bootloader, no partition table)", "signed": False,
     }
+    if embedded_font is not None:
+        report["embedded_font"] = embedded_font
     (out / "last-release.json").write_text(json.dumps(report, indent=2) + "\n")
     print(json.dumps(report, indent=2))
     return report
@@ -402,9 +417,12 @@ def main(argv=None) -> int:
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument("--pio", help="pio executable (default: ORBITINK_PIO, PATH, ~/.platformio)")
     parser.add_argument("--reproduce", action="store_true", help="clean rebuild and require identical bytes")
+    parser.add_argument("--nightly-kai", type=Path, metavar="ASSET",
+                        help="paired Nightly only: embed the pinned OrbitInk Kai asset "
+                             "(from scripts/orbitink_kai.py fetch; never for stable or ordinary builds)")
     args = parser.parse_args(argv)
     try:
-        release(REPO_ROOT, find_pio(args.pio), args.reproduce)
+        release(REPO_ROOT, find_pio(args.pio), args.reproduce, args.nightly_kai)
         return 0
     except (ReleaseError, OSError, subprocess.CalledProcessError) as error:
         print(f"[release-x4c] ERROR: {error}", file=sys.stderr)

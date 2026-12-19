@@ -154,6 +154,9 @@ def prepare(root, report_path, head, output, core=None):
                             "libraries are identified by packages/framework-arduinoespressif32-libs. "
                             "Inspect licenses before publication.",
                 }
+                if "embedded_font" in report:
+                    # The pinned public font input (not its bytes) and how to reproduce it.
+                    provenance["embedded_font"] = report["embedded_font"]
                 add(archive, "SOURCE-PROVENANCE.json", (json.dumps(provenance, indent=2) + "\n").encode())
                 add(archive, "SOURCE-SHA256SUMS", "".join(sums).encode())
         if capture(root, core) != expected or x4c.snapshot(root) != snap:
@@ -164,4 +167,5 @@ def prepare(root, report_path, head, output, core=None):
         raise
     return {"commit": head, "artifact": str(tar), "tar_sha256": report["tar_sha256"],
             "firmware_sha256": hashlib.sha256(firmware).hexdigest(), "sdk_key": sdk_key,
-            "sdk_pointers": snap["pointers"], "source_inputs": expected, "board": "x4c"}
+            "sdk_pointers": snap["pointers"], "source_inputs": expected, "board": "x4c",
+            **({"embedded_font": report["embedded_font"]} if "embedded_font" in report else {})}

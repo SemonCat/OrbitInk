@@ -18,9 +18,18 @@ BookOrbit firmware for Xteink X4 Classic。
 回復能力取決於裝置 bootloader，斷電仍有風險。
 既有 TLS 連線未驗證伺服器憑證，下載真實性依賴簽章及雜湊。
 
-此公開套件**不含七個選用的 SD 中文字型**，也不含 1.4.0 穩定版的內嵌 OrbitInk Kai。
-從內嵌穩定版換成本映像前，SD `/fonts/GuanKiapTsingKhai/` 必須有 14、18、20、22、24、26、28 pt
-七個字型檔，否則介面會先改回英文。
+本每夜版與 1.4.0 穩定版一樣內嵌 OrbitInk Kai（閱讀字型 20 pt、四階灰階、行距 1.35 倍），
+空白 SD 卡也能顯示繁中介面與中文書，從內嵌穩定版切換過來不需要先準備 SD 字型。
+此公開套件**不含七個選用的 SD 中文字型**；SD 上完整的 GuanKiapTsingKhai 字型仍優先使用。
+每夜版 4002 與更早的每夜版不含內嵌字型：手動安裝這些舊版前，SD `/fonts/GuanKiapTsingKhai/`
+必須有 14、18、20、22、24、26、28 pt 七個字型檔，否則介面會先改回英文。復原模式只有英文介面，
+與字型無關。
+
+內嵌字型 OrbitInk Kai 是 Tony Huang 的 GuanKiapTsingKhai 1.20 版經修改並改名的版本
+（原字型保留「原俠」與「GuanKiap」字型名稱），依 SIL Open Font License 1.1 散布，
+不得單獨販售。授權與著作權聲明見同一版本的 `OrbitInkKai-OFL.txt`（也在 `orbitink-x4c.zip` 中）。
+字型資料取自公開的 1.4.0 X3 映像並核對 SHA-256，重現步驟見 `corresponding-source.tar.gz` 的
+`project/docs/zh-tw-embedded-font.md`；字型資料本身不在原始碼中。
 
 原始碼根目錄的 MIT 授權不涵蓋所有連結元件。wolfSSL 隨附 GPLv2／
 GPLv2-or-later 或商業授權條款；本開源交付保留其實際 COPYING、

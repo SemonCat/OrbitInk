@@ -1,4 +1,4 @@
-# zh-TW images with an embedded font (opt-in)
+# zh-TW images with an embedded font
 
 The standard X3 and X4C zh-TW images read Chinese only with the seven
 `GuanKiapTsingKhai_{14,18,20,22,24,26,28}.cpfont` files on the SD card (see
@@ -8,9 +8,15 @@ reads Chinese EPUBs: no fonts folder, network, copy or download is needed.
 
 ## Who builds and signs it
 
-- **Ordinary builders and CI never build or sign it.** The release scripts refuse the build
-  variable, CI does not set it, and the ordinary nightly and stable jobs never sign a manifest
-  for it. Standard X3 and X4C builds stay without the font.
+- **Paired Nightly: embedded by default.** Every X3 and X4C Nightly that CI builds from this
+  change onward embeds OrbitInk Kai: the exact asset of the reviewed 1.4.0 stable images, taken
+  from a pinned public input (see [Nightly: the pinned public input](#nightly-the-pinned-public-input)).
+  Nightly build 4002 and every earlier Nightly are ordinary images without the font.
+- **Everything else stays plain.** A plain `pio run`, and the release scripts without
+  `--nightly-kai`, build exactly the ordinary images. The release scripts refuse the build
+  variable unless `--nightly-kai` names the pinned asset and the configured channel is the
+  board's Nightly; without the option, an image that contains the asset is refused too. CI never
+  builds or signs a stable image.
 - **SD-card releases.** The owner may publish an embedded image built locally from a tagged
   commit as an independent GitHub release for SD-card installation (Settings → SD card firmware
   update, or the X4C recovery screen), as was done for the embedded build of `9f4f4c3`.
@@ -27,6 +33,53 @@ reads Chinese EPUBs: no fonts folder, network, copy or download is needed.
 
   Any other image, including a rebuild with a different digest, needs its own review and job.
 
+## Nightly: the pinned public input
+
+The Nightly asset is not built or committed. It is cut out of a public, immutable release image
+that already embeds it: the reviewed X3 1.4.0 stable image (the X4C image `orbitink-x4c-b3`
+carries the same bytes). Nothing reads a mutable "latest" URL.
+
+| | |
+|---|---|
+| Source | `https://github.com/SemonCat/OrbitInk/releases/download/orbitink-b3501/OrbitInk-1.4.0-x3.bin` |
+| Source size / SHA-256 | 6,392,896 bytes, `aa367b5ec95bf2e541dbb1ed7472a19f110bc568f409a62e061456394b0f3513` |
+| Asset | `OrbitInkKai-a6dffac61a87.oief`, bytes 259432 to 1351967 of the source |
+| Asset size / SHA-256 | 1,092,536 bytes, `a6dffac61a870c51dfb406906c16edd065da2e543a826bba7aff87213e140ea9` |
+| Licence | `licenses/OrbitInkKai-OFL.txt`, SHA-256 `7b837ae8c5b2068e163f90b89396d1ee5b2db550fd1fd3d87993abaf57074538` |
+
+Reproduce it (the source must be verified whole before anything is read from it):
+
+```sh
+python3 scripts/orbitink_kai.py fetch --out-dir <dir outside the checkout>
+# or offline, from a copy of the same file downloaded by hand:
+python3 scripts/orbitink_kai.py extract --source OrbitInk-1.4.0-x3.bin --out-dir <dir>
+# or by hand:
+sha256sum OrbitInk-1.4.0-x3.bin          # aa367b5e...0f3513
+dd if=OrbitInk-1.4.0-x3.bin of=OrbitInkKai-a6dffac61a87.oief bs=1 skip=259432 count=1092536
+sha256sum OrbitInkKai-a6dffac61a87.oief  # a6dffac6...3e140ea9
+```
+
+Then build a Nightly image as CI does: with `platformio.local.ini` naming the board's Nightly
+channel (`x3_ota_channel = orbitink-x3-nightly`, `x4c_ota_channel = orbitink-x4c-nightly`), run
+`python3 scripts/release_x3_zh_tw.py --cold --nightly-kai <dir>/OrbitInkKai-a6dffac61a87.oief` or
+`python3 scripts/release_x4c_zh_tw.py --nightly-kai <same path>`. Each corresponding-source archive
+records this input under `embedded_font` in `SOURCE-PROVENANCE.json` and contains this page,
+`scripts/orbitink_kai.py` and the licence. The asset itself is not in the source archive; it comes
+from the pinned release above.
+
+Checks, all fail closed (`scripts/orbitink_kai.py`, `scripts/orbitink_ci.py`):
+
+- before the build: the asset file has the pinned name, size and SHA-256, lies outside the
+  checkout, and the configured channel is the Nightly; the PlatformIO script accepts the variable in
+  a release build only with that marker and that exact digest;
+- after the build: the asset is in the image exactly once, under the Nightly identity;
+- staging, then again before the signing key is written, then again before anything is uploaded:
+  the image still contains the asset exactly once, the release record and source provenance name
+  this pin, and the licence (staged, in the ZIP and in the source archive) is the reviewed text.
+
+The size, target, board, build, version and SDK checks, the paired publication and every
+legacy URL are unchanged.
+
 ## Shipping the notices
 
 Every GitHub release that carries an embedded image, whether for SD installation or behind a
@@ -37,6 +90,10 @@ signed manifest, carries next to `firmware.bin` and its SHA-256:
   modified, renamed version;
 - a note that the font is OrbitInk Kai (not GuanKiapTsingKhai) and that the font may be used,
   modified and redistributed only under that licence, never sold by itself.
+
+Each paired Nightly release does this automatically: `OrbitInkKai-OFL.txt` is a release asset
+listed in `SHA256SUMS`, it is at the top of `orbitink.zip` / `orbitink-x4c.zip` and under
+`licenses/project/licenses/`, and the release body ends with the fixed note.
 
 An OTA install downloads only the manifest and `firmware.bin`, so these files must be on the
 release before any channel points at it.
@@ -147,8 +204,10 @@ built-in font ids in this variant hash only the styles it links.
 
 ## Going back to an image without the font
 
-Settings saved by an embedded image select `OrbitInkKai`. On a zh-TW image built from this
-change or later without the asset (the standard `zh_tw_custom` image):
+Settings saved by an embedded image select `OrbitInkKai`. Moving between the 1.4.0 stable
+images and the Nightlies built from this change keeps the font. Nightly 4002 and earlier
+Nightlies, and local builds without the asset, do not have it. On such a zh-TW image (built from
+this change or later without the asset, the standard `zh_tw_custom` image):
 
 - Chinese UI: switches to English, clears the selection and marks the zh-TW profile as not
   applied. When the complete `GuanKiapTsingKhai` package is on the card and its reader and UI

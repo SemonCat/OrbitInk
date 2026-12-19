@@ -8,6 +8,12 @@ unchanged distribution README and license assets.
 `docs/release-notes.md` starts with a `source-sha256` comment, followed by the
 bullets. CI removes the comment from the body. Both immutable build releases and
 the mutable nightly channel use the dedicated staged `RELEASE-NOTES.md`.
+
+One fixed exception: every nightly embeds OrbitInk Kai, so CI appends the fixed
+font attribution `KAI_NOTICE` of `scripts/orbitink_ci.py` (modified, renamed
+GuanKiapTsingKhai under the SIL OFL 1.1, see `OrbitInkKai-OFL.txt`) after the
+bullets. It is not part of `docs/release-notes.md`; signing and publication
+compare the staged body with the bullets plus exactly that paragraph.
 Configure, stage, package and publish reject missing/stale notes; signing and
 publication also compare the staged body with the committed source.
 
