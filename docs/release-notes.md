@@ -1,4 +1,4 @@
-<!-- source-sha256: a49bdbd45d0330dfdcff46757b7abe39872c61b8b18654063c48a9b10fad4780 -->
+<!-- source-sha256: 5d674fbe885b52e4cc8b9a4ad578973ec3d965f018c009e0489cd92f5c606c44 -->
 
 - 閱讀時頁面停留約 0.4 秒後，於背景預先載入同章下一頁的字形。
 - X4C 的 TTF 向量字型（如 KaiVector）也會預先點陣化；按鍵輸入隨時中止預載。
