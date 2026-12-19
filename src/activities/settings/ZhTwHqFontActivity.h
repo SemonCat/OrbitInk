@@ -7,8 +7,9 @@
 // reader font is still the zh-TW profile's managed default (docs/zh-tw-hq-font.md).
 //
 // Mode::Auto is started once by Home on the first boot to Home after an install or upgrade: with a
-// saved network it connects and downloads on its own; without one it asks first (Confirm connects,
-// Back skips). Mode::Manual is the Settings entry, always available: it is also the retry. Both
+// saved network it connects and downloads on its own; without one, or for a package above
+// ZhTwHqFont::AUTO_ASK_ABOVE_BYTES (the X4C KaiPixel), it asks first and shows the size (Confirm
+// connects, Back skips). Mode::Manual is the Settings entry, always available: it is also the retry. Both
 // reuse what an earlier run left on the card, and neither connects when the card lacks the space.
 //
 // Back is read while files are hashed and while data arrives. During a TLS connect or a stalled

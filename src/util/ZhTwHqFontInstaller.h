@@ -14,8 +14,16 @@
 // files and partial downloads stay staged, so a retry downloads only what is still missing.
 namespace zh_tw_hq_font {
 
-// This board's package, or nullptr (no zh-TW profile, or the X4C without vector font support).
+// This board's package, or nullptr (no zh-TW profile, or the X4C without vector font support or
+// without PSRAM this boot). X4C: KaiPixel (ZhTwHqFont::X4C_PIXEL_PACKAGE).
 const ZhTwHqFont::Package* boardPackage();
+// The package KaiPixel replaces on the X4C (KaiVector, never deleted); nullptr elsewhere.
+const ZhTwHqFont::Package* legacyPackage();
+// The package of this board's HQ families named `family` (current or legacy), whatever PSRAM does
+// this boot; nullptr for every other family. Used by the boot fallback.
+const ZhTwHqFont::Package* appliedPackage(const char* family);
+// The reader font setting names the legacy package's family.
+bool selectionIsLegacyHq();
 
 // The boot routing marks the one boot whose first Home entry may start the automatic run (main.cpp:
 // a normal cold boot that lands on Home). takeFirstHome() consumes the mark on the first Home entry.

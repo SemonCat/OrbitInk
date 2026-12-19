@@ -121,8 +121,11 @@ void ZhTwHqFontActivity::runCheck() {
     workPending_ = true;
     return;
   }
-  if (mode_ == Mode::Auto && WIFI_STORE.getCredentialCount() == 0) {
-    setState(State::Offer);  // nothing to connect to on its own: ask, never scan uninvited
+  // Ask first: nothing to connect to on its own (never scan uninvited), or a package so large
+  // (KaiPixel, ZhTwHqFont::autoRunAsksFirst) that the user decides when the download runs.
+  if (mode_ == Mode::Auto &&
+      (WIFI_STORE.getCredentialCount() == 0 || ZhTwHqFont::autoRunAsksFirst(installer_.bytesToDownload()))) {
+    setState(State::Offer);
     activityManager.requestIdleTimerReset();
     return;
   }

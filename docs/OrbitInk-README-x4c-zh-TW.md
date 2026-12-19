@@ -25,6 +25,14 @@ BookOrbit firmware for Xteink X4 Classic。
 必須有 14、18、20、22、24、26、28 pt 七個字型檔，否則介面會先改回英文。復原模式只有英文介面，
 與字型無關。
 
+高畫質中文字型改為 KaiPixel（同一款原俠正楷預先點陣化，10 至 28 pt 共十種大小），
+從 `orbitink-fonts-v2` 下載，共約 329 MiB。記憶卡需先有這些空間再加 4 MiB 才會連線；
+下載與逐檔驗證需要不少時間，請保持充電。仍使用內嵌預設字型的新裝置，以及閱讀字型是
+先前自動套用的 KaiVector 的裝置，會在下一次冷開機進入主畫面時詢問一次（顯示大小，可選稍後再說），
+不會在閱讀器喚醒時出現；之後可隨時從「設定 → 閱讀 → 高畫質中文字型」下載或重試，
+中斷的檔案會接續下載。自己選擇的字型與其他設定都保留，KaiVector 檔案不會刪除。
+KaiPixel 需要 PSRAM 才能載入，載入失敗時改回原本的 KaiVector 或內嵌字型。
+
 內嵌字型 OrbitInk Kai 是 Tony Huang 的 GuanKiapTsingKhai 1.20 版經修改並改名的版本
 （原字型保留「原俠」與「GuanKiap」字型名稱），依 SIL Open Font License 1.1 散布，
 不得單獨販售。授權與著作權聲明見同一版本的 `OrbitInkKai-OFL.txt`（也在 `orbitink-x4c.zip` 中）。

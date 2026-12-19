@@ -6,13 +6,16 @@
 // zh-TW high-quality reader font, downloaded once per board (docs/zh-tw-hq-font.md).
 //
 // Each board has one fixed package: a font family folder of exactly these files, fetched from one
-// fixed release URL and accepted only when every file's length and SHA-256 equal the values below.
+// fixed, immutable release URL and accepted only when every file's length and SHA-256 equal the
+// values below.
 // No manifest is downloaded (the X3 has no heap for a generic one); a new font release needs a new
 // firmware with new values here. Pure data and decisions only, host-tested in
 // test/zh_tw_custom_profile.
 namespace ZhTwHqFont {
 
 inline constexpr char BASE_URL[] = "https://github.com/SemonCat/OrbitInk/releases/download/orbitink-fonts-v1/";
+// The X4C KaiPixel package's own release; never used by the X3 or by the v1 packages.
+inline constexpr char PIXEL_BASE_URL[] = "https://github.com/SemonCat/OrbitInk/releases/download/orbitink-fonts-v2/";
 // Hidden staging folder: never scanned as a font root, never shown in the file browser.
 inline constexpr char STAGING_DIR[] = "/.crosspoint/hqfont";
 
@@ -26,6 +29,7 @@ struct Package {
   const char* family;  // font family folder name (also the reader font setting)
   const File* files;
   size_t count;
+  const char* baseUrl = BASE_URL;  // release folder the files are fetched from
 };
 
 // X3: OrbitInk Kai HD, 2-bit v4 .cpfont files with the public charset. 14 pt serves the UI.
@@ -48,7 +52,31 @@ inline constexpr File X4C_FILES[] = {
 };
 inline constexpr Package X4C_PACKAGE{"KaiVector", X4C_FILES, sizeof(X4C_FILES) / sizeof(X4C_FILES[0])};
 
-inline constexpr size_t MAX_FILES = 8;
+// X4C (current): KaiPixel, the same GuanKiapTsingKhai V1.20 design pre-rendered by the X4C's own
+// TtfEpdFont rasterizer into 2-bit v4 .cpfont files (regular, bold, italic, bold italic), one per
+// reader size; 14 pt also serves the UI. 22,551 codepoints in 6,125 intervals per style, beyond the
+// BMP, so they load only with the PSRAM interval allowance (SdCardFont::MAX_PSRAM_INTERVALS).
+// KaiVector above stays defined and is never deleted: devices that use it keep it.
+inline constexpr File X4C_PIXEL_FILES[] = {
+    {"KaiPixel_10.cpfont", 10640788, "3f315cece2ba453b14f1ea8d56e7514e7b138a0361e217203ee96139ece14e77"},
+    {"KaiPixel_12.cpfont", 14208889, "e01aaca06ff330dc0a3805759997cc3d2adc5ff6b734eacc54c40a9681e60685"},
+    {"KaiPixel_14.cpfont", 18205819, "5d2a3d1d994f8734670fdd77935dea61d3f88e6b82c1f7eb21ddd4cdae2048c1"},
+    {"KaiPixel_16.cpfont", 22981996, "557e03ed7f077932364d03938a6496031e9a41aebc4147f5d8e3181511d4e37c"},
+    {"KaiPixel_18.cpfont", 29574189, "eea1b079f9aceba2256e0ad66f56e84e73b5028f8cbfd84bc73673961132745c"},
+    {"KaiPixel_20.cpfont", 35582877, "b202e2d28acf683a7d4e534f96556c7e1bb09f9a641fef9ce8bb20ec00210ea9"},
+    {"KaiPixel_22.cpfont", 42172545, "1a8b838cab6995e28788c8290047da721d06655185d93e333478de1d282dc22d"},
+    {"KaiPixel_24.cpfont", 49253349, "b66dcd7e54c29beb500335b37aa2e2db58c608264c863b0fa0c3470ac9d35e8c"},
+    {"KaiPixel_26.cpfont", 57062603, "7970cf2c9720517a1725041b1d9cdd6086eb8992270fb790a9de3a274fea67e3"},
+    {"KaiPixel_28.cpfont", 65405744, "c8e85ec4b326d4bcb9a86df8f256ece6f4c0517b5cf213b25c6ce0b8f644f3ae"},
+    {"KaiPixel-OFL.txt", 4187, "b25cd70b4f61cd420daecd45aa79115914c1cef771f4b4b9811e2005d2761fb4"},
+};
+inline constexpr Package X4C_PIXEL_PACKAGE{"KaiPixel", X4C_PIXEL_FILES,
+                                           sizeof(X4C_PIXEL_FILES) / sizeof(X4C_PIXEL_FILES[0]), PIXEL_BASE_URL};
+
+inline constexpr size_t MAX_FILES = 16;
+// Installer URL buffer: base URL + a file name shorter than 64 bytes.
+inline constexpr size_t URL_MAX = 192;
+static_assert(sizeof(BASE_URL) + 64 <= URL_MAX && sizeof(PIXEL_BASE_URL) + 64 <= URL_MAX, "URL_MAX");
 
 constexpr uint64_t totalBytes(const Package& p) {
   uint64_t sum = 0;
@@ -105,6 +133,60 @@ constexpr Activation activation(const Selection s) {
   const bool apply = isManagedDefault(s);
   return {apply, apply};
 }
+
+// ---- X4C KaiPixel: the package that replaces the managed KaiVector -------------------------------
+
+// The reader font is KaiVector because the v1 installer applied it (zhTwHqFontAuto) and the user
+// never picked a family since (every pick clears the marker). A KaiVector the user picked is theirs.
+constexpr bool isManagedLegacyHq(const bool hqAuto, const bool selectionIsLegacyHq) {
+  return hqAuto && selectionIsLegacyHq;
+}
+
+// The automatic first-Home run of the KaiPixel package: once (its own marker, recorded before any
+// network use), on a boot armed for it, while the battery allows, and only for a selection this
+// feature manages: the untouched embedded default of a device whose v1 run never started (a new or
+// never-offered device), or the KaiVector that run applied (autoDone may already be 1 there).
+// A device that skipped or failed the v1 offer keeps the embedded font; Settings can install.
+constexpr bool shouldAutoStartPixel(const bool boardHasPackage, const bool armedThisBoot, const bool pixelAutoDone,
+                                    const bool v1AutoDone, const bool batteryOk, const Selection s,
+                                    const bool hqAuto, const bool selectionIsLegacyHq) {
+  if (!boardHasPackage || !armedThisBoot || pixelAutoDone || !batteryOk) return false;
+  return (isManagedDefault(s) && !v1AutoDone) || isManagedLegacyHq(hqAuto, selectionIsLegacyHq);
+}
+
+// What a verified KaiPixel install changes. The embedded default moves as in activation() (text AA
+// on). A managed KaiVector moves to KaiPixel with text AA as the user left it. The stored point
+// size is kept; a size KaiPixel has no file for reads at the nearest one it has (the setting is
+// snapped when the font loads, as for any SD family). Anything else stays; KaiPixel is only
+// installed.
+struct PixelActivation {
+  bool apply;
+  bool enableTextAa;
+  bool replacesLegacyHq;  // remember to fall back to KaiVector if KaiPixel later fails to load
+};
+constexpr PixelActivation pixelActivation(const Selection s, const bool hqAuto, const bool selectionIsLegacyHq) {
+  if (isManagedDefault(s)) return {true, true, false};
+  if (isManagedLegacyHq(hqAuto, selectionIsLegacyHq)) return {true, false, true};
+  return {false, false, false};
+}
+
+// Boot: the applied KaiPixel is gone or does not load (no PSRAM this boot, a damaged file). The
+// font it replaced comes back: KaiVector while that family is still on the card (it is never
+// deleted), else the embedded font as the managed default (where the image has it).
+enum class PixelRevert : uint8_t { None, ToLegacyHq, ToEmbedded };
+constexpr PixelRevert pixelRevert(const bool hqAuto, const bool selectionIsPixel, const bool pixelLoads,
+                                  const bool replacedLegacyHq, const bool legacyHqOnCard,
+                                  const bool imageHasEmbedded) {
+  if (!hqAuto || !selectionIsPixel || pixelLoads) return PixelRevert::None;
+  if (replacedLegacyHq && legacyHqOnCard) return PixelRevert::ToLegacyHq;
+  return imageHasEmbedded ? PixelRevert::ToEmbedded : PixelRevert::None;
+}
+
+// Packages this large are offered first even by the automatic run with a saved network: the
+// download takes minutes and most of an hour on a slow network. The v1 packages (14.7 MB on the
+// X4C, 52 MB on the X3) keep downloading on their own as before.
+inline constexpr uint64_t AUTO_ASK_ABOVE_BYTES = 64ull << 20;
+constexpr bool autoRunAsksFirst(const uint64_t bytesToDownload) { return bytesToDownload > AUTO_ASK_ABOVE_BYTES; }
 
 // Boot: the HQ family this feature applied is gone from the card or does not load. On images with
 // the embedded font, the reader goes back to it as the managed default (and a later run can apply
