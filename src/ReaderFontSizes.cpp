@@ -18,7 +18,8 @@ std::vector<uint8_t> readerFontPointSizes(const SdCardFontRegistry* registry, co
       }
       auto sizes = family->availableSizes();
 #if CROSSFADE_CUSTOM_ZH_TW
-      if (family->name == "GuanKiapTsingKhai" || family->name == "OrbitInkKai") {
+      // OrbitInkKaiHD: the X3 HQ package (ZhTwHqFont.h), whose 14 pt file serves the UI only.
+      if (family->name == "GuanKiapTsingKhai" || family->name == "OrbitInkKai" || family->name == "OrbitInkKaiHD") {
         sizes.erase(std::remove_if(sizes.begin(), sizes.end(), [](const uint8_t pointSize) {
                       return pointSize < CUSTOM_ZH_TW_READER_MIN_POINT_SIZE ||
                              pointSize > CUSTOM_ZH_TW_READER_MAX_POINT_SIZE;

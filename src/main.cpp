@@ -52,6 +52,7 @@
 #include "util/BatteryDiagnostics.h"
 #include "util/ButtonNavigator.h"
 #include "util/LowBatteryGuard.h"
+#include "util/ZhTwHqFontInstaller.h"
 #include "util/ProgressSyncNetwork.h"
 #include "util/ProgressSyncDeferred.h"
 #include "util/ProgressSyncReceipt.h"
@@ -930,6 +931,13 @@ void setup() {
              mappedInputManager.isPressed(MappedInputManager::Button::Back) || APP_STATE.readerActivityLoadCount > 0) {
     // Boot to home screen if no book is open, last sleep was not from reader, back button is held, or reader activity
     // crashed (indicated by readerActivityLoadCount > 0)
+    // A plain cold boot that lands on Home (every install or upgrade restarts this way) may start the
+    // zh-TW HQ font run once. Never a wake/Quick Resume, silent restart, Safe Home, recovery, crash
+    // report, crashed reader or held Back; the battery is checked again at Home (ZhTwHqFontInstaller.h).
+    if (resume == BootResume::Splash && APP_STATE.readerActivityLoadCount == 0 &&
+        !mappedInputManager.isPressed(MappedInputManager::Button::Back)) {
+      zh_tw_hq_font::armFirstHome();
+    }
     activityManager.goHome();
   } else {
     // Clear app state to avoid getting into a boot loop if the epub doesn't load

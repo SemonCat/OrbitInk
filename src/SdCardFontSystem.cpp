@@ -16,6 +16,7 @@
 #include "components/UITheme.h"
 #include "fontIds.h"
 #include "util/UiFontPolicy.h"
+#include "util/ZhTwHqFontInstaller.h"
 
 #if CROSSPOINT_VECTOR_FONTS
 #include <TtfEpdFont.h>
@@ -112,6 +113,29 @@ bool isUiFallbackPointSize(const uint8_t pointSize) {
     if (ui.pointSize == pointSize) return true;
   }
   return false;
+}
+
+// The HQ family the installer applied (zhTwHqFontAuto) is not on the card or does not load: embedded
+// images read with OrbitInk Kai again, as the profile's managed default, instead of clearing to a
+// built-in font without Chinese. True when the selection now names the embedded family.
+bool revertHqFontToEmbedded() {
+#if !CROSSFADE_CUSTOM_ZH_TW
+  return false;
+#else
+  const auto* package = zh_tw_hq_font::boardPackage();
+  const bool selectionIsHq = package != nullptr && std::strcmp(SETTINGS.sdFontFamilyName, package->family) == 0;
+  if (!ZhTwHqFont::shouldRevertToEmbedded(SETTINGS.zhTwHqFontAuto != 0, selectionIsHq, /*hqLoads=*/false,
+                                          embedded_font::linkedAsset() != nullptr)) {
+    return false;
+  }
+  LOG_ERR("SDFS", "HQ font %s unavailable; reading with %s again", SETTINGS.sdFontFamilyName,
+          CustomZhTwProfile::EMBEDDED_FONT_FAMILY);
+  snprintf(SETTINGS.sdFontFamilyName, sizeof(SETTINGS.sdFontFamilyName), "%s", CustomZhTwProfile::EMBEDDED_FONT_FAMILY);
+  SETTINGS.zhTwHqFontAuto = 0;
+  SETTINGS.zhTwEmbeddedFontAuto = 1;
+  SETTINGS.saveToFile();
+  return true;
+#endif
 }
 
 }  // namespace
@@ -276,12 +300,17 @@ void SdCardFontSystem::begin(GfxRenderer& renderer) {
 
   // If user has a saved SD font selection, load it
   if (!profileAlreadyLoaded && SETTINGS.sdFontFamilyName[0] != '\0') {
+#if CROSSFADE_CUSTOM_ZH_TW
+    if (registry_.findFamily(SETTINGS.sdFontFamilyName) == nullptr) revertHqFontToEmbedded();
+#endif
     const auto* family = registry_.findFamilyOrEmbedded(SETTINGS.sdFontFamilyName);
     bool handled = false;
 #if CROSSPOINT_VECTOR_FONTS
     if (family && family->hasVector()) {
       if (loadVectorFamily(*family, renderer, false)) {
         handled = true;  // rendered from the vector file
+      } else if (family->files.empty() && revertHqFontToEmbedded()) {
+        family = registry_.findFamily(SETTINGS.sdFontFamilyName);  // the embedded family, loaded below
       } else if (family->files.empty()) {
         // Vector-only family and no vector rendering this boot (PSRAM gate closed): keep the
         // selection for a later boot and read with the built-in font meanwhile.
@@ -300,8 +329,20 @@ void SdCardFontSystem::begin(GfxRenderer& renderer) {
         setupUiFallbacks(renderer);
         LOG_DBG("SDFS", "Loaded SD card font family: %s", SETTINGS.sdFontFamilyName);
       } else {
-        LOG_ERR("SDFS", "Failed to load SD font family: %s (clearing)", SETTINGS.sdFontFamilyName);
-        SETTINGS.clearSdFontFamily();
+#if CROSSFADE_CUSTOM_ZH_TW
+        const SdCardFontFamilyInfo* embedded =
+            revertHqFontToEmbedded() ? registry_.findFamily(SETTINGS.sdFontFamilyName) : nullptr;
+        if (embedded != nullptr &&
+            loadReaderFamily(*embedded, renderer,
+                             snapReaderPointSize(&registry_, SETTINGS.sdFontFamilyName, SETTINGS.fontPointSize))) {
+          snapFontPointSizeTo(manager_.currentPointSize());
+          setupUiFallbacks(renderer);
+        } else
+#endif
+        {
+          LOG_ERR("SDFS", "Failed to load SD font family: %s (clearing)", SETTINGS.sdFontFamilyName);
+          SETTINGS.clearSdFontFamily();
+        }
       }
     } else {
       LOG_DBG("SDFS", "SD font family not found on card: %s (clearing)", SETTINGS.sdFontFamilyName);

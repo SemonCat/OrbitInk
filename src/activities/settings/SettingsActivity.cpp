@@ -25,6 +25,7 @@
 #include "SettingsList.h"
 #include "StatusBarSettingsActivity.h"
 #include "TextSettingsActivity.h"
+#include "ZhTwHqFontActivity.h"
 #include "activities/network/WifiSelectionActivity.h"
 #include "activities/util/IntervalSelectionActivity.h"
 #include "activities/util/KeyboardEntryActivity.h"
@@ -154,6 +155,11 @@ void SettingsActivity::rebuildSettingsLists() {
 #if !CROSSFADE_CUSTOM_ZH_TW
   readerSettings.insert(readerSettings.begin() + 1,
                         SettingInfo::Action(StrId::STR_MANAGE_FONTS, SettingAction::DownloadFonts));
+#else
+  // zh-TW: this board's high-quality font (download, retry, re-apply); docs/zh-tw-hq-font.md.
+  if (zh_tw_hq_font::boardPackage() != nullptr) {
+    readerSettings.insert(readerSettings.begin() + 1, SettingInfo::Action(StrId::STR_HQ_FONT, SettingAction::ZhTwHqFont));
+  }
 #endif
   readerSettings.push_back(SettingInfo::Action(StrId::STR_CUSTOMISE_STATUS_BAR, SettingAction::CustomiseStatusBar));
 
@@ -495,6 +501,13 @@ void SettingsActivity::toggleCurrentSetting() {
                                  SETTINGS.saveToFile();
                                  rebuildSettingsLists();
                                });
+        break;
+      case SettingAction::ZhTwHqFont:
+        if (const auto* package = zh_tw_hq_font::boardPackage()) {
+          startActivityForResult(std::make_unique<ZhTwHqFontActivity>(renderer, mappedInput, *package,
+                                                                      ZhTwHqFontActivity::Mode::Manual),
+                                 resultHandler);
+        }
         break;
       case SettingAction::TextSettings:
         startActivityForResult(std::make_unique<TextSettingsActivity>(renderer, mappedInput, &sdFontSystem.registry(),
