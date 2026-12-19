@@ -38,6 +38,7 @@ enum class Result : uint8_t {
   NETWORK,    // transport, HTTP or resume failure (partial bytes stay staged)
   VERIFY,     // downloaded bytes do not match the fixed length/SHA-256 (discarded)
   OOM,
+  NO_SPACE,   // the card has less free space than the download plus ZhTwHqFont::SPACE_RESERVE
 };
 const char* resultName(Result r);
 
@@ -60,6 +61,9 @@ class Installer {
   Result inspect(const Hooks& hooks);
   bool needsNetwork() const;
   uint64_t bytesToDownload() const;
+  // Offline, after inspect() when needsNetwork(): OK when the card has room for bytesToDownload()
+  // plus ZhTwHqFont::SPACE_RESERVE, NO_SPACE when it has not, SD_ERROR when it reports no usable size.
+  Result checkSpace() const;
   // Network (WiFi already up): fetches every Partial/Missing file into staging and verifies it.
   Result download(const Hooks& hooks);
   // Offline: moves every staged file into the family folder. Call after inspect()/download() OK.

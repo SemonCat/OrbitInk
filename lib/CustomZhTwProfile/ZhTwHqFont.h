@@ -140,4 +140,39 @@ constexpr FileState classify(const FileFacts& f, const uint32_t expectedSize) {
 
 constexpr bool needsNetwork(const FileState s) { return s == FileState::Partial || s == FileState::Missing; }
 
+// Bytes still to be written for one file: a Partial file's prefix on the card is credited.
+constexpr uint64_t bytesStillNeeded(const uint32_t size, const FileState s, const uint32_t partSize) {
+  if (!needsNetwork(s)) return 0;
+  return s == FileState::Partial && partSize < size ? size - partSize : size;
+}
+
+// ---- Download guards -----------------------------------------------------------------------------
+
+// Free space left over after a download: settings, reading progress and caches share the card.
+inline constexpr uint64_t SPACE_RESERVE = 4ull << 20;
+
+enum class Space : uint8_t { Enough, Low, Unknown };
+
+// Checked before any connection or write. `ok`, `totalBytes` and `freeBytes` are what
+// HalStorage::getSpace() reports; `needed` is the bytes still to download. A card that reports no
+// capacity, or more free space than capacity, is Unknown. Never overflows.
+constexpr Space checkSpace(const bool ok, const uint64_t totalBytes, const uint64_t freeBytes, const uint64_t needed) {
+  if (!ok || totalBytes == 0 || freeBytes > totalBytes) return Space::Unknown;
+  return freeBytes >= needed && freeBytes - needed >= SPACE_RESERVE ? Space::Enough : Space::Low;
+}
+
+// How an ota_fetch::getResumable() call ended, as far as a resumed file cares.
+enum class FetchEnd : uint8_t { BadResponse, HttpStatus, Other };
+
+// A resumed file (offset > 0) is started over only when the server refused the Range request on the
+// first try: a 200 (whole file) or a 206 of another range, which ota_fetch reports as BAD_RESPONSE
+// with that status, or a 416. Everything else keeps the partial file for the next run: header TLS
+// drops and peer closes (BAD_RESPONSE, status 0), bad redirects, 403/429/5xx, timeouts, truncation.
+constexpr bool restartAfterRangeRefusal(const uint32_t offset, const bool firstAttempt, const FetchEnd end,
+                                        const int status) {
+  return offset > 0 && firstAttempt &&
+         ((end == FetchEnd::BadResponse && (status == 200 || status == 206)) ||
+          (end == FetchEnd::HttpStatus && status == 416));
+}
+
 }  // namespace ZhTwHqFont

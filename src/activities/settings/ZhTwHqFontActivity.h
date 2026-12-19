@@ -6,10 +6,14 @@
 // Downloads, verifies and installs this board's zh-TW high-quality font, then applies it when the
 // reader font is still the zh-TW profile's managed default (docs/zh-tw-hq-font.md).
 //
-// Mode::Auto is started once by Home on the first normal boot after an install or upgrade: with a
-// saved network it connects and downloads on its own (Back cancels at any point); without one it
-// asks first (Confirm connects, Back skips). Mode::Manual is the Settings entry, always available:
-// it is also the retry. Both reuse what an earlier run left on the card.
+// Mode::Auto is started once by Home on the first boot to Home after an install or upgrade: with a
+// saved network it connects and downloads on its own; without one it asks first (Confirm connects,
+// Back skips). Mode::Manual is the Settings entry, always available: it is also the retry. Both
+// reuse what an earlier run left on the card, and neither connects when the card lacks the space.
+//
+// Back is read while files are hashed and while data arrives. During a TLS connect or a stalled
+// transfer (up to the 20 s ota_fetch idle timeout) it is seen only once data flows again or the
+// request ends, so a held Back stops the run there; a short press in that window can be missed.
 //
 // Leaving the screen with Wi-Fi up, or after the font changed, restarts silently to Home: that frees
 // the TLS heap and loads the new font through the normal boot path (SdCardFontSystem::begin).

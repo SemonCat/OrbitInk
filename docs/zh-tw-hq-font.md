@@ -18,11 +18,11 @@ download one fixed high-quality font package and read with it:
 
 ## When it runs
 
-- **Automatically, once:** on the first Home entry of a plain cold boot (every install or upgrade
-  restarts this way). It never runs on a wake or Quick Resume, a silent restart, Safe Home,
-  recovery, a crash report, after a crashed reader, with Back held, or while the X3 battery
-  guard warns. A boot that resumes a book does not start it, and the first-run BookOrbit guide
-  comes first.
+- **Automatically, once:** on the first Home entry of a boot that shows the splash: a cold boot
+  (every install or upgrade restarts this way) or a power-button wake from a sleep outside the
+  reader. It never runs on a reader Quick Resume, a silent restart, Safe Home, recovery, a crash
+  report, after a crashed reader, with Back held, or while the X3 battery guard warns. A boot
+  that resumes a book does not start it, and the first-run BookOrbit guide comes first.
   - It runs only when the reader font is still the profile's **managed default**: the embedded
     OrbitInk Kai that the zh-TW profile chose and the user never changed.
   - `zhTwHqFontAutoDone` is saved before any network use, so it never repeats (not after a skip,
@@ -30,6 +30,9 @@ download one fixed high-quality font package and read with it:
   - With a saved Wi-Fi network, it connects and downloads by itself. A progress screen shows the
     file, bar and MB, and Back cancels. Without a saved network, it asks first: Confirm connects
     (network list), Back skips.
+  - Back is read while files are checked and while data arrives. During a TLS connect or a
+    stalled transfer (up to the 20 s idle timeout) it takes effect only once data flows again or
+    the request ends, so hold Back until "正在停止..." appears.
 - **From Settings, any time:** Settings → Reader → 高畫質中文字型 (zh-TW builds whose board
   has a package). This is the retry, and the way for every other user to install the font.
 
@@ -43,8 +46,14 @@ download one fixed high-quality font package and read with it:
   different file with a package name is never overwritten or deleted: the run stops with "已有不同的同名檔案".
   On the X4C, another vector font in `KaiVector/` stops it too. An existing manual `KaiVector` with
   the same TTF and an `OFL.txt` is reused as is. `KaiVector-OFL.txt` is added next to it.
+- Before Wi-Fi starts, the card must have room for what is still to download (partial files
+  count as already there) plus 4 MiB. Otherwise the run stops with "記憶卡空間不足" and the space
+  needed; a card that reports no usable size stops with "記憶卡寫入失敗". Files already verified
+  on the card install without this check.
 - Verified files and partial downloads stay staged. Retry continues each partial file with an
-  exact HTTP Range (206) request, and starts the file over once if the server refuses.
+  exact HTTP Range (206) request. The file starts over once only when the server refuses the
+  range (a 200, a 206 of another range, or 416). Any other error, such as a dropped connection,
+  403, 429 or 5xx, keeps the partial file for the next retry.
 - **Activation** happens only for the managed default. The reader font becomes the package family,
   `zhTwHqFontAuto` is set, and text AA is turned on (the user can turn it off). Point size, line
   spacing, UI font and every other setting stay. A font the user picked (including OrbitInk Kai
@@ -72,7 +81,8 @@ download one fixed high-quality font package and read with it:
 ## Checks
 
 - `zh_tw_custom_profile_tests` (`ZhTwHqFontTest.cpp`) covers the package contract, the managed and
-  auto-run rules, file classification and the source wiring. Set
+  auto-run rules, file classification, the free-space and range-refusal rules and the source
+  wiring. Set
   `ORBITINK_HQ_FONT_MANIFEST=<manifest.tsv>` to compare the compiled-in values with the release
   manifest (`basename size sha256` per line).
 - Every zh-TW UI string, including the new ones, has glyphs in all seven `OrbitInkKaiHD` files and

@@ -105,6 +105,12 @@ Check fileMatches(const char* path, const ZhTwHqFont::File& spec, const Installe
 Result fromCheck(const Check c) { return c == Check::Cancelled ? Result::CANCELLED : Result::OOM; }
 
 #if !defined(SIMULATOR)
+ZhTwHqFont::FetchEnd fetchEnd(const ota_fetch::Result r) {
+  return r == ota_fetch::Result::BAD_RESPONSE  ? ZhTwHqFont::FetchEnd::BadResponse
+         : r == ota_fetch::Result::HTTP_STATUS ? ZhTwHqFont::FetchEnd::HttpStatus
+                                               : ZhTwHqFont::FetchEnd::Other;
+}
+
 struct Sink {
   HalFile* file;
   const Installer::Hooks* hooks;
@@ -195,6 +201,8 @@ const char* resultName(const Result r) {
       return "VERIFY";
     case Result::OOM:
       return "OOM";
+    case Result::NO_SPACE:
+      return "NO_SPACE";
   }
   return "?";
 }
@@ -292,16 +300,36 @@ bool Installer::needsNetwork() const {
 uint64_t Installer::bytesToDownload() const {
   uint64_t sum = 0;
   for (size_t i = 0; i < package_.count; ++i) {
-    if (ZhTwHqFont::needsNetwork(states_[i])) sum += package_.files[i].size - partSizes_[i];
+    sum += ZhTwHqFont::bytesStillNeeded(package_.files[i].size, states_[i], partSizes_[i]);
   }
   return sum;
+}
+
+Result Installer::checkSpace() const {
+  uint64_t totalBytes = 0;
+  uint64_t freeBytes = 0;
+  const bool ok = Storage.getSpace(totalBytes, freeBytes);
+  const uint64_t needed = bytesToDownload();
+  switch (ZhTwHqFont::checkSpace(ok, totalBytes, freeBytes, needed)) {
+    case ZhTwHqFont::Space::Enough:
+      return Result::OK;
+    case ZhTwHqFont::Space::Low:
+      LOG_ERR("HQF", "Card has %llu bytes free; %llu to download plus %llu reserve",
+              static_cast<unsigned long long>(freeBytes), static_cast<unsigned long long>(needed),
+              static_cast<unsigned long long>(ZhTwHqFont::SPACE_RESERVE));
+      return Result::NO_SPACE;
+    case ZhTwHqFont::Space::Unknown:
+      break;
+  }
+  LOG_ERR("HQF", "Card free space unknown; not downloading");
+  return Result::SD_ERROR;
 }
 
 Result Installer::download(const Hooks& hooks) {
   if (!inspected_) return Result::VERIFY;
   if (!Storage.exists(ZhTwHqFont::STAGING_DIR) && !Storage.mkdir(ZhTwHqFont::STAGING_DIR)) return Result::SD_ERROR;
   uint64_t dlDone = 0;
-  const uint64_t dlTotal = bytesToDownload();
+  uint64_t dlTotal = bytesToDownload();
   for (size_t i = 0; i < package_.count; ++i) {
     if (!ZhTwHqFont::needsNetwork(states_[i])) continue;
     fileIndex_ = i;
@@ -310,7 +338,8 @@ Result Installer::download(const Hooks& hooks) {
     total_ = dlTotal;
     const Result r = downloadOne(i, hooks);
     if (r != Result::OK) return r;
-    dlDone = done_;  // the screen clamps: a refused resume downloads that prefix again
+    dlDone = done_;
+    dlTotal = total_;  // grows when a refused resume downloads that file's prefix again
   }
   phase_ = Phase::Idle;
   return Result::OK;
@@ -333,6 +362,7 @@ Result Installer::downloadOne(const size_t index, const Hooks& hooks) {
 
   for (int attempt = 0; attempt < 2; ++attempt) {
     const uint32_t offset = partSizes_[index];
+    const uint64_t attemptDone = done_;
     HalFile file = Storage.open(partP, offset > 0 ? (O_WRITE | O_CREAT) : (O_WRITE | O_CREAT | O_TRUNC));
     if (!file) return Result::SD_ERROR;
     if (offset > 0 && (file.fileSize() != offset || !file.seek(offset))) {
@@ -356,10 +386,15 @@ Result Installer::downloadOne(const size_t index, const Hooks& hooks) {
       partSizes_[index] = fileSize(partP);  // kept for the next run
       return Result::CANCELLED;
     }
-    if (offset > 0 && attempt == 0 && (r == ota_fetch::Result::BAD_RESPONSE || r == ota_fetch::Result::HTTP_STATUS)) {
+    if (ZhTwHqFont::restartAfterRangeRefusal(offset, attempt == 0, fetchEnd(r), status)) {
       LOG_ERR("HQF", "Resume of %s refused; starting it over", spec.name);
-      Storage.remove(partP);
+      if (!Storage.remove(partP)) {
+        partSizes_[index] = fileSize(partP);  // still there: the next run resumes it
+        return Result::SD_ERROR;
+      }
       partSizes_[index] = 0;
+      done_ = attemptDone;       // nothing of this attempt counts
+      total_ = total_ + offset;  // the dropped prefix is downloaded again
       continue;
     }
     if (r == ota_fetch::Result::TOO_LARGE) {

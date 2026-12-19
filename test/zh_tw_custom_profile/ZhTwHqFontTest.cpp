@@ -168,7 +168,146 @@ TEST(ZhTwHqFont, ClassifyNeverOverwritesAndReusesWhatIsThere) {
   EXPECT_TRUE(ZhTwHqFont::needsNetwork(FileState::Missing));
 }
 
+TEST(ZhTwHqFont, BytesStillNeededCreditsOnlyAValidPartialPrefix) {
+  using ZhTwHqFont::bytesStillNeeded;
+  constexpr uint32_t kSize = 1000;
+  EXPECT_EQ(bytesStillNeeded(kSize, FileState::Missing, 0), kSize);
+  EXPECT_EQ(bytesStillNeeded(kSize, FileState::Partial, 400), 600u);
+  EXPECT_EQ(bytesStillNeeded(kSize, FileState::Partial, 999), 1u);
+  EXPECT_EQ(bytesStillNeeded(kSize, FileState::Partial, kSize), kSize) << "no credit (and no wrap) for a bad prefix";
+  EXPECT_EQ(bytesStillNeeded(kSize, FileState::Partial, kSize + 1), kSize);
+  EXPECT_EQ(bytesStillNeeded(kSize, FileState::Missing, 400), kSize) << "only a Partial file is credited";
+  for (const auto s : {FileState::Installed, FileState::Staged, FileState::Conflict}) {
+    EXPECT_EQ(bytesStillNeeded(kSize, s, 400), 0u);
+  }
+}
+
+// ---- Free space before any connection or write ---------------------------------------------------
+
+TEST(ZhTwHqFont, SpaceCheckNeedsTheDownloadPlusTheReserve) {
+  using ZhTwHqFont::checkSpace;
+  using ZhTwHqFont::Space;
+  constexpr uint64_t kReserve = ZhTwHqFont::SPACE_RESERVE;
+  constexpr uint64_t kCard = 32ull << 30;
+  EXPECT_EQ(kReserve, 4ull * 1024 * 1024);
+  const uint64_t x4c = ZhTwHqFont::totalBytes(ZhTwHqFont::X4C_PACKAGE);
+  EXPECT_EQ(checkSpace(true, kCard, x4c + kReserve, x4c), Space::Enough) << "exactly enough";
+  EXPECT_EQ(checkSpace(true, kCard, x4c + kReserve - 1, x4c), Space::Low) << "one byte short of the reserve";
+  EXPECT_EQ(checkSpace(true, kCard, x4c - 1, x4c), Space::Low);
+  EXPECT_EQ(checkSpace(true, kCard, 0, x4c), Space::Low) << "full card";
+  // The review's scenario: an X3 card with 30 MB free and the whole 52 MB package to download.
+  const uint64_t x3 = ZhTwHqFont::totalBytes(ZhTwHqFont::X3_PACKAGE);
+  EXPECT_EQ(checkSpace(true, kCard, 30ull << 20, x3), Space::Low);
+  // Partial credit: 9 MB of a 14.7 MB TTF already on the card needs only the rest.
+  constexpr uint32_t kPart = 9u << 20;
+  const uint64_t rest = ZhTwHqFont::bytesStillNeeded(ZhTwHqFont::X4C_FILES[0].size, FileState::Partial, kPart) +
+                        ZhTwHqFont::X4C_FILES[1].size;
+  EXPECT_EQ(rest, x4c - kPart);
+  EXPECT_EQ(checkSpace(true, kCard, rest + kReserve, rest), Space::Enough);
+  EXPECT_EQ(checkSpace(true, kCard, rest + kReserve, x4c), Space::Low) << "without the credit it would not fit";
+}
+
+TEST(ZhTwHqFont, SpaceCheckNeverOverflowsAndDistrustsBadReports) {
+  using ZhTwHqFont::checkSpace;
+  using ZhTwHqFont::Space;
+  constexpr uint64_t kMax = UINT64_MAX;
+  EXPECT_EQ(checkSpace(true, kMax, kMax, kMax), Space::Low) << "needed + reserve would wrap";
+  EXPECT_EQ(checkSpace(true, kMax, kMax, kMax - ZhTwHqFont::SPACE_RESERVE), Space::Enough);
+  EXPECT_EQ(checkSpace(true, kMax, kMax, kMax - ZhTwHqFont::SPACE_RESERVE + 1), Space::Low);
+  EXPECT_EQ(checkSpace(true, kMax, ZhTwHqFont::SPACE_RESERVE - 1, 0), Space::Low)
+      << "the reserve applies with nothing to do";
+  EXPECT_EQ(checkSpace(false, 1ull << 30, 1ull << 30, 1), Space::Unknown) << "getSpace() failed";
+  EXPECT_EQ(checkSpace(true, 0, 1ull << 30, 1), Space::Unknown) << "no capacity";
+  EXPECT_EQ(checkSpace(true, 1ull << 30, (1ull << 30) + 1, 1), Space::Unknown) << "more free than capacity";
+}
+
+// ---- Resume: start over only on a real Range refusal --------------------------------------------
+
+TEST(ZhTwHqFont, OnlyARealRangeRefusalStartsAPartialFileOver) {
+  using ZhTwHqFont::FetchEnd;
+  using ZhTwHqFont::restartAfterRangeRefusal;
+  constexpr uint32_t kPart = 9u << 20;
+  // Refusals: whole file (200), another range (206 rejected by checkContinuation), 416.
+  EXPECT_TRUE(restartAfterRangeRefusal(kPart, true, FetchEnd::BadResponse, 200));
+  EXPECT_TRUE(restartAfterRangeRefusal(kPart, true, FetchEnd::BadResponse, 206));
+  EXPECT_TRUE(restartAfterRangeRefusal(kPart, true, FetchEnd::HttpStatus, 416));
+  // Transient or unrelated: the partial file is kept.
+  EXPECT_FALSE(restartAfterRangeRefusal(kPart, true, FetchEnd::BadResponse, 0)) << "header TLS drop / peer close";
+  EXPECT_FALSE(restartAfterRangeRefusal(kPart, true, FetchEnd::BadResponse, 302)) << "unusable redirect";
+  EXPECT_FALSE(restartAfterRangeRefusal(kPart, true, FetchEnd::BadResponse, 416));
+  for (const int status : {403, 404, 429, 500, 502, 503}) {
+    EXPECT_FALSE(restartAfterRangeRefusal(kPart, true, FetchEnd::HttpStatus, status)) << status;
+  }
+  EXPECT_FALSE(restartAfterRangeRefusal(kPart, true, FetchEnd::HttpStatus, 200));
+  EXPECT_FALSE(restartAfterRangeRefusal(kPart, true, FetchEnd::Other, 206)) << "timeout, truncation, connect";
+  EXPECT_FALSE(restartAfterRangeRefusal(kPart, true, FetchEnd::Other, 0));
+  // Only a resumed file, and only once.
+  EXPECT_FALSE(restartAfterRangeRefusal(0, true, FetchEnd::BadResponse, 200)) << "nothing to start over";
+  EXPECT_FALSE(restartAfterRangeRefusal(0, true, FetchEnd::HttpStatus, 416));
+  EXPECT_FALSE(restartAfterRangeRefusal(kPart, false, FetchEnd::BadResponse, 200)) << "second attempt";
+  EXPECT_FALSE(restartAfterRangeRefusal(kPart, false, FetchEnd::HttpStatus, 416));
+}
+
 // ---- Wiring (source checks: the device code is not host-buildable) -------------------------------
+
+TEST(ZhTwHqFont, ResumeRestartIsGatedRemovesFirstAndKeepsTheCountRight) {
+  const auto installer = source("src/util/ZhTwHqFontInstaller.cpp");
+  const auto one = between(installer, "Result Installer::downloadOne(", "\n}\n");
+  ASSERT_FALSE(one.empty());
+  EXPECT_EQ(one.find("r == ota_fetch::Result::BAD_RESPONSE || r == ota_fetch::Result::HTTP_STATUS"),
+            std::string::npos)
+      << "the old any-error restart";
+  const auto restart =
+      between(one, "if (ZhTwHqFont::restartAfterRangeRefusal(offset, attempt == 0, fetchEnd(r), status))", "continue;");
+  ASSERT_FALSE(restart.empty());
+  const auto removed = restart.find("if (!Storage.remove(partP))");
+  ASSERT_NE(removed, std::string::npos) << "a failed remove must not fall back to a truncating restart";
+  EXPECT_LT(removed, restart.find("partSizes_[index] = 0;"));
+  EXPECT_LT(restart.find("return Result::SD_ERROR;"), restart.find("partSizes_[index] = 0;"));
+  EXPECT_NE(restart.find("done_ = attemptDone;"), std::string::npos);
+  EXPECT_NE(restart.find("total_ = total_ + offset;"), std::string::npos) << "the prefix is downloaded again";
+  EXPECT_LT(one.find("const uint64_t attemptDone = done_;"), one.find("getResumable("));
+  const auto download = between(installer, "Result Installer::download(", "\n}\n");
+  EXPECT_NE(download.find("dlTotal = total_;"), std::string::npos) << "later files keep the grown total";
+}
+
+TEST(ZhTwHqFont, SpaceIsCheckedAfterInspectAndBeforeAnyNetworkOnly) {
+  const auto activity = source("src/activities/settings/ZhTwHqFontActivity.cpp");
+  const auto check = between(activity, "void ZhTwHqFontActivity::runCheck()", "\n}\n");
+  ASSERT_FALSE(check.empty());
+  const auto inspect = check.find("installer_.inspect(");
+  const auto local = check.find("finishInstall();");
+  const auto space = check.find("installer_.checkSpace()");
+  ASSERT_NE(space, std::string::npos);
+  EXPECT_LT(inspect, space);
+  EXPECT_LT(local, space) << "a verified local install is never blocked";
+  for (const char* network : {"State::Downloading", "State::Offer", "startNetwork();"}) {
+    EXPECT_LT(space, check.find(network)) << network;
+  }
+  EXPECT_NE(check.find("fail(space);"), std::string::npos);
+  const auto installer = source("src/util/ZhTwHqFontInstaller.cpp");
+  const auto impl = between(installer, "Result Installer::checkSpace() const", "\n}\n");
+  EXPECT_NE(impl.find("Storage.getSpace(totalBytes, freeBytes)"), std::string::npos);
+  EXPECT_NE(impl.find("bytesToDownload()"), std::string::npos);
+  EXPECT_NE(impl.find("return Result::NO_SPACE;"), std::string::npos);
+  EXPECT_NE(impl.find("return Result::SD_ERROR;"), std::string::npos) << "unknown space never downloads";
+  const auto text = between(activity, "const char* failureText(", "\n}\n");
+  EXPECT_NE(text.find("case Result::NO_SPACE:\n      return tr(STR_HQ_FONT_ERR_SPACE);"), std::string::npos);
+  EXPECT_NE(text.find("case Result::SD_ERROR:\n      return tr(STR_HQ_FONT_ERR_SD);"), std::string::npos);
+}
+
+TEST(ZhTwHqFont, IdleTimerAndFontRegistryAreRefreshed) {
+  const auto activity = source("src/activities/settings/ZhTwHqFontActivity.cpp");
+  const auto net = between(activity, "void ZhTwHqFontActivity::startNetwork()", "\n}\n");
+  EXPECT_LT(net.find("activityManager.requestIdleTimerReset();"), net.find("WifiSelectionActivity"));
+  const auto finish = between(activity, "void ZhTwHqFontActivity::finishInstall()", "\n}\n");
+  const auto commit = finish.find("installer_.commit()");
+  const auto dirty = finish.find("sdFontSystem.markRegistryDirty();");
+  ASSERT_NE(dirty, std::string::npos);
+  EXPECT_LT(commit, dirty);
+  EXPECT_LT(finish.find("return;"), dirty) << "only after a successful commit";
+  EXPECT_EQ(finish.find("#if"), std::string::npos) << "simulator included";
+}
 
 TEST(ZhTwHqFont, OnlyANormalColdBootToHomeArmsTheAutoRun) {
   const auto main = source("src/main.cpp");

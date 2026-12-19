@@ -12,6 +12,7 @@
 #include <string>
 
 #include "MappedInputManager.h"
+#include "SdCardFontSystem.h"
 #include "SilentRestart.h"
 #include "WifiCredentialStore.h"
 #include "activities/network/WifiSelectionActivity.h"
@@ -106,7 +107,13 @@ void ZhTwHqFontActivity::runCheck() {
     return;
   }
   if (!installer_.needsNetwork()) {
-    finishInstall();
+    finishInstall();  // every file is already verified on the card: no space needed
+    return;
+  }
+  // Before any connection or write: an unattended run must not fill the card with hidden files.
+  const Result space = installer_.checkSpace();
+  if (space != Result::OK) {
+    fail(space);
     return;
   }
   if (wifiStarted_ && WiFi.status() == WL_CONNECTED) {  // Retry with the network still up
@@ -123,6 +130,9 @@ void ZhTwHqFontActivity::runCheck() {
 }
 
 void ZhTwHqFontActivity::startNetwork() {
+  // The check before this blocked the loop (hashing staged files can be long): give the Wi-Fi
+  // screens the full inactivity timeout.
+  activityManager.requestIdleTimerReset();
   setState(State::Wifi);
   wifiStarted_ = true;
   // Bluetooth page turner off first: the radio and Wi-Fi never run together. WifiSelection starts
@@ -171,6 +181,9 @@ void ZhTwHqFontActivity::finishInstall() {
     return;
   }
   needRestart_ = true;  // the family folder changed or was confirmed: rescan and reload at boot
+  // Also rescan without that restart: on the simulator ESP.restart() returns, and a stale registry
+  // would clear the new selection at the next font load.
+  sdFontSystem.markRegistryDirty();
   applied_ = zh_tw_hq_font::activateIfManaged(installer_.package());
   setState(State::Done);
   activityManager.requestIdleTimerReset();
@@ -227,6 +240,8 @@ const char* failureText(const Result r) {
       return tr(STR_HQ_FONT_ERR_VERIFY);
     case Result::OOM:
       return tr(STR_HQ_FONT_ERR_MEMORY);
+    case Result::NO_SPACE:
+      return tr(STR_HQ_FONT_ERR_SPACE);
     case Result::NETWORK:
     case Result::OK:
       break;
@@ -321,6 +336,11 @@ void ZhTwHqFontActivity::render(RenderLock&&) {
       if (failure_ == Result::CONFLICT) {
         renderer.drawCenteredText(SMALL_FONT_ID, centerY + lineHeight + metrics.verticalSpacing * 2,
                                   installer_.conflictFile());
+      } else if (failure_ == Result::NO_SPACE) {
+        char need[64];
+        snprintf(need, sizeof(need), tr(STR_HQ_FONT_SPACE_NEEDED),
+                 megabytes(installer_.bytesToDownload() + ZhTwHqFont::SPACE_RESERVE).c_str());
+        renderer.drawCenteredText(SMALL_FONT_ID, centerY + lineHeight + metrics.verticalSpacing * 2, need);
       } else if (failure_ == Result::NETWORK || failure_ == Result::CANCELLED) {
         renderer.drawCenteredText(UI_10_FONT_ID, centerY + lineHeight + metrics.verticalSpacing * 2,
                                   tr(STR_HQ_FONT_KEPT));
