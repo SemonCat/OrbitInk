@@ -46,8 +46,10 @@ class FontCacheManager {
   // Does not unload fonts or touch any SD/EPUB/Quick Resume state.
   void forceReleaseSleepOverlayCaches();
 
+  // finishStartedStyle: see SdCardFont::prewarm() (the reader's idle preload passes true).
   int prewarmCache(int fontId, const char* utf8Text, uint8_t styleMask = 0x0F,
-                   CancellationCallback isCancelled = nullptr, const void* cancellationContext = nullptr);
+                   CancellationCallback isCancelled = nullptr, const void* cancellationContext = nullptr,
+                   bool finishStartedStyle = false);
   void logStats(const char* label = "render");
   void resetStats();
 
@@ -63,7 +65,8 @@ class FontCacheManager {
    public:
     explicit PrewarmScope(FontCacheManager& manager);
     ~PrewarmScope();
-    bool endScanAndPrewarm(CancellationCallback isCancelled = nullptr, const void* cancellationContext = nullptr);
+    bool endScanAndPrewarm(CancellationCallback isCancelled = nullptr, const void* cancellationContext = nullptr,
+                           bool finishStartedStyle = false);
     void cancel();
     PrewarmScope(PrewarmScope&& other) noexcept;
     PrewarmScope& operator=(PrewarmScope&&) = delete;

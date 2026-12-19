@@ -1166,19 +1166,25 @@ void EpubReaderActivity::renderIdle(RenderLock& lock) {
   if (!CustomZhTwProfile::RENDER_TASK_PAGE_PREWARM_ENABLED || job.stage == Stage::None || job.stage == Stage::Done) {
     return;
   }
-  const auto now = static_cast<uint32_t>(millis());
-  // Snapshot before the checks: input from here on cancels the step below.
+  // Generation first, then the clock: input noted after this snapshot cancels the step below, and
+  // input noted before it is also seen by the settle check (elapsedMs() clamps an input stamped
+  // after `now` to 0 instead of wrapping to a huge, "settled" value).
   const uint32_t inputGeneration = activityManager.userInputGeneration();
+  const auto now = static_cast<uint32_t>(millis());
+  const uint32_t lastInputMs = activityManager.lastUserInputMs();
   idle_prewarm::Inputs in;
   in.stage = job.stage;
   in.samePosition = section && currentSpineIndex == job.spine && section->currentPage == job.page &&
                     SETTINGS.getReaderFontId() == job.fontId;
-  in.sectionReady = section && !section->isBuilding();
+  // Under the render lock the build is between ticks, so pageCount and its page table agree.
+  in.nextPageLaidOut = section && idle_prewarm::nextPageLaidOut(true, job.page, section->pageCount);
   in.held = idlePrewarmHeld.load(std::memory_order_relaxed);
   in.frameBuffer = renderer.hasFrameBuffer();
-  in.heapOk = ESP.getFreeHeap() > RENDER_MIN_FREE_HEAP && ESP.getMaxAllocHeap() > BACKGROUND_BUILD_MIN_MAX_ALLOC;
-  in.sinceShownMs = now - job.shownAtMs;
-  in.sinceInputMs = now - activityManager.lastUserInputMs();
+  in.heapOk = idle_prewarm::heapOk(section && section->isBuilding(), static_cast<uint32_t>(ESP.getFreeHeap()),
+                                   static_cast<uint32_t>(ESP.getMaxAllocHeap()), RENDER_MIN_FREE_HEAP,
+                                   BACKGROUND_BUILD_MIN_FREE_HEAP, BACKGROUND_BUILD_MIN_MAX_ALLOC);
+  in.sinceShownMs = idle_prewarm::elapsedMs(now, job.shownAtMs);
+  in.sinceInputMs = idle_prewarm::elapsedMs(now, lastInputMs);
   in.retries = job.retries;
   const auto decision = idle_prewarm::decide(in);
   if (decision.action == Action::Drop) {
@@ -1244,7 +1250,8 @@ bool EpubReaderActivity::runIdlePrewarmScan(const RenderLock& lock, const uint32
   {
     auto scope = fcm->createPrewarmScope();
     completed = page->render(renderer, job.fontId, 0, 0, &cancellation) &&
-                scope.endScanAndPrewarm(idlePrewarmCancelled, &cancel) && !idlePrewarmCancelled(&cancel);
+                scope.endScanAndPrewarm(idlePrewarmCancelled, &cancel, /*finishStartedStyle=*/true) &&
+                !idlePrewarmCancelled(&cancel);
     if (!completed) scope.cancel();
   }
   const auto ms = static_cast<uint32_t>(millis() - t0);

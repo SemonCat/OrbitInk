@@ -1039,7 +1039,7 @@ bool SdCardFont::glyphEntryValid(const PerStyle& s, const EpdGlyph& glyph, const
 // --- Prewarm ---
 
 int SdCardFont::prewarm(const char* utf8Text, uint8_t styleMask, bool metadataOnly, CancellationCallback isCancelled,
-                        const void* cancellationContext) {
+                        const void* cancellationContext, const bool finishStartedStyle) {
   if (!loaded_) return PREWARM_FAILED;
   styleMask = resolveStyleMask(styleMask);
   if (styleMask == 0) return 0;
@@ -1144,12 +1144,14 @@ int SdCardFont::prewarm(const char* utf8Text, uint8_t styleMask, bool metadataOn
   for (uint8_t si = 0; si < MAX_STYLES; si++) {
     if (cancellationRequested(isCancelled, cancellationContext)) return PREWARM_CANCELLED;
     if (!(styleMask & (1 << si)) || !styles_[si].present) continue;
-    int result = prewarmStyle(si, codepoints.get(), cpCount, metadataOnly, isCancelled, cancellationContext);
+    int result = prewarmStyle(si, codepoints.get(), cpCount, metadataOnly, isCancelled, cancellationContext,
+                              finishStartedStyle);
     if (result == PREWARM_ARENA_TOO_LARGE) {
       uint32_t fit = glyphArena::retryCapacity(cpCount, styles_[si].measuredBytesPerGlyph, ESP.getMaxAllocHeap());
       while (fit > 0) {
         if (cancellationRequested(isCancelled, cancellationContext)) return PREWARM_CANCELLED;
-        result = prewarmStyle(si, codepoints.get(), fit, metadataOnly, isCancelled, cancellationContext);
+        result = prewarmStyle(si, codepoints.get(), fit, metadataOnly, isCancelled, cancellationContext,
+                              finishStartedStyle);
         if (result != PREWARM_ARENA_TOO_LARGE) break;
         fit /= 2;
       }
@@ -1168,7 +1170,8 @@ int SdCardFont::prewarm(const char* utf8Text, uint8_t styleMask, bool metadataOn
 }
 
 int SdCardFont::prewarmStyle(uint8_t styleIdx, const uint32_t* codepoints, uint32_t cpCount, bool metadataOnly,
-                             CancellationCallback isCancelled, const void* cancellationContext) {
+                             CancellationCallback isCancelled, const void* cancellationContext,
+                             const bool finishStartedStyle) {
   auto& s = styles_[styleIdx];
   const uint32_t* requestedCodepoints = codepoints;
   const uint32_t requestedCpCount = cpCount;
@@ -1184,7 +1187,7 @@ int SdCardFont::prewarmStyle(uint8_t styleIdx, const uint32_t* codepoints, uint3
     freeStyleMiniData(s);
     unionSelected = false;
     return prewarmStyle(styleIdx, requestedCodepoints, requestedCpCount, requestedMetadataOnly, isCancelled,
-                        cancellationContext);
+                        cancellationContext, finishStartedStyle);
   };
 
   // Idle-prewarm hit: mini data persists across PrewarmScopes (resetStyleMiniData
@@ -1377,6 +1380,17 @@ int SdCardFont::prewarmStyle(uint8_t styleIdx, const uint32_t* codepoints, uint3
   }
   const auto reused = [&](const uint32_t mapIdx) { return isReused && isReused[mapIdx] != 0; };
 
+  // From here the arena is rebuilt in place: a cancel can only drop it (freeStyleMiniData), which
+  // also loses the previous page's reusable glyphs and capacity. finishStartedStyle callers get
+  // one last check here, before anything is touched, and then finish this style coherently.
+  if (finishStartedStyle && cancellationRequested(isCancelled, cancellationContext)) {
+    delete[] mappings;
+    return PREWARM_CANCELLED;
+  }
+  const auto cancelInStyle = [&] {
+    return !finishStartedStyle && cancellationRequested(isCancelled, cancellationContext);
+  };
+
   // Build mini intervals from sorted codepoints. Reset counts and fall back to the
   // stub until the rebuild completes, but KEEP the existing buffers (keep-if-fits
   // reuse) — the free-and-realloc-per-page pattern here was a primary fragmenter.
@@ -1448,7 +1462,7 @@ int SdCardFont::prewarmStyle(uint8_t styleIdx, const uint32_t* codepoints, uint3
   // containing that codepoint beyond page width).
   int32_t lastReadIndex = INT32_MIN;
   for (uint32_t i = 0; i < validCount; i++) {
-    if ((i & 0x0Fu) == 0 && cancellationRequested(isCancelled, cancellationContext)) {
+    if ((i & 0x0Fu) == 0 && cancelInStyle()) {
       delete[] readOrder;
       delete[] mappings;
       freeStyleMiniData(s);
@@ -1499,7 +1513,7 @@ int SdCardFont::prewarmStyle(uint8_t styleIdx, const uint32_t* codepoints, uint3
   if (!metadataOnly) {
     // Compute total bitmap size
     for (uint32_t i = 0; i < validCount; i++) {
-      if ((i & 0x0Fu) == 0 && cancellationRequested(isCancelled, cancellationContext)) {
+      if ((i & 0x0Fu) == 0 && cancelInStyle()) {
         delete[] readOrder;
         delete[] mappings;
         freeStyleMiniData(s);
@@ -1557,7 +1571,7 @@ int SdCardFont::prewarmStyle(uint8_t styleIdx, const uint32_t* codepoints, uint3
       // still in file order here, so sequential records share one seek as in the metadata loop.
       int32_t lastReread = INT32_MIN;
       for (uint32_t i = 0; i < validCount; ++i) {
-        if ((i & 0x0Fu) == 0 && cancellationRequested(isCancelled, cancellationContext)) {
+        if ((i & 0x0Fu) == 0 && cancelInStyle()) {
           delete[] readOrder;
           delete[] mappings;
           freeStyleMiniData(s);
@@ -1613,7 +1627,7 @@ int SdCardFont::prewarmStyle(uint8_t styleIdx, const uint32_t* codepoints, uint3
     uint32_t miniBitmapOffset = reusedBytes;  // reused bitmaps are already packed in front
     uint32_t lastBitmapEnd = UINT32_MAX;
     for (uint32_t i = 0; i < bitmapReadCount; i++) {
-      if ((i & 0x0Fu) == 0 && cancellationRequested(isCancelled, cancellationContext)) {
+      if ((i & 0x0Fu) == 0 && cancelInStyle()) {
         delete[] readOrder;
         delete[] mappings;
         freeStyleMiniData(s);
@@ -1671,7 +1685,7 @@ int SdCardFont::prewarmStyle(uint8_t styleIdx, const uint32_t* codepoints, uint3
   // advanceX and the mini kern would be thrown away before rendering.
   bool kernLigOk = false;
   if (!metadataOnly) {
-    if (cancellationRequested(isCancelled, cancellationContext)) {
+    if (cancelInStyle()) {
       freeStyleMiniData(s);
       return PREWARM_CANCELLED;
     }

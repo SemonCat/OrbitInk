@@ -100,14 +100,25 @@ panel waveform:
    (`EpubReaderActivity::renderIdle()`, `IdlePrewarmPolicy.h`). About 400 ms
    after a page is shown and after the last input, same chapter only, it scans
    the next page (scan mode draws nothing) and loads its `.cpfont` glyphs from
-   SD under the render lock, so the turn's own prewarm finds them resident. On
-   the X4C a TTF/OTF reader face such as `KaiVector` is also rasterized ahead,
-   15 ms per slice with the lock released between slices, because the scan
-   alone never runs FreeType. The main loop keeps polling: any button, touch,
-   tilt or page-turner edge, and any render request, stops the step at its next
-   check, and the input is queued or handled as usual. Queued or automatic
-   turns, a building section, a lent framebuffer or a short heap postpone it
-   (bounded retries); it never draws, saves progress or changes settings. There
+   SD under the render lock, so the turn's own prewarm finds them resident. A
+   chapter that is still being laid out is preloaded too, as soon as its next
+   page exists (the build runs a few pages ahead); while it builds, the preload
+   keeps the build's own heap floor. On the X4C a TTF/OTF reader face such as
+   `KaiVector` is also rasterized ahead, 15 ms per slice with the lock released
+   between slices, because the scan alone never runs FreeType. The main loop
+   keeps polling: any button, touch, tilt or page-turner edge, and any render
+   request, stops the step at its next check, and the input is queued or
+   handled as usual. Granularity: the scan and the SD prewarm check every 16
+   codepoints, a vector slice after every word. One exception keeps the glyph
+   cache useful: once a font style's glyph arena is being rebuilt in place for
+   the next page, that style finishes (at most 512 glyph records and bitmaps,
+   plus its kern tables) before the step stops, because stopping there would
+   free the arena and the page-to-page reuse with it. The page render itself
+   keeps immediate cancellation. While turns are queued, the X3 stays out of its
+   50 ms reader-idle poll, so a queued turn is applied within one 10 ms loop
+   pass after the lock frees. Queued or automatic turns, a next page not yet
+   laid out, a lent framebuffer or a short heap postpone it (bounded retries);
+   it never draws, saves progress or changes settings. There
    is no setting. The pinned simulator's task shim ignores notification
    timeouts, so the host build waits through the owned
    `sim/CrossFadeSimHal/SimTaskNotify.h` adapter and runs the preload too.

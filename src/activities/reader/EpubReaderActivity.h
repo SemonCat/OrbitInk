@@ -471,7 +471,10 @@ class EpubReaderActivity final : public Activity {
     RenderLock lock(true);
     return flushPendingProgress();
   }
-  bool allowReaderIdlePowerSaving() const override { return true; }
+  // Not while turns are queued: the X3 reader-idle path would drop to low power and poll every
+  // 50 ms, so a turn queued behind the render lock (a render or the idle preload) waited for that
+  // poll. The normal 10 ms loop delay applies instead until the queue drains; nothing spins.
+  bool allowReaderIdlePowerSaving() const override { return pendingManualTurn == 0; }
   bool isQuickResumeEligibleBaseView() const override {
     return footnoteDepth == 0 && !showBookmarkMessage && !showDictionaryMessage && !showKoSyncSuccess &&
            !buildPopupPending;

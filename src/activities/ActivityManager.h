@@ -247,7 +247,7 @@ class ActivityManager {
   void scheduleIdleWork(uint32_t delayMs);
   // Main loop: this pass saw user input. Idle work started before it stops at its next check.
   void noteUserInput();
-  uint32_t userInputGeneration() const { return userInputCount.load(std::memory_order_relaxed); }
+  uint32_t userInputGeneration() const { return userInputCount.load(std::memory_order_acquire); }
   uint32_t lastUserInputMs() const { return lastUserInputAtMs.load(std::memory_order_relaxed); }
 };
 

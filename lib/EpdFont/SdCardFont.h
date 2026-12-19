@@ -46,8 +46,14 @@ class SdCardFont {
   // Default 0x0F = all present styles.
   // When metadataOnly=true, only glyph metrics are loaded (no bitmap data).
   // Returns number of glyphs that couldn't be loaded (0 on full success).
+  // Cancellation is polled every 16 codepoints/glyphs. By default (the page render) a style whose
+  // in-place arena rebuild has begun is dropped when cancelled. finishStartedStyle (the reader's
+  // idle preload): cancellation is honoured only before a style's rebuild begins and between
+  // styles; a started style finishes (at most MAX_PAGE_GLYPHS records and bitmaps, plus its kern
+  // tables), so the reusable arena is never freed by a cancel and holds a complete page.
   int prewarm(const char* utf8Text, uint8_t styleMask = 0x0F, bool metadataOnly = false,
-              CancellationCallback isCancelled = nullptr, const void* cancellationContext = nullptr);
+              CancellationCallback isCancelled = nullptr, const void* cancellationContext = nullptr,
+              bool finishStartedStyle = false);
 
   // Build a compact advance-only table for layout measurement.
   // Extracts ALL unique codepoints from words (no MAX_PAGE_GLYPHS cap),
@@ -357,7 +363,7 @@ class SdCardFont {
   int buildAdvanceTableRange(Iter begin, Iter end, bool includeSpace, bool includeHyphen, uint8_t styleMask,
                              const char* extraText = nullptr);
   int prewarmStyle(uint8_t styleIdx, const uint32_t* codepoints, uint32_t cpCount, bool metadataOnly,
-                   CancellationCallback isCancelled, const void* cancellationContext);
+                   CancellationCallback isCancelled, const void* cancellationContext, bool finishStartedStyle);
 
   // Global helpers
   void freeAll();

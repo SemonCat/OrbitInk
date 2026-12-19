@@ -32,7 +32,7 @@ Inputs ready(const Stage stage = Stage::Scan) {
   Inputs in;
   in.stage = stage;
   in.samePosition = true;
-  in.sectionReady = true;
+  in.nextPageLaidOut = true;
   in.frameBuffer = true;
   in.heapOk = true;
   in.sinceShownMs = SETTLE_MS;
@@ -75,7 +75,7 @@ TEST(IdlePrewarmPolicy, RunsOnlyOnceThePageAndTheLastInputHaveSettled) {
 TEST(IdlePrewarmPolicy, BusyOrShortHeapWaitsABoundedNumberOfTimes) {
   for (int which = 0; which < 4; ++which) {
     auto in = ready();
-    if (which == 0) in.sectionReady = false;
+    if (which == 0) in.nextPageLaidOut = false;
     if (which == 1) in.held = true;
     if (which == 2) in.frameBuffer = false;
     if (which == 3) in.heapOk = false;
@@ -173,7 +173,8 @@ TEST(IdlePrewarmWiring, IdleStepsAreCancellableAndChangeNothingVisibleOrPersiste
   // Scan: the same scope the page render uses, cancelled by input or a render request.
   const auto scan = between(kReader, "bool EpubReaderActivity::runIdlePrewarmScan(", "\n}\n");
   EXPECT_NE(scan.find("auto scope = fcm->createPrewarmScope();"), std::string::npos);
-  EXPECT_NE(scan.find("scope.endScanAndPrewarm(idlePrewarmCancelled, &cancel)"), std::string::npos);
+  EXPECT_NE(scan.find("scope.endScanAndPrewarm(idlePrewarmCancelled, &cancel, /*finishStartedStyle=*/true)"),
+            std::string::npos);
   EXPECT_NE(scan.find("if (!completed) scope.cancel();"), std::string::npos);
   const auto cancel = between(kReader, "bool idlePrewarmCancelled(const void* context)", "\n}\n");
   EXPECT_NE(cancel.find("cancel->lock->isStale()"), std::string::npos);
@@ -233,4 +234,94 @@ TEST(SimulatorWakeReason, TheFirstWakeCauseServesEveryCallInTheProcess) {
   EXPECT_LT(setup.find("if (gpio.getWakeupReason() == HalGPIO::WakeupReason::Timer)"),
             setup.find("const auto wakeupReason = gpio.getWakeupReason();"))
       << "the early timer check runs first; the wake switch must still see the same cause";
+}
+
+TEST(IdlePrewarmPolicy, ABuildingChapterPreloadsEveryPageAlreadyLaidOut) {
+  // The build runs a few pages ahead of the reader: page 3 of a chapter laid out to 5 pages has its
+  // next page ready, so the preload runs instead of waiting for the whole chapter.
+  EXPECT_TRUE(nextPageLaidOut(true, 3, 5));
+  EXPECT_TRUE(nextPageLaidOut(true, 0, 2));
+  EXPECT_FALSE(nextPageLaidOut(true, 4, 5)) << "next page not laid out yet";
+  EXPECT_FALSE(nextPageLaidOut(true, 5, 5));
+  EXPECT_FALSE(nextPageLaidOut(true, -1, 5)) << "invalid position";
+  EXPECT_FALSE(nextPageLaidOut(false, 0, 5));
+  auto building = ready();
+  building.nextPageLaidOut = nextPageLaidOut(true, 3, 5);
+  EXPECT_EQ(decide(building).action, Action::Run);
+  auto notYet = ready();
+  notYet.nextPageLaidOut = nextPageLaidOut(true, 4, 5);
+  EXPECT_EQ(decide(notYet).action, Action::Wait);
+  EXPECT_TRUE(decide(notYet).countsRetry);
+}
+
+TEST(IdlePrewarmPolicy, ABuildKeepsItsOwnHeapFloor) {
+  constexpr uint32_t render = 24 * 1024, build = 32 * 1024, block = 16 * 1024;
+  EXPECT_TRUE(heapOk(false, 28 * 1024, 20 * 1024, render, build, block));
+  EXPECT_FALSE(heapOk(true, 28 * 1024, 20 * 1024, render, build, block)) << "the build needs it";
+  EXPECT_TRUE(heapOk(true, 40 * 1024, 20 * 1024, render, build, block));
+  EXPECT_FALSE(heapOk(false, 40 * 1024, 12 * 1024, render, build, block)) << "fragmented heap";
+}
+
+TEST(IdlePrewarmPolicy, InputStampedAfterTheClockSampleCountsAsJustNow) {
+  EXPECT_EQ(elapsedMs(1000, 600), 400u);
+  EXPECT_EQ(elapsedMs(1000, 1000), 0u);
+  EXPECT_EQ(elapsedMs(1000, 1003), 0u) << "concurrent input must not read as ~49 days ago";
+  EXPECT_EQ(elapsedMs(5, 0xFFFFFFF0u), 21u) << "millis() wrap";
+  auto concurrent = ready();
+  concurrent.sinceInputMs = elapsedMs(1000, 1003);
+  EXPECT_EQ(decide(concurrent).action, Action::Wait);
+  EXPECT_EQ(decide(concurrent).delayMs, SETTLE_MS);
+}
+
+TEST(IdlePrewarmWiring, BuildingChaptersAndRaceFreeSettleChecksAreWiredIn) {
+  const auto idle = between(kReader, "void EpubReaderActivity::renderIdle(RenderLock& lock)",
+                            "\n// Caller holds the render lock and has a section.");
+  ASSERT_FALSE(idle.empty());
+  EXPECT_NE(idle.find("idle_prewarm::nextPageLaidOut(true, job.page, section->pageCount)"), std::string::npos);
+  EXPECT_EQ(idle.find("!section->isBuilding();"), std::string::npos) << "a building chapter is not rejected";
+  EXPECT_NE(idle.find("idle_prewarm::heapOk(section && section->isBuilding(),"), std::string::npos);
+  EXPECT_NE(idle.find("BACKGROUND_BUILD_MIN_FREE_HEAP"), std::string::npos);
+  // Generation before the clock, and no raw unsigned subtraction of the input time.
+  const auto gen = idle.find("const uint32_t inputGeneration = activityManager.userInputGeneration();");
+  const auto now = idle.find("const auto now = static_cast<uint32_t>(millis());");
+  const auto last = idle.find("const uint32_t lastInputMs = activityManager.lastUserInputMs();");
+  ASSERT_NE(gen, std::string::npos);
+  EXPECT_LT(gen, now);
+  EXPECT_LT(now, last);
+  EXPECT_NE(idle.find("in.sinceInputMs = idle_prewarm::elapsedMs(now, lastInputMs);"), std::string::npos);
+  EXPECT_EQ(idle.find("now - activityManager.lastUserInputMs()"), std::string::npos);
+  EXPECT_NE(kManager.find("userInputCount.fetch_add(1, std::memory_order_release);"), std::string::npos);
+  const auto header = source("src/activities/ActivityManager.h");
+  EXPECT_NE(header.find("userInputCount.load(std::memory_order_acquire)"), std::string::npos);
+  // The idle scan keeps a started style's rebuild; the page render keeps immediate cancellation.
+  const auto scan = between(kReader, "bool EpubReaderActivity::runIdlePrewarmScan(", "\n}\n");
+  EXPECT_NE(scan.find("scope.endScanAndPrewarm(idlePrewarmCancelled, &cancel, /*finishStartedStyle=*/true)"),
+            std::string::npos);
+  EXPECT_NE(kReader.find("if (!scope.endScanAndPrewarm(renderWasSuperseded, &lock) || lock.isStale()) return;"),
+            std::string::npos);
+  // Section::loadPage serves a still-building chapter's laid-out pages: the build's own table first
+  // (the shared write cursor is restored), then a partial or finalized file; nothing past pageCount.
+  const auto section = source("lib/Epub/Epub/Section.cpp");
+  const auto load = between(section, "std::unique_ptr<Page> Section::loadPage(const int page) {", "\n}\n");
+  EXPECT_NE(load.find("if (build_ && page < static_cast<int>(build_->lut.size())) {\n    return loadPageDuringBuild(page);"),
+            std::string::npos);
+  EXPECT_NE(load.find("const int onDisk = partial_ ? partialPageCount_ : (build_ ? 0 : pageCount);"), std::string::npos);
+  const auto during = between(section, "std::unique_ptr<Page> Section::loadPageDuringBuild(const int page) {", "\n}\n");
+  EXPECT_NE(during.find("const uint32_t writePos = file.position();"), std::string::npos);
+  EXPECT_NE(during.find("file.seek(writePos);"), std::string::npos);
+  // The build tick, like the render task, holds the render lock while it changes the section.
+  const auto loop = between(kReader, "void EpubReaderActivity::loop()", "\nbool EpubReaderActivity::isAtEndOfBook()");
+  const auto tick = loop.find("section->buildSomeMore(BACKGROUND_BUILD_PAGES_PER_TICK, BACKGROUND_BUILD_BUDGET_MS)");
+  ASSERT_NE(tick, std::string::npos);
+  EXPECT_LT(loop.rfind("RenderLock lock;", tick), tick);
+}
+
+TEST(IdlePrewarmWiring, AQueuedTurnKeepsTheX3ReaderOutOfItsSlowIdlePoll) {
+  const auto header = source("src/activities/reader/EpubReaderActivity.h");
+  EXPECT_NE(header.find("bool allowReaderIdlePowerSaving() const override { return pendingManualTurn == 0; }"),
+            std::string::npos);
+  // skipLoopDelay() (a yield spin) is untouched: only the build window drives it.
+  EXPECT_NE(header.find("bool skipLoopDelay() override { return section && !buildHeapPaused && hasBuildWorkInWindow(); }"),
+            std::string::npos);
+  EXPECT_NE(kManager.find("currentActivity->allowReaderIdlePowerSaving() &&"), std::string::npos);
 }

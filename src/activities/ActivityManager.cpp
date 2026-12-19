@@ -86,8 +86,9 @@ void ActivityManager::scheduleIdleWork(const uint32_t delayMs) {
 }
 
 void ActivityManager::noteUserInput() {
+  // Time, then count (release): a reader that sees the new count also sees this time.
   lastUserInputAtMs.store(static_cast<uint32_t>(millis()), std::memory_order_relaxed);
-  userInputCount.fetch_add(1, std::memory_order_relaxed);
+  userInputCount.fetch_add(1, std::memory_order_release);
 }
 
 void ActivityManager::runIdleWork() {
