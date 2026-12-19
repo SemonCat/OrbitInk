@@ -24,6 +24,13 @@ class HalDisplay {
   // counter; otherwise the first two paints get promoted to FULL
   // (~770ms each on X3).
   void begin(bool seamless = false);
+  // Wake straight into a page while the panel still holds a different image (the reader after a
+  // Cover sleep, no splash). The first paint must clear the glass, and only the first. X3: like
+  // begin(true) plus one forced clean sync -- a full sync from a white baseline and one settle pass,
+  // what every clean reader refresh requests -- instead of begin(false)'s two promoted FULL paints,
+  // the second of which would land on the first page turn. Other panels: begin(false), whose
+  // drivers already make the first paint after begin a clean one.
+  void beginForDirectWake();
 
   // Display dimensions
   static constexpr uint16_t DISPLAY_WIDTH = EInkDisplay::DISPLAY_WIDTH;

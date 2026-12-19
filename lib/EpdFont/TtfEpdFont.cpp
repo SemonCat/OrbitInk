@@ -52,6 +52,10 @@ namespace vector_fonts {
 bool vectorFontsUsable() {
   return psramSuffices(heap_caps_get_total_size(MALLOC_CAP_SPIRAM), heap_caps_get_largest_free_block(MALLOC_CAP_SPIRAM));
 }
+
+// Font access is already serialized by its callers (render lock); a plain counter, trace use only.
+static uint32_t glyphRasterizations = 0;
+uint32_t rasterizedGlyphs() { return glyphRasterizations; }
 }  // namespace vector_fonts
 
 void TtfEpdFont::setStreamSource(const freeink::font::FtFont::ReadFn read, void* ctx, const unsigned long fileSize) {
@@ -200,6 +204,7 @@ const EpdGlyph* TtfEpdFont::faultGlyph(Face& f, const uint32_t cp) {
   freeink::font::FtFont::GlyphMetrics gm;
   const bool haveMetrics = f.ft.metricsGlyph26_6(gid, size26_6_, gm);
   const freeink::font::GlyphBitmap* g = f.ft.rasterizeGlyph26_6(gid, size26_6_);
+  ++vector_fonts::glyphRasterizations;
   uint32_t px = (g && g->pixels && g->width <= 255 && g->height <= 255)
                     ? static_cast<uint32_t>(g->width) * g->height
                     : 0;

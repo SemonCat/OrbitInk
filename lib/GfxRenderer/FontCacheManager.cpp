@@ -55,11 +55,12 @@ void FontCacheManager::forceReleaseSleepOverlayCaches() {
 }
 
 int FontCacheManager::prewarmCache(int fontId, const char* utf8Text, uint8_t styleMask,
-                                   CancellationCallback isCancelled, const void* cancellationContext) {
+                                   CancellationCallback isCancelled, const void* cancellationContext,
+                                   const bool finishStartedStyle) {
   // SD card font prewarm path: prewarm all requested styles in one call
   auto it = sdCardFonts_.find(fontId);
   if (it != sdCardFonts_.end()) {
-    int missed = it->second->prewarm(utf8Text, styleMask, false, isCancelled, cancellationContext);
+    int missed = it->second->prewarm(utf8Text, styleMask, false, isCancelled, cancellationContext, finishStartedStyle);
     if (missed > 0) {
       LOG_DBG("FCM", "prewarmCache(SD): %d glyph(s) not found (styleMask=0x%02X)", missed, styleMask);
     }
@@ -161,7 +162,8 @@ FontCacheManager::PrewarmScope::PrewarmScope(FontCacheManager& manager) : manage
 }
 
 bool FontCacheManager::PrewarmScope::endScanAndPrewarm(CancellationCallback isCancelled,
-                                                       const void* cancellationContext) {
+                                                       const void* cancellationContext,
+                                                       const bool finishStartedStyle) {
   if (!active_) return false;
   manager_->scanMode_ = ScanMode::None;
 
@@ -176,8 +178,8 @@ bool FontCacheManager::PrewarmScope::endScanAndPrewarm(CancellationCallback isCa
     }
     if (styleMask == 0) styleMask = 1;  // default to regular
 
-    const int result =
-        manager_->prewarmCache(slot.fontId, slot.text.c_str(), styleMask, isCancelled, cancellationContext);
+    const int result = manager_->prewarmCache(slot.fontId, slot.text.c_str(), styleMask, isCancelled,
+                                              cancellationContext, finishStartedStyle);
     if (result == SdCardFont::PREWARM_CANCELLED) {
       cancelled = true;
       break;

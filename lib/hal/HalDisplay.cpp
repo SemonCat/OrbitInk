@@ -39,6 +39,15 @@ void HalDisplay::begin(bool seamless) {
   }
 }
 
+void HalDisplay::beginForDirectWake() {
+  if (!gpio.deviceIsX3()) {
+    begin(false);
+    return;
+  }
+  begin(true);
+  einkDisplay.requestResync(1);
+}
+
 void HalDisplay::clearScreen(uint8_t color) const { einkDisplay.clearScreen(color); }
 
 void HalDisplay::drawImage(const uint8_t* imageData, uint16_t x, uint16_t y, uint16_t w, uint16_t h,

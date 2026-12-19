@@ -36,7 +36,22 @@
 #include "util/ProgressSyncNetwork.h"
 #include "util/ProgressSyncDeferred.h"
 
+#ifdef SIMULATOR
+#include <SimTaskNotify.h>
+#endif
+
 static portMUX_TYPE activityManagerSpinlock = portMUX_INITIALIZER_UNLOCKED;
+
+// The render task's wait for a render request, at most `ticks` (portMAX_DELAY: no idle work).
+// Returns 0 on a timeout without one. The simulator's shim ignores timeouts, so the host uses the
+// owned timed adapter (sim/CrossFadeSimHal/SimTaskNotify.h); devices use native FreeRTOS.
+static uint32_t waitForRenderRequest(const uint32_t ticks) {
+#ifdef SIMULATOR
+  return crossfadeSimTaskNotifyTake(ticks);
+#else
+  return ulTaskNotifyTake(pdTRUE, ticks);
+#endif
+}
 
 void ActivityManager::begin() {
 #if defined(configNUM_CORES) && configNUM_CORES > 1
@@ -59,9 +74,44 @@ void ActivityManager::renderTaskTrampoline(void* param) {
   self->renderTaskLoop();
 }
 
+uint32_t ActivityManager::idleWorkWaitTicks() const {
+  if (!idleWorkArmed.load(std::memory_order_acquire)) return portMAX_DELAY;
+  const auto remaining = static_cast<int32_t>(idleWorkDueMs.load(std::memory_order_relaxed) - millis());
+  return remaining <= 0 ? 0 : pdMS_TO_TICKS(static_cast<uint32_t>(remaining));
+}
+
+void ActivityManager::scheduleIdleWork(const uint32_t delayMs) {
+  idleWorkDueMs.store(static_cast<uint32_t>(millis()) + delayMs, std::memory_order_relaxed);
+  idleWorkArmed.store(true, std::memory_order_release);
+}
+
+void ActivityManager::noteUserInput() {
+  // Time, then count (release): a reader that sees the new count also sees this time.
+  lastUserInputAtMs.store(static_cast<uint32_t>(millis()), std::memory_order_relaxed);
+  userInputCount.fetch_add(1, std::memory_order_release);
+}
+
+void ActivityManager::runIdleWork() {
+  if (!idleWorkArmed.exchange(false)) return;  // disarmed by an activity change meanwhile
+  // Never wait for the lock: the main loop holding it is doing real work (a turn, a build step, a
+  // progress write). Try again shortly; a render it requests re-arms the activity anyway.
+  RenderLock lock(/*wait=*/false, /*trackRenderGeneration=*/true);
+  if (!lock.locked()) {
+    constexpr uint32_t IDLE_LOCK_RETRY_MS = 50;
+    scheduleIdleWork(IDLE_LOCK_RETRY_MS);
+    return;
+  }
+  // Same lifetime rule as render(): currentActivity is replaced only under the render lock.
+  if (currentActivity) currentActivity->renderIdle(lock);
+}
+
 void ActivityManager::renderTaskLoop() {
   while (true) {
-    ulTaskNotifyTake(pdTRUE, portMAX_DELAY);
+    // A timeout (0) with no notification is the idle slot; any notification is a render request.
+    if (waitForRenderRequest(idleWorkWaitTicks()) == 0) {
+      runIdleWork();
+      continue;
+    }
     // Acquire the lock before reading currentActivity to avoid a TOCTOU race
     // where the main task deletes the activity between the null-check and render().
     RenderLock lock(true, true);
@@ -189,6 +239,7 @@ void ActivityManager::loop() {
         }
       } else if (pendingAction == PendingAction::Push) {
         // Move current activity to stack
+        idleWorkArmed.store(false, std::memory_order_release);
         stackActivities.push_back(std::move(currentActivity));
         LOG_DBG("ACT", "Pushed to activity stack, new size = %zu", stackActivities.size());
       }
@@ -235,6 +286,7 @@ void ActivityManager::loop() {
 
 void ActivityManager::exitActivity(const RenderLock& lock) {
   // Note: lock must be held by the caller
+  idleWorkArmed.store(false, std::memory_order_release);  // the outgoing activity's idle work dies with it
   if (currentActivity) {
     currentActivity->onExit();
     currentActivity.reset();
@@ -430,6 +482,7 @@ bool ActivityManager::persistForPowerLoss() {
   // A critical sleep saves no frame: boot with the splash, never Quick Resume.
   APP_STATE.showBootScreen = true;
   APP_STATE.quickResumeSkipRenderEligible = false;
+  APP_STATE.directReaderWake = false;
   return APP_STATE.saveToFile() && persisted;
 }
 

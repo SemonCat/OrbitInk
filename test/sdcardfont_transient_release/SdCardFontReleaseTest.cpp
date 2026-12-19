@@ -1532,3 +1532,110 @@ TEST(SdCardFontSharedTables, AFullRegistryKeepsNewTablesPrivateAndCorrect) {
   }
   fonts.clear();
 }
+
+// --- Idle preload cancellation (finishStartedStyle): input must never throw the reusable arena
+// away. A style whose in-place rebuild has begun finishes; cancellation is honoured before it. ---
+
+TEST(SdCardFontIdleCancel, AStartedStyleFinishesAndKeepsPageReuse) {
+  MixedPageFixture fx;
+  SdCardFont font;
+  ASSERT_TRUE(font.load(TEST_PATH));
+  ASSERT_EQ(font.prewarm(utf8Of(fx.pageA).c_str(), 1, false), 0);
+  font.clearCache();
+  font.resetStats();
+  HalStorage::resetReadCount();
+  // The same cancel point as CancellationAfterThePackLeavesNextPrewarmsExact: inside the bitmap
+  // loop, after the pack. Here the style completes (every read B needs, and only those); the
+  // cancel is then reported at the next style boundary.
+  const size_t metadataReads = 30;
+  EXPECT_EQ(font.prewarm(utf8Of(fx.pageB).c_str(), 1, false, &cancelOnceReadsExceed, &metadataReads,
+                         /*finishStartedStyle=*/true),
+            SdCardFont::PREWARM_CANCELLED);
+  EXPECT_EQ(HalStorage::readCount(), fx.reuseReads);
+  EXPECT_EQ(font.getStats().reusedGlyphs, fx.sharedGlyphs) << "the previous page's glyphs were reused";
+  expectBitmapsMatchFile(font, fx.file, fx.sortedAll, fx.pageB);
+
+  // The turn to B is then served from the arena with no SD reads...
+  font.clearCache();
+  font.resetStats();
+  HalStorage::resetReadCount();
+  ASSERT_EQ(font.prewarm(utf8Of(fx.pageB).c_str(), 1, false), 0);
+  EXPECT_EQ(HalStorage::readCount(), 0u);
+  expectBitmapsMatchFile(font, fx.file, fx.sortedAll, fx.pageB);
+  // ...and going back still reuses the shared glyphs.
+  font.clearCache();
+  font.resetStats();
+  ASSERT_EQ(font.prewarm(utf8Of(fx.pageA).c_str(), 1, false), 0);
+  EXPECT_EQ(font.getStats().reusedGlyphs, fx.sharedGlyphs);
+  expectBitmapsMatchFile(font, fx.file, fx.sortedAll, fx.pageA);
+}
+
+TEST(SdCardFontIdleCancel, ThePageRenderStillCancelsImmediatelyAndLosesTheArena) {
+  // Contrast, default mode (unchanged): the same cancel drops the half-rebuilt arena, so the next
+  // page cannot reuse anything.
+  MixedPageFixture fx;
+  SdCardFont font;
+  ASSERT_TRUE(font.load(TEST_PATH));
+  ASSERT_EQ(font.prewarm(utf8Of(fx.pageA).c_str(), 1, false), 0);
+  font.clearCache();
+  HalStorage::resetReadCount();
+  const size_t metadataReads = 30;
+  ASSERT_EQ(font.prewarm(utf8Of(fx.pageB).c_str(), 1, false, &cancelOnceReadsExceed, &metadataReads),
+            SdCardFont::PREWARM_CANCELLED);
+  EXPECT_LT(HalStorage::readCount(), fx.reuseReads);
+  font.clearCache();
+  font.resetStats();
+  ASSERT_EQ(font.prewarm(utf8Of(fx.pageA).c_str(), 1, false), 0);
+  EXPECT_EQ(font.getStats().reusedGlyphs, 0u);
+}
+
+TEST(SdCardFontIdleCancel, InputBeforeTheRebuildStopsWithoutTouchingTheArena) {
+  MixedPageFixture fx;
+  SdCardFont font;
+  ASSERT_TRUE(font.load(TEST_PATH));
+  ASSERT_EQ(font.prewarm(utf8Of(fx.pageA).c_str(), 1, false), 0);
+  font.clearCache();
+  HalStorage::resetReadCount();
+  // Cancel from the first poll: nothing read, nothing rebuilt.
+  const size_t noReads = 0;
+  const auto always = [](const void*) { return true; };
+  EXPECT_EQ(font.prewarm(utf8Of(fx.pageB).c_str(), 1, false, always, &noReads, /*finishStartedStyle=*/true),
+            SdCardFont::PREWARM_CANCELLED);
+  EXPECT_EQ(HalStorage::readCount(), 0u);
+  // Page A (still on screen) is intact: a re-render reads nothing.
+  font.clearCache();
+  ASSERT_EQ(font.prewarm(utf8Of(fx.pageA).c_str(), 1, false), 0);
+  EXPECT_EQ(HalStorage::readCount(), 0u);
+  expectBitmapsMatchFile(font, fx.file, fx.sortedAll, fx.pageA);
+}
+
+TEST(SdCardFontIdleCancel, TheIdleScopeCancelKeepsTheFinishedStyleForTheNextRender) {
+  // renderIdle()'s sequence through the real FontCacheManager: scan, prewarm with
+  // finishStartedStyle, input arrives, scope.cancel(); then the page turn's own scope.
+  MixedPageFixture fx;
+  SdCardFont font;
+  ASSERT_TRUE(font.load(TEST_PATH));
+  std::map<int, EpdFontFamily> fontMap;
+  std::map<int, SdCardFont*> sdFonts{{7, &font}};
+  FontCacheManager fcm(fontMap, sdFonts);
+  ASSERT_EQ(font.prewarm(utf8Of(fx.pageA).c_str(), 1, false), 0);  // page A shown
+  const size_t metadataReads = 30;
+  {
+    auto scope = fcm.createPrewarmScope();
+    fcm.recordText(utf8Of(fx.pageB).c_str(), 7, EpdFontFamily::REGULAR);
+    HalStorage::resetReadCount();
+    const bool completed = scope.endScanAndPrewarm(&cancelOnceReadsExceed, &metadataReads, true) &&
+                           !cancelOnceReadsExceed(&metadataReads);
+    EXPECT_FALSE(completed) << "input arrived during the step";
+    EXPECT_EQ(HalStorage::readCount(), fx.reuseReads) << "the started style still finished";
+    scope.cancel();
+  }
+  {
+    auto scope = fcm.createPrewarmScope();
+    fcm.recordText(utf8Of(fx.pageB).c_str(), 7, EpdFontFamily::REGULAR);
+    HalStorage::resetReadCount();
+    ASSERT_TRUE(scope.endScanAndPrewarm());
+    EXPECT_EQ(HalStorage::readCount(), 0u) << "the turn to B reads nothing";
+  }
+  expectBitmapsMatchFile(font, fx.file, fx.sortedAll, fx.pageB);
+}

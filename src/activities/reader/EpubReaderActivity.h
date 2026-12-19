@@ -7,6 +7,7 @@
 #include <Epub/FootnoteEntry.h>
 #include <Epub/Section.h>
 
+#include <atomic>
 #include <optional>
 
 #include "BookReadingStats.h"
@@ -15,6 +16,7 @@
 #include "EndOfBookOptions.h"
 #include "EpubReaderMenuActivity.h"
 #include "GlobalReadingStats.h"
+#include "IdlePrewarmPolicy.h"
 #include "PageDwellTracker.h"
 #include "ProgressDebounce.h"
 #include "ProgressMapper.h"
@@ -361,7 +363,8 @@ class EpubReaderActivity final : public Activity {
   // X4C vector (TTF/OTF) reader fonts: rasterize the next page's glyphs into the font's PSRAM cache
   // while the reader is idle, a few milliseconds per loop, so the next turn draws without FreeType
   // work (after CrossPoint 2.1.0's idle-prewarmed TTF glyphs). Not the scan-mode prewarm above,
-  // which the zh-TW builds keep off because it blocks input for a whole page.
+  // which the zh-TW builds keep off because it blocks input for a whole page. Main-loop variant for
+  // builds without the render-task preload below; the zh-TW builds rasterize in renderIdle().
   void vectorGlyphPrefetchTick();
   int vectorPrefetchSpine = -1;
   int vectorPrefetchPage = -1;
@@ -369,6 +372,53 @@ class EpubReaderActivity final : public Activity {
   size_t vectorPrefetchElement = 0;
   uint16_t vectorPrefetchWord = 0;
   bool vectorPrefetchDone = false;
+
+  // Render-task idle preload of the likely next page (IdlePrewarmPolicy.h), used where the
+  // main-loop paths above are off (the zh-TW builds): renderIdle() runs it on the render task under
+  // the render lock, so the main loop keeps polling buttons. Render task only: armed by render()
+  // once a page is shown, advanced by renderIdle(), reset by the next render. It never draws and
+  // writes no settings, progress or other persisted state.
+  struct IdlePrewarmJob {
+    idle_prewarm::Stage stage = idle_prewarm::Stage::None;
+    int spine = -1;
+    int page = -1;
+    int fontId = 0;
+    uint32_t shownAtMs = 0;
+    uint8_t retries = 0;
+    // Vector stage: the next page and the position reached in it.
+    std::shared_ptr<Page> nextPage;
+    size_t element = 0;
+    uint16_t word = 0;
+    uint32_t workMs = 0;
+    uint32_t rasterBefore = 0;
+    uint16_t slices = 0;
+  };
+  IdlePrewarmJob idlePrewarmJob;
+  // Session totals, logged once by onExit(): what the preload did, and the SD reads and vector
+  // rasterizations the page renders still needed.
+  struct IdlePrewarmStats {
+    uint32_t scans = 0;
+    uint32_t scanCancels = 0;
+    uint32_t vectorPages = 0;
+    uint32_t vectorCancels = 0;
+    uint32_t drops = 0;
+    uint32_t sdSeeks = 0;
+    uint32_t sdBytes = 0;
+    uint32_t vectorRaster = 0;
+    uint32_t workMs = 0;
+    uint32_t renders = 0;
+    uint32_t renderSdSeeks = 0;
+    uint32_t renderSdBytes = 0;
+    uint32_t renderVectorRaster = 0;
+  };
+  IdlePrewarmStats idlePrewarmStats;
+  // Main loop -> render task: turns are queued, automatic turns run or a remote position is
+  // pending; the preload waits. Written at the top of every loop() pass.
+  std::atomic<bool> idlePrewarmHeld{false};
+  void armIdlePrewarm();
+  // One preload step under `lock`; returns false when it was cancelled by input or a render request.
+  bool runIdlePrewarmScan(const RenderLock& lock, uint32_t inputGeneration);
+  bool runIdlePrewarmVectorSlice(const RenderLock& lock, uint32_t inputGeneration, bool& finished);
   void loadCachedBookmarks();
   void addBookmark();
   void updateBookmarkFlag();
@@ -402,6 +452,7 @@ class EpubReaderActivity final : public Activity {
   void onExit() override;
   void loop() override;
   void render(RenderLock&& lock) override;
+  void renderIdle(RenderLock& lock) override;
   // Full CPU speed + fast loop ticks while a section build has work to do: at the
   // low-power frequency a giant chapter's background rebuild stretches from ~40s to
   // many minutes, so the reader exits before it can finalize and the next open
@@ -420,7 +471,10 @@ class EpubReaderActivity final : public Activity {
     RenderLock lock(true);
     return flushPendingProgress();
   }
-  bool allowReaderIdlePowerSaving() const override { return true; }
+  // Not while turns are queued: the X3 reader-idle path would drop to low power and poll every
+  // 50 ms, so a turn queued behind the render lock (a render or the idle preload) waited for that
+  // poll. The normal 10 ms loop delay applies instead until the queue drains; nothing spins.
+  bool allowReaderIdlePowerSaving() const override { return pendingManualTurn == 0; }
   bool isQuickResumeEligibleBaseView() const override {
     return footnoteDepth == 0 && !showBookmarkMessage && !showDictionaryMessage && !showKoSyncSuccess &&
            !buildPopupPending;

@@ -77,10 +77,16 @@ def run(root, mode, reader, idle, legacy, baseline=False):
         screen = (3 if reader else 2) if mode == "cover-custom" else MODES[mode]
         preserve = mode == "transparent" or (mode == "quick" and reader)
         resume = preserve and reader
+        # Cover (and Cover + Custom) from the reader: the power-button wake renders the page with
+        # no splash (docs/contributing/sleep-screen-policy.md); every other case keeps its splash.
+        direct = reader and screen == 3
         marker = (f"Sleep entry trigger={'idle' if idle else 'manual'} reader={int(reader)} "
-                  f"selected={MODES[mode]} screen={screen} preserve={int(preserve)} resume={int(resume)}")
+                  f"selected={MODES[mode]} screen={screen} preserve={int(preserve)} resume={int(resume)} "
+                  f"direct={int(direct)}")
         need(marker in log, f"{root}: incorrect shared renderer/wake decision")
-        need(("Entering activity: Boot" not in wake_log) == resume, f"{root}: incorrect wake presentation")
+        need(("Entering activity: Boot" not in wake_log) == (resume or direct),
+             f"{root}: incorrect wake presentation")
+        need(("Direct reader wake: no splash" in wake_log) == direct, f"{root}: incorrect direct reader wake")
         if preserve:
             need("Rendering transparent PNG overlay:" in log, f"{root}: selected overlay not rendered")
         elif screen == 2:

@@ -7,6 +7,18 @@ Screen mode. The trigger changes neither the screen nor the wake policy.
 - Cover uses the current/last book cover, with the existing default fallback.
 - Cover + Custom uses the cover when leaving a reader, custom otherwise; a
   missing reader cover still falls back to custom.
+- Cover (and Cover + Custom) from a reader arms a one-shot direct reader wake
+  (`directReaderWake` in `state.json`). The cover, deep sleep and sleep sync are
+  unchanged. The next power-button wake that resumes that reader skips the
+  splash: the cover stays on the panel until the reader's first page, an
+  ordinary full render with the selected text AA, never a Quick Resume frame or
+  skipped render. That first paint is the panel's clean sync: on the X3 one
+  forced full sync with a settle pass (instead of the splash's two promoted
+  FULL paints, the second of which would land on the first page turn); on the
+  X4C the drivers' clean first paint after `begin()`. A cold boot, flash/OTA
+  reset, timer wake, panic, Safe Home, recovery, held Back, a crashed or missing
+  book, Home, Quick Resume and transparent overlay keep their existing
+  presentation. A critical-battery sleep clears the flag.
 - Quick Resume preserves the reader with the existing optional transparent
   overlay or moon fallback. Outside a reader it retains the default sleep screen.
 - Transparent overlay preserves the outgoing view, including Home. At Home the
@@ -44,6 +56,8 @@ never longer than the configured timeout; Never remains disabled) and
 `CROSSFADE_SIM_SLEEP_CAPTURE=/absolute/sleep.bmp`. The latter captures the actual
 SDL sleep presentation before blocking, since the normal screenshot scheduler
 cannot run inside deep sleep. These controls do not compile into device firmware.
+The smoke expects no `Boot` activity after a Cover / Cover + Custom reader wake
+(`Direct reader wake: no splash`) and the splash everywhere it was before.
 Tests use one wallpaper/overlay, isolated SD cards and the offline host transport,
 compare manual/idle pixels within the same context, and turn a reader page after
 button wake. The simulator cannot prove panel waveforms, battery timing or physical

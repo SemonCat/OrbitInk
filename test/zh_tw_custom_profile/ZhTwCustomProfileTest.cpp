@@ -29,6 +29,12 @@ TEST(ZhTwCustomProfile, UsesResponsiveX3Defaults) {
   EXPECT_FALSE(CustomZhTwProfile::IDLE_PAGE_PREWARM_ENABLED);
 }
 
+TEST(ZhTwCustomProfile, PreloadsTheNextPageOnTheRenderTaskInstead) {
+  // The main-loop path above stays off; the render-task preload replaces it, with no setting.
+  EXPECT_TRUE(CustomZhTwProfile::RENDER_TASK_PAGE_PREWARM_ENABLED);
+  EXPECT_NE(CustomZhTwProfile::RENDER_TASK_PAGE_PREWARM_ENABLED, CustomZhTwProfile::IDLE_PAGE_PREWARM_ENABLED);
+}
+
 TEST(ZhTwCustomProfile, JournalMigrationMovesOnlyTheProductDefaultTheme) {
   using CustomZhTwProfile::journalMigration;
   using CustomZhTwProfile::THEME_BOOKORBIT;

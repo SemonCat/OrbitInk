@@ -33,7 +33,8 @@ directory and will discard edits on the next refetch), the difference is carried
 | `CrossFadeSimHal/SecureHttpClient.h` | full replacement | No simulator translation unit includes this header, so replacing it outright leaves exactly one definition in the program. |
 | `CrossFadeSimHal/HalClock.h` | **superset shadow** | Adds `getEpochMinutes()` to a class. |
 | `CrossFadeSimHal/HalStorage.h` | **superset shadow** | Adds `PathStatus`/`probePath()` to `HalStorage` and `getModifyTime()`/`getError()` to `HalFile`. |
-| `CrossFadeSimHal/HalGPIO.h` | **superset shadow** + alias | Adds `WakeupReason::Timer` and `crossfadeWakeupReason()`; a `getWakeupReason` macro routes the firmware's calls to it (the simulator's own `.cpp` keeps its definition). |
+| `CrossFadeSimHal/HalGPIO.h` | **superset shadow** + alias | Adds `WakeupReason::Timer` and `crossfadeWakeupReason()`; a `getWakeupReason` macro routes the firmware's calls to it (the simulator's own `.cpp` keeps its definition). The reason is resolved once per process: the simulator's own call consumes its power-button marker, so a second call would answer `Other`. |
+| `CrossFadeSimHal/SimTaskNotify.h` | new header, `SIMULATOR` only | `crossfadeSimTaskNotifyTake()`: the render task's timed wait. The pinned `ulTaskNotifyTake()` ignores its timeout; this waits on the same per-task mutex/condvar/counter `xTaskNotify()` signals, keeps its one-notification-per-wake semantics and returns 0 on a timeout, so the reader's idle preload runs on the host. Devices keep native FreeRTOS. |
 | `CrossFadeSimHal/HalPowerManager.h` | **superset shadow** | Adds `startDeepSleep(HalGPIO&, uint64_t)` and the static RTC accessors `retainedTimerDelayMicros()`/`retainedSleepCycles()`. |
 
 The `*Compat.cpp` files hold the definitions for the added members. Each one is written against the

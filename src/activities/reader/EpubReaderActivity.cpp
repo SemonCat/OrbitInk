@@ -9,6 +9,7 @@
 #include <FsHelpers.h>
 #include <GfxRenderer.h>
 #include <HalClock.h>
+#include <HalPowerManager.h>
 #include <HalStorage.h>
 #include <I18n.h>
 #include <Logging.h>
@@ -16,6 +17,7 @@
 #include <PerfTrace.h>
 #include <SdCardFont.h>
 #include <Utf8.h>
+#include <VectorFontSupport.h>
 #include <esp_system.h>
 #if defined(ORBITINK_TARGET_X4C) && ORBITINK_TARGET_X4C
 #include <esp_heap_caps.h>
@@ -75,6 +77,75 @@ constexpr size_t initialBookmarkCacheCapacity = 16;
 constexpr float bookmarkProgressEpsilon = 0.0001f;
 
 bool renderWasSuperseded(const void* context) { return static_cast<const RenderLock*>(context)->isStale(); }
+
+// Render-task idle preload (renderIdle()): stops on a render request (stale lock) or on any user
+// input the main loop saw since the step began.
+struct IdlePrewarmCancel {
+  const RenderLock* lock;
+  uint32_t inputGeneration;
+};
+bool idlePrewarmCancelled(const void* context) {
+  const auto* cancel = static_cast<const IdlePrewarmCancel*>(context);
+  return cancel->lock->isStale() || activityManager.userInputGeneration() != cancel->inputGeneration;
+}
+
+// SD .cpfont work of the last prewarm, summed over the loaded SD fonts (their stats are reset by
+// every PrewarmScope): seeks, and bitmap bytes actually read (arena bytes minus those reused).
+struct SdPrewarmWork {
+  uint32_t seeks = 0;
+  uint32_t readBytes = 0;
+};
+SdPrewarmWork sdPrewarmWork(const GfxRenderer& renderer) {
+  SdPrewarmWork work;
+  for (const auto& [id, font] : renderer.getSdCardFonts()) {
+    const auto& st = font->getStats();
+    work.seeks += st.seekCount;
+    work.readBytes += st.bitmapBytes - std::min(st.reusedBitmapBytes, st.bitmapBytes);
+  }
+  return work;
+}
+
+#if defined(ORBITINK_TARGET_X4C) && ORBITINK_TARGET_X4C
+// Faults every glyph of `page`, from (element, word) on, into `family`'s cache: for a TTF/OTF face
+// that is the FreeType rasterization a later draw would do. `stop()` is asked after each word.
+// True once the end of the page is reached; otherwise (element, word) is where to resume.
+template <typename Stop>
+bool faultPageGlyphs(const Page& page, const EpdFontFamily& family, size_t& element, uint16_t& word, Stop&& stop) {
+  const auto& elements = page.elements;
+  while (element < elements.size()) {
+    const auto& item = elements[element];
+    const auto* line = item && item->getTag() == TAG_PageLine ? static_cast<const PageLine*>(item.get()) : nullptr;
+    const TextBlock* block = line ? line->getBlock().get() : nullptr;
+    if (!block || word >= block->wordCount()) {
+      ++element;
+      word = 0;
+      continue;
+    }
+    const auto style = block->wordStyle(word);
+    const auto* text = reinterpret_cast<const unsigned char*>(block->wordText(word));
+    while (*text) {
+      const uint32_t cp = utf8NextCodepoint(&text);
+      if (cp) family.getGlyph(cp, style);  // faults into the font's resident PSRAM cache
+    }
+    ++word;
+    if (stop()) return false;
+  }
+  return true;
+}
+
+// The reader font, when it is a face the preload rasterizes ahead: FreeType faces only. TtfEpdFont
+// caches a chapter's glyphs (PSRAM, 1 MB); the embedded OrbitInk Kai (also vectorBitmapHandler,
+// 2-bit on the X4C reader) keeps a small FIFO that prefetching would churn, so it is excluded by
+// identity. Caller holds the render lock (the font map and caches are the render task's too).
+const EpdFontFamily* prefetchableVectorFamily(const GfxRenderer& renderer, const int fontId) {
+  const auto& fonts = renderer.getFontMap();
+  const auto it = fonts.find(fontId);
+  if (it == fonts.end()) return nullptr;
+  const EpdFontData* regular = it->second.getData(EpdFontFamily::REGULAR);
+  if (!regular || !regular->vectorBitmapHandler || !regular->is2Bit || EmbeddedEpdFont::owns(regular)) return nullptr;
+  return &it->second;
+}
+#endif
 
 // Reading-stats dwell gating (see EpubReaderActivity::recordPageDwellTime). A dwell longer than
 // the idle threshold means the reader was left open (sleep, distraction), not actively read; one
@@ -356,6 +427,22 @@ void EpubReaderActivity::onExit() {
   // the activity (and the shared_ptr) goes away.
   ImageBlock::setExtractor(nullptr, nullptr);
 
+  // Render-task preload evidence for this reader session. The caller holds the render lock, so
+  // renderIdle() is not running; the job (and the next page it may hold) goes with the reader.
+  if (CustomZhTwProfile::RENDER_TASK_PAGE_PREWARM_ENABLED) {
+    const auto& st = idlePrewarmStats;
+    LOG_INF("ERS",
+            "Idle preload: scans=%u cancelled=%u vector_pages=%u cancelled=%u dropped=%u sd_seeks=%u sd_read=%uB "
+            "raster=%u work=%ums | renders=%u sd_seeks=%u sd_read=%uB raster=%u",
+            static_cast<unsigned>(st.scans), static_cast<unsigned>(st.scanCancels),
+            static_cast<unsigned>(st.vectorPages), static_cast<unsigned>(st.vectorCancels),
+            static_cast<unsigned>(st.drops), static_cast<unsigned>(st.sdSeeks), static_cast<unsigned>(st.sdBytes),
+            static_cast<unsigned>(st.vectorRaster), static_cast<unsigned>(st.workMs),
+            static_cast<unsigned>(st.renders), static_cast<unsigned>(st.renderSdSeeks),
+            static_cast<unsigned>(st.renderSdBytes), static_cast<unsigned>(st.renderVectorRaster));
+    idlePrewarmJob = IdlePrewarmJob{};
+  }
+
   // Reset orientation back to portrait for the rest of the UI
   renderer.setOrientation(GfxRenderer::Orientation::Portrait);
 
@@ -527,6 +614,9 @@ void EpubReaderActivity::loop() {
     finish();
     return;
   }
+  // The render-task preload waits while turns or a remote position are still to be applied.
+  idlePrewarmHeld.store(pendingManualTurn != 0 || automaticPageTurnActive || remotePositionPending,
+                        std::memory_order_relaxed);
 
   // Idle glyph prewarm for the likely next page (currentPage + 1). The scan
   // pass draws nothing (FCM scan mode suppresses pixels), so the displayed
@@ -571,7 +661,8 @@ void EpubReaderActivity::loop() {
     }
   }
 
-  vectorGlyphPrefetchTick();
+  // The zh-TW builds run both preloads on the render task instead (renderIdle()).
+  if (!CustomZhTwProfile::RENDER_TASK_PAGE_PREWARM_ENABLED) vectorGlyphPrefetchTick();
 
   // Lazily resume a partial's extension build once the reader nears its watermark. Far from
   // it the rebuild is all cost (whole-chapter re-layout from page 0) and no benefit this
@@ -1039,24 +1130,9 @@ void EpubReaderActivity::vectorGlyphPrefetchTick() {
     return;
   }
   const unsigned long start = millis();
-  auto& elements = vectorPrefetchPageData->elements;
-  while (vectorPrefetchElement < elements.size()) {
-    const auto& element = elements[vectorPrefetchElement];
-    const auto* line = element && element->getTag() == TAG_PageLine ? static_cast<const PageLine*>(element.get()) : nullptr;
-    const TextBlock* block = line ? line->getBlock().get() : nullptr;
-    if (!block || vectorPrefetchWord >= block->wordCount()) {
-      ++vectorPrefetchElement;
-      vectorPrefetchWord = 0;
-      continue;
-    }
-    const auto style = block->wordStyle(vectorPrefetchWord);
-    const auto* text = reinterpret_cast<const unsigned char*>(block->wordText(vectorPrefetchWord));
-    while (*text) {
-      const uint32_t cp = utf8NextCodepoint(&text);
-      if (cp) family.getGlyph(cp, style);  // faults into the font's resident PSRAM cache
-    }
-    ++vectorPrefetchWord;
-    if (millis() - start >= PREFETCH_SLICE_MS) return;  // resume on the next loop
+  if (!faultPageGlyphs(*vectorPrefetchPageData, family, vectorPrefetchElement, vectorPrefetchWord,
+                       [start] { return millis() - start >= PREFETCH_SLICE_MS; })) {
+    return;  // resume on the next loop
   }
   vectorPrefetchPageData.reset();
   vectorPrefetchDone = true;
@@ -1065,6 +1141,179 @@ void EpubReaderActivity::vectorGlyphPrefetchTick() {
 
 bool EpubReaderActivity::isAtEndOfBook() const {
   return epub && currentSpineIndex >= epub->getSpineItemsCount();
+}
+
+// Render task, from render() once a page is shown: forget the previous page's job and arm the
+// preload of the next page of this chapter (the next chapter's section is not loaded).
+void EpubReaderActivity::armIdlePrewarm() {
+  if (!CustomZhTwProfile::RENDER_TASK_PAGE_PREWARM_ENABLED) return;
+  idlePrewarmJob = IdlePrewarmJob{};
+  if (!section) return;
+  // A still-building section may lay the next page out later; the job waits for it.
+  if (!section->isBuilding() && section->currentPage + 1 >= static_cast<int>(section->pageCount)) return;
+  idlePrewarmJob.stage = idle_prewarm::Stage::Scan;
+  idlePrewarmJob.spine = currentSpineIndex;
+  idlePrewarmJob.page = section->currentPage;
+  idlePrewarmJob.fontId = SETTINGS.getReaderFontId();
+  idlePrewarmJob.shownAtMs = static_cast<uint32_t>(millis());
+  activityManager.scheduleIdleWork(idle_prewarm::SETTLE_MS);
+}
+
+void EpubReaderActivity::renderIdle(RenderLock& lock) {
+  using idle_prewarm::Action;
+  using idle_prewarm::Stage;
+  auto& job = idlePrewarmJob;
+  if (!CustomZhTwProfile::RENDER_TASK_PAGE_PREWARM_ENABLED || job.stage == Stage::None || job.stage == Stage::Done) {
+    return;
+  }
+  // Generation first, then the clock: input noted after this snapshot cancels the step below, and
+  // input noted before it is also seen by the settle check (elapsedMs() clamps an input stamped
+  // after `now` to 0 instead of wrapping to a huge, "settled" value).
+  const uint32_t inputGeneration = activityManager.userInputGeneration();
+  const auto now = static_cast<uint32_t>(millis());
+  const uint32_t lastInputMs = activityManager.lastUserInputMs();
+  idle_prewarm::Inputs in;
+  in.stage = job.stage;
+  in.samePosition = section && currentSpineIndex == job.spine && section->currentPage == job.page &&
+                    SETTINGS.getReaderFontId() == job.fontId;
+  // Under the render lock the build is between ticks, so pageCount and its page table agree.
+  in.nextPageLaidOut = section && idle_prewarm::nextPageLaidOut(true, job.page, section->pageCount);
+  in.held = idlePrewarmHeld.load(std::memory_order_relaxed);
+  in.frameBuffer = renderer.hasFrameBuffer();
+  in.heapOk = idle_prewarm::heapOk(section && section->isBuilding(), static_cast<uint32_t>(ESP.getFreeHeap()),
+                                   static_cast<uint32_t>(ESP.getMaxAllocHeap()), RENDER_MIN_FREE_HEAP,
+                                   BACKGROUND_BUILD_MIN_FREE_HEAP, BACKGROUND_BUILD_MIN_MAX_ALLOC);
+  in.sinceShownMs = idle_prewarm::elapsedMs(now, job.shownAtMs);
+  in.sinceInputMs = idle_prewarm::elapsedMs(now, lastInputMs);
+  in.retries = job.retries;
+  const auto decision = idle_prewarm::decide(in);
+  if (decision.action == Action::Drop) {
+    if (in.samePosition) {
+      ++idlePrewarmStats.drops;
+      LOG_DBG("ERS", "Idle preload: page %d left alone after %u retries", job.page + 2,
+              static_cast<unsigned>(job.retries));
+    }
+    idlePrewarmJob = IdlePrewarmJob{};
+    return;
+  }
+  if (decision.action == Action::Wait) {
+    if (decision.countsRetry) ++job.retries;
+    activityManager.scheduleIdleWork(decision.delayMs);
+    return;
+  }
+
+  // Run one step at full CPU speed: on the X3 the main loop would otherwise drop to the reader's
+  // idle frequency while this holds the lock.
+  HalPowerManager::Lock powerLock;
+  bool finished = true;
+  const Stage stage = job.stage;
+  const bool completed = stage == Stage::Scan ? runIdlePrewarmScan(lock, inputGeneration)
+                                              : runIdlePrewarmVectorSlice(lock, inputGeneration, finished);
+  if (!completed) {
+    PERF_MARK("idle.cancel", static_cast<uint32_t>(stage), static_cast<uint32_t>(job.page + 1));
+    if (++job.retries > idle_prewarm::MAX_RETRIES) {
+      ++idlePrewarmStats.drops;
+      idlePrewarmJob = IdlePrewarmJob{};
+      return;
+    }
+    activityManager.scheduleIdleWork(idle_prewarm::delayAfterStep(stage, /*cancelled=*/true));
+    return;
+  }
+  bool vectorFace = false;
+#if defined(ORBITINK_TARGET_X4C) && ORBITINK_TARGET_X4C
+  vectorFace = job.nextPage && prefetchableVectorFamily(renderer, job.fontId) != nullptr;
+#endif
+  job.stage = idle_prewarm::nextStage(stage, vectorFace, finished);
+  const uint32_t delay = idle_prewarm::delayAfterStep(job.stage, /*cancelled=*/false);
+  if (job.stage == Stage::Done) {
+    job.nextPage.reset();
+    return;
+  }
+  activityManager.scheduleIdleWork(delay);
+}
+
+// Scan-mode pass over the next page (draws nothing: the framebuffer and panel keep the shown
+// page), then the SD prewarm of what it recorded -- the same two passes renderContents() runs,
+// minus the status bar. The next turn's own prewarm then finds its glyphs resident (SdCardFont's
+// subset check) instead of reading them from SD. Scan state is never left across the lock.
+bool EpubReaderActivity::runIdlePrewarmScan(const RenderLock& lock, const uint32_t inputGeneration) {
+  auto& job = idlePrewarmJob;
+  auto* fcm = renderer.getFontCacheManager();
+  const int nextPage = job.page + 1;
+  if (!fcm || nextPage >= static_cast<int>(section->pageCount)) return true;  // nothing (more) to warm
+  const auto t0 = millis();
+  std::shared_ptr<Page> page(section->loadPage(nextPage));
+  if (!page) return true;  // the turn's own render reports and recovers a bad page
+  const IdlePrewarmCancel cancel{&lock, inputGeneration};
+  const PageRenderCancellation cancellation{idlePrewarmCancelled, &cancel};
+  bool completed;
+  {
+    auto scope = fcm->createPrewarmScope();
+    completed = page->render(renderer, job.fontId, 0, 0, &cancellation) &&
+                scope.endScanAndPrewarm(idlePrewarmCancelled, &cancel, /*finishStartedStyle=*/true) &&
+                !idlePrewarmCancelled(&cancel);
+    if (!completed) scope.cancel();
+  }
+  const auto ms = static_cast<uint32_t>(millis() - t0);
+  if (!completed) {
+    ++idlePrewarmStats.scanCancels;
+    LOG_DBG("ERS", "Idle preload: page %d scan cancelled after %lums", nextPage + 1, static_cast<unsigned long>(ms));
+    return false;
+  }
+  const auto sd = sdPrewarmWork(renderer);
+  ++idlePrewarmStats.scans;
+  idlePrewarmStats.sdSeeks += sd.seeks;
+  idlePrewarmStats.sdBytes += sd.readBytes;
+  idlePrewarmStats.workMs += ms;
+  PERF_MARK("idle.scan", sd.seeks, sd.readBytes);
+  READER_PERF_LOG("ERS", "Idle preload: page %d scan+sd %lums seeks=%u read=%uB", nextPage + 1,
+                  static_cast<unsigned long>(ms), static_cast<unsigned>(sd.seeks), static_cast<unsigned>(sd.readBytes));
+  job.nextPage = std::move(page);  // kept for the vector stage; released when the job ends
+  return true;
+}
+
+// X4C TTF/OTF reader font: one slice of FreeType rasterizations of the next page's glyphs into the
+// face's PSRAM cache. The scan above records text for SD fonts only and never rasterizes, so
+// without this the turn would still run FreeType for every new glyph.
+bool EpubReaderActivity::runIdlePrewarmVectorSlice(const RenderLock& lock, const uint32_t inputGeneration,
+                                                   bool& finished) {
+  finished = true;
+#if defined(ORBITINK_TARGET_X4C) && ORBITINK_TARGET_X4C
+  auto& job = idlePrewarmJob;
+  const EpdFontFamily* family = prefetchableVectorFamily(renderer, job.fontId);
+  if (!family || !job.nextPage) return true;
+  if (job.slices == 0) job.rasterBefore = vector_fonts::rasterizedGlyphs();
+  const IdlePrewarmCancel cancel{&lock, inputGeneration};
+  bool cancelled = false;
+  const unsigned long start = millis();
+  finished = faultPageGlyphs(*job.nextPage, *family, job.element, job.word, [&] {
+    cancelled = idlePrewarmCancelled(&cancel);
+    return cancelled || millis() - start >= idle_prewarm::VECTOR_SLICE_MS;
+  });
+  job.workMs += static_cast<uint32_t>(millis() - start);
+  ++job.slices;
+  if (cancelled) {
+    // Glyphs already rasterized stay cached; the next attempt resumes at (element, word).
+    ++idlePrewarmStats.vectorCancels;
+    finished = false;
+    return false;
+  }
+  if (finished) {
+    const uint32_t raster = vector_fonts::rasterizedGlyphs() - job.rasterBefore;
+    ++idlePrewarmStats.vectorPages;
+    idlePrewarmStats.vectorRaster += raster;
+    idlePrewarmStats.workMs += job.workMs;
+    PERF_MARK("idle.vector", raster, job.workMs);
+    READER_PERF_LOG("ERS", "Idle preload: page %d vector raster=%u in %ums over %u slices", job.page + 2,
+                    static_cast<unsigned>(raster), static_cast<unsigned>(job.workMs),
+                    static_cast<unsigned>(job.slices));
+  }
+  return true;
+#else
+  (void)lock;
+  (void)inputGeneration;
+  return true;
+#endif
 }
 
 // Caller holds the render lock and has a section. Returns the turns to carry (signed).
@@ -2005,13 +2254,25 @@ void EpubReaderActivity::render(RenderLock&& lock) {
     currentPageLoaded = true;
 
     const auto start = millis();
+    const uint32_t rasterBefore = vector_fonts::rasterizedGlyphs();
     renderContents(std::move(p), orientedMarginTop, orientedMarginRight, orientedMarginBottom, orientedMarginLeft,
                    lock);
     LOG_DBG("ERS", "Rendered page in %dms", millis() - start);
     PERF_MARK("render.end", static_cast<uint32_t>(currentSpineIndex), static_cast<uint32_t>(section->currentPage));
+    {
+      // What this page still had to load itself: the preload's evidence (onExit() totals).
+      const auto sd = sdPrewarmWork(renderer);
+      const uint32_t raster = vector_fonts::rasterizedGlyphs() - rasterBefore;
+      ++idlePrewarmStats.renders;
+      idlePrewarmStats.renderSdSeeks += sd.seeks;
+      idlePrewarmStats.renderSdBytes += sd.readBytes;
+      idlePrewarmStats.renderVectorRaster += raster;
+      PERF_MARK("render.vector_raster", raster);
+    }
     if (lock.isStale()) return;
     lastRenderCompleteMs = millis();
     ++pageRenders;
+    armIdlePrewarm();
   }
   if (lock.isStale()) return;
   // Only count a genuine position change. render() also runs on menu, bookmark and screenshot
