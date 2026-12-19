@@ -103,6 +103,9 @@ class HalDisplay {
   // together. Only inside a reader scope on an X4C driver with text AA; false everywhere else,
   // including after the driver failed to allocate its text AA buffers.
   bool combinedTextGrayscale() const;
+  // How light the panel's four image gray levels look (black, dark, light, white; 0 = black,
+  // 255 = white). X4C: as the display driver measured them; elsewhere even 0/85/170/255.
+  void imageGrayLevels(uint8_t levels[4]) const;
 
   // Runtime geometry passthrough
   uint16_t getDisplayWidth() const;

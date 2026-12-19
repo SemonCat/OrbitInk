@@ -11,6 +11,31 @@ uint8_t quantizeSimple(int gray);
 uint8_t quantize1bit(int gray, int x, int y);
 int adjustPixel(int gray);
 
+// Panel gray levels: how light the four 2-bit image levels (black, dark, light, white) look on the
+// panel, 0 = black to 255 = white. Only the panel-aware sleep cover uses them; the BMP still stores
+// level indices 0..3 under the native 0/85/170/255 palette.
+constexpr uint8_t EVEN_PANEL_GRAY_LEVELS[4] = {0, 85, 170, 255};
+
+// Midpoint quantization needs strictly increasing levels.
+inline bool panelGrayLevelsValid(const uint8_t levels[4]) {
+  return levels && levels[0] < levels[1] && levels[1] < levels[2] && levels[2] < levels[3];
+}
+
+// Copies valid levels, otherwise the even fallback.
+inline void sanitizePanelGrayLevels(const uint8_t in[4], uint8_t out[4]) {
+  const uint8_t* src = panelGrayLevelsValid(in) ? in : EVEN_PANEL_GRAY_LEVELS;
+  for (int i = 0; i < 4; ++i) out[i] = src[i];
+}
+
+// Nearest panel level, split at the midpoints of adjacent levels. A value exactly on a midpoint
+// takes the lighter level. levelValue receives that level's actual lightness.
+inline uint8_t quantizeToPanelLevel(const int value, const uint8_t levels[4], int& levelValue) {
+  uint8_t level = 0;
+  while (level < 3 && value * 2 >= levels[level] + levels[level + 1]) ++level;
+  levelValue = levels[level];
+  return level;
+}
+
 enum class BmpRowOrder { BottomUp, TopDown };
 
 // Populates a 1-bit BMP header in the provided memory.
@@ -110,6 +135,13 @@ class AtkinsonDitherer {
     errorRow2 = new int16_t[width + 4]();  // Row after next
   }
 
+  // Panel-aware: quantizes to these panel gray levels (sanitized, see sanitizePanelGrayLevels) at
+  // their midpoints and diffuses the error against the chosen level's actual lightness.
+  AtkinsonDitherer(int width, const uint8_t levels[4]) : AtkinsonDitherer(width) {
+    usePanelLevels = true;
+    sanitizePanelGrayLevels(levels, panelLevels);
+  }
+
   ~AtkinsonDitherer() {
     delete[] errorRow0;
     delete[] errorRow1;
@@ -130,7 +162,9 @@ class AtkinsonDitherer {
     // Quantize to 4 levels
     uint8_t quantized;
     int quantizedValue;
-    if (false) {  // original thresholds
+    if (usePanelLevels) {
+      quantized = quantizeToPanelLevel(adjusted, panelLevels, quantizedValue);
+    } else if (false) {  // original thresholds
       if (adjusted < 43) {
         quantized = 0;
         quantizedValue = 0;
@@ -193,6 +227,8 @@ class AtkinsonDitherer {
   int16_t* errorRow0;
   int16_t* errorRow1;
   int16_t* errorRow2;
+  bool usePanelLevels = false;
+  uint8_t panelLevels[4] = {0, 85, 170, 255};
 };
 
 // Floyd-Steinberg error diffusion dithering with serpentine scanning

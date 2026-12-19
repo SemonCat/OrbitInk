@@ -1,5 +1,6 @@
 #include "SleepActivity.h"
 
+#include <BitmapHelpers.h>
 #include <Epub.h>
 #include <Epub/converters/PngToFramebufferConverter.h>
 #include <FontCacheManager.h>
@@ -18,7 +19,22 @@
 #include "fontIds.h"
 #include "images/Logo120.h"
 #include "images/MoonIcon.h"
+#include "util/CoverThumb.h"
 #include "util/SleepOverlay.h"
+
+namespace {
+// The panel's four image gray levels for the unfiltered EPUB sleep cover, sanitized: the X4C
+// display driver's measured levels. The X3 and the simulator (whose HalDisplay is the simulator
+// library's) have none and use even 0/85/170/255.
+void sleepCoverPanelLevels(uint8_t levels[4]) {
+  uint8_t reported[4] = {EVEN_PANEL_GRAY_LEVELS[0], EVEN_PANEL_GRAY_LEVELS[1], EVEN_PANEL_GRAY_LEVELS[2],
+                         EVEN_PANEL_GRAY_LEVELS[3]};
+#if defined(ORBITINK_TARGET_X4C) && ORBITINK_TARGET_X4C
+  display.imageGrayLevels(reported);
+#endif
+  sanitizePanelGrayLevels(reported, levels);
+}
+}  // namespace
 
 void SleepActivity::onEnter() {
   Activity::onEnter();
@@ -305,6 +321,12 @@ void SleepActivity::renderCoverSleepScreen() const {
       return (this->*renderNoCoverSleepScreen)();
     }
 
+    // Unfiltered covers dither to the panel's own gray levels; the filters keep the legacy cover.
+    if (SETTINGS.sleepScreenCoverFilter == CrossPointSettings::SLEEP_SCREEN_COVER_FILTER::NO_FILTER &&
+        renderPanelCoverSleepScreen(lastEpub, cropped)) {
+      return;
+    }
+
     if (!lastEpub.generateCoverBmp(cropped)) {
       LOG_ERR("SLP", "Failed to generate cover bmp");
       return (this->*renderNoCoverSleepScreen)();
@@ -326,6 +348,38 @@ void SleepActivity::renderCoverSleepScreen() const {
   }
 
   return (this->*renderNoCoverSleepScreen)();
+}
+
+// Builds (once) and shows the panel-level EPUB cover. False leaves the screen untouched, so the
+// caller falls back to the legacy cover. A torn, empty or wrong-size file is removed and rebuilt.
+bool SleepActivity::renderPanelCoverSleepScreen(const Epub& epub, const bool cropped) const {
+  // Portrait target, as JpegToBmpConverter::jpegFileToBmpStream() sizes the legacy cover.
+  const int width = display.getDisplayHeight();
+  const int height = display.getDisplayWidth();
+  uint8_t levels[4];
+  sleepCoverPanelLevels(levels);
+  const std::string path = epub.getPanelCoverBmpPath(cropped, width, height, levels);
+  const cover_thumb::Box box{width, height, cropped};
+
+  auto state = cover_thumb::probe(path, box);
+  if (state != cover_thumb::State::Valid) {
+    if (state != cover_thumb::State::Absent) Storage.remove(path.c_str());
+    epub.generatePanelCoverBmp(cropped, width, height, levels);
+    state = cover_thumb::probe(path, box);
+  }
+  if (state != cover_thumb::State::Valid) {
+    if (state != cover_thumb::State::Absent) Storage.remove(path.c_str());
+    LOG_ERR("SLP", "Panel cover unavailable, using the legacy cover");
+    return false;
+  }
+
+  HalFile file;
+  if (!Storage.openFileForRead("SLP", path, file)) return false;
+  Bitmap bitmap(file);
+  if (bitmap.parseHeaders() != BmpReaderError::Ok) return false;
+  LOG_DBG("SLP", "Rendering panel sleep cover: %s", path.c_str());
+  renderBitmapSleepScreen(bitmap);
+  return true;
 }
 
 void SleepActivity::renderLastScreenSleepScreen() const {

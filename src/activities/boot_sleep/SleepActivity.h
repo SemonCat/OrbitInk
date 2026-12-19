@@ -3,6 +3,7 @@
 #include "util/SleepScreenPolicy.h"
 
 class Bitmap;
+class Epub;
 class HalFile;
 
 class SleepActivity final : public Activity {
@@ -15,6 +16,7 @@ class SleepActivity final : public Activity {
   void renderDefaultSleepScreen() const;
   void renderCustomSleepScreen() const;
   void renderCoverSleepScreen() const;
+  bool renderPanelCoverSleepScreen(const Epub& epub, bool cropped) const;
   void renderBitmapSleepScreen(const Bitmap& bitmap, bool preserveBackground = false) const;
   bool renderSleepOverlayFile(HalFile& file, const char* path) const;
   bool renderTransparentOverlayPng(const std::string& path) const;
