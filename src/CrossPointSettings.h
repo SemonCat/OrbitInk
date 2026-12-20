@@ -457,6 +457,10 @@ class CrossPointSettings : public PersistableStore<CrossPointSettings> {
   // one recovery attempt from the previous app slot ran (saved before it starts).
   uint8_t zhTwBaseFontAutoDone = 0;
   uint8_t zhTwBaseFontRecoveryDone = 0;
+  // The reader's prompt for the basic Chinese font was declined (Back at the offer or the network
+  // list): not shown again on later opens and wakes. Settings stays the retry; cleared once the
+  // font is attached, so a font that later goes missing is prompted for once more.
+  uint8_t zhTwBaseFontPromptDeclined = 0;
   // The first-run BookOrbit setup guide was handled: the user chose "Later", or BookOrbit was seen fully
   // configured once. Set once, never cleared (clearing credentials does not reset it); separate from the
   // credentials. See BookOrbitSetupPolicy.h and BookOrbitSetupGuideActivity::recordHandledIfConfigured.

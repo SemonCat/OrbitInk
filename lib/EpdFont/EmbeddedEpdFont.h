@@ -20,6 +20,9 @@
 //   * External assets (the full font on the SD card, accelerated by the image's UI subset):
 //     metrics read the glyph's record once per slot (none for a subset glyph), and a draw reads its
 //     code into a small buffer allocated with the cache. A failed read leaves the glyph missing.
+//     The reader size keeps more metric slots than bitmap cells (EXTERNAL_READER_METRIC_SLOTS,
+//     about 33 B each), so a chapter's repeated characters are measured from RAM, not the card.
+//     Slots are found through a 256-bucket chained index (no scan of the table).
 //
 // One style: bold and italic resolve to regular, as for the one-style .cpfont files.
 //
@@ -54,6 +57,10 @@ class EmbeddedEpdFont {
 #endif
   static constexpr uint16_t MIN_SLOTS = 8;
   static constexpr uint16_t MAX_SLOTS = 255;
+  // External assets with a reader-size budget (>= READER_CACHE_BYTES): at least this many metric
+  // slots, rounded down to a multiple of the bitmap cells (so slot s keeps cell s % cells and the
+  // last cells - 1 glyphs drawn keep their bitmaps). About 6 KB at 28 pt on the X3 (184 slots).
+  static constexpr uint16_t EXTERNAL_READER_METRIC_SLOTS = 192;
 
   EmbeddedEpdFont();
   ~EmbeddedEpdFont();
@@ -91,6 +98,7 @@ class EmbeddedEpdFont {
   };
   const Stats& stats() const { return stats_; }
   uint16_t slotCount() const { return slots_; }
+  uint16_t arenaSlotCount() const { return arenaSlots_; }  // bitmap cells the full cache holds
   uint16_t cellCount() const { return cells_; }  // 0 until the first draw allocates the cache
   size_t slotBytes() const { return slotBytes_; }
 
@@ -111,15 +119,28 @@ class EmbeddedEpdFont {
   size_t slotBytes_ = 0;
   size_t oversizeBytes_ = 0;
   uint16_t next_ = 0;
+  // Per slot, what bitmap() needs to decode it: the master box and advance, the code's range in
+  // its asset's stream, and whether that asset is the accelerator (12 bytes).
+  struct SlotRec {
+    uint32_t begin = 0;  // stream offset (24 bits) | FROM_ACCEL
+    uint16_t length = 0;
+    uint16_t advanceUnits = 0;
+    uint8_t width = 0, height = 0;
+    int8_t left = 0, top = 0;
+    static constexpr uint32_t FROM_ACCEL = 1u << 31;
+  };
+  embedded_font::GlyphRecord recordOf(uint16_t slot) const;
+  void unlinkSlot(uint16_t slot);
+
+  uint16_t arenaSlots_ = 0;  // bitmap cells of the full cache; slots_ is a multiple of it
   std::unique_ptr<EpdGlyph[]> glyphs_;
   std::unique_ptr<uint32_t[]> cps_;
-  // Per slot: the glyph's record and the asset holding its code (the accelerator or the asset).
-  std::unique_ptr<embedded_font::GlyphRecord[]> recs_;
-  std::unique_ptr<const embedded_font::Asset*[]> owners_;
+  std::unique_ptr<SlotRec[]> recs_;
+  std::unique_ptr<uint8_t[]> chain_;  // next slot in the same bucket, NO_SLOT8 at the end
   std::unique_ptr<uint16_t[]> cellOwner_;  // slot whose bitmap a cell holds, NO_SLOT when none
   uint16_t cells_ = 0;
   bool allocBlocked_ = false;  // every size failed: wait for releaseCache()
-  uint8_t hint_[256] = {};
+  uint8_t buckets_[256] = {};  // first slot of the codepoints with this low byte, NO_SLOT8 when none
   std::unique_ptr<uint8_t[]> arena_;
   std::unique_ptr<uint8_t[]> oversize_;
   std::unique_ptr<uint8_t[]> scratch_;

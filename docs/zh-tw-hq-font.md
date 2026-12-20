@@ -65,8 +65,20 @@ are those of the full embedded font. Name, size and SHA-256 are compiled in
   `GuanKiapTsingKhai`, KaiPixel and every other choice), but OrbitInk Kai does not load for book
   text. The subset never stands in for book text. Books read with the built-in font this boot, and
   the selection stays for when the font is there.
-- Opening an EPUB or TXT book shows, once per boot, the same offer as a prompt (download or offline
-  copy). Back opens the book with the built-in font. BMP and XTC need no font and are not prompted.
+- Opening an EPUB or TXT book shows the same offer as a prompt (download or offline copy), at most
+  once per boot. Back opens the book with the built-in font and the book stays open. Back at the
+  prompt, or at its network list, declines it (`zhTwBaseFontPromptDeclined`): later opens and wakes
+  into the book do not ask again. Settings → Reader → 中文字型 stays the retry. The decline is
+  cleared once the font is attached, so a font that later goes missing is prompted for once more.
+  A Home skip is not a decline: the first open of a book still asks. BMP and XTC need no font and
+  are not prompted.
+- A `GuanKiapTsingKhai` selection whose size has no file of its own (a partial package) or does not
+  load is treated like OrbitInk Kai: family and size are kept, the book reads with the built-in font
+  and the prompt explains why. The size list still shows the seven sizes, which the font serves once
+  it is on the card.
+- The font screens close on a key press (skip, cancel, done, or Back at the network list) but leave
+  only on the frame of the release, so neither the release nor a held key's long-press reaches the
+  book that opens next, the screen underneath or Home. The next key press belongs to the next screen.
 - Book titles and authors in the UI use the SD font when it is attached, else the subset (where
   characters outside the subset are not drawn).
 
@@ -74,7 +86,12 @@ are those of the full embedded font. Name, size and SHA-256 are compiled in
 
 - the cmap, rank and advance tables stay resident (about 8.6 KB);
 - the probability table is the embedded subset's (checked equal at boot);
-- each glyph's 8-byte record and its code (at most a few hundred bytes) are read when first needed.
+- each glyph's 8-byte record and its code (at most a few hundred bytes) are read when first needed;
+- the reader size keeps the metrics of the last 176 to 255 glyphs (at least 192 where the bitmap
+  cells allow, a multiple of them; 184 at 28 pt on the X3, about 33 bytes each), found through a
+  256-bucket index. A chapter's repeated characters are measured from RAM. 144 different characters
+  repeated 30 times cost 79 card reads instead of 2,400 (28 pt) and 2,370 (20 pt), and 500 different
+  characters still cost 462. Flash-backed fonts and UI sizes keep their old slot count.
 
 Subset glyphs, which cover every UI string, come from flash first with no card access. The file
 stays open, and reads are serialized. A failed read (card removed, damaged sector) leaves that

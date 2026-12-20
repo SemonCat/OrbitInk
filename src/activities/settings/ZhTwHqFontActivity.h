@@ -59,6 +59,11 @@ class ZhTwHqFontActivity final : public Activity {
   unsigned long offerShownAt_ = 0;
   int lastPaintKey_ = -1;
 
+  // Leaves the screen once no key is held (see loop()); every way out goes through it.
+  void close();
+  bool buttonHeld() const;
+  bool closing_ = false;
+  bool closed_ = false;
   bool busy() const { return state_ == State::Checking || state_ == State::Downloading; }
   void setState(State s);
   void runCheck();

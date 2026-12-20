@@ -23,4 +23,7 @@ bool fontAvailable();
 // Records the copy now at ZhTwBaseFont::PATH as verified (after an install checked it).
 void rememberVerified();
 
+// The reader's prompt was declined: not shown again until the font has been attached once.
+void rememberPromptDeclined();
+
 }  // namespace zh_tw_base_font

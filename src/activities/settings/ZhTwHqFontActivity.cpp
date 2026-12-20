@@ -167,7 +167,8 @@ void ZhTwHqFontActivity::startNetwork() {
 void ZhTwHqFontActivity::onWifiResult(const bool connected) {
   if (!connected) {
     LOG_INF("HQF", "No network; the embedded font stays in use");
-    finish();
+    if (mode_ == Mode::Prompt) zh_tw_base_font::rememberPromptDeclined();  // backed out of the network list
+    close();  // the network screen closes on a press: its release must not reach the next screen
     return;
   }
   setState(State::Downloading);
@@ -211,7 +212,33 @@ void ZhTwHqFontActivity::finishInstall() {
   activityManager.requestIdleTimerReset();
 }
 
+bool ZhTwHqFontActivity::buttonHeld() const {
+  using B = MappedInputManager::Button;
+  for (const B b : {B::Back, B::Confirm, B::Left, B::Right, B::Up, B::Down, B::Power, B::PageBack, B::PageForward}) {
+    if (mappedInput.isPressed(b)) return true;
+  }
+  return false;
+}
+
+void ZhTwHqFontActivity::close() {
+  closing_ = true;
+  if (!closed_ && ZhTwHqFont::leaveNow(closing_, buttonHeld())) {
+    closed_ = true;
+    finish();
+  }
+}
+
 void ZhTwHqFontActivity::loop() {
+  // Closing on a press (skip, cancel, done): leave only once every key is up, so the release (and a
+  // held key's long-press timer) never reaches the screen underneath, a book the reader opens next,
+  // or Home. Ends on the frame of the release: the next press belongs to the next screen.
+  if (closing_) {
+    if (!closed_ && ZhTwHqFont::leaveNow(closing_, buttonHeld())) {
+      closed_ = true;
+      finish();
+    }
+    return;
+  }
   if (workPending_) {
     workPending_ = false;
     if (state_ == State::Checking) {
@@ -230,7 +257,8 @@ void ZhTwHqFontActivity::loop() {
       switch (ZhTwHqFont::offerStep(offerStartsByItself_, millis() - offerShownAt_, backNow, confirm)) {
         case ZhTwHqFont::OfferStep::Skip:
           LOG_INF("HQF", "Skipped; Settings can download it later");
-          finish();
+          if (mode_ == Mode::Prompt) zh_tw_base_font::rememberPromptDeclined();
+          close();
           break;
         case ZhTwHqFont::OfferStep::Connect:
           if (!confirm) {
@@ -246,11 +274,11 @@ void ZhTwHqFontActivity::loop() {
       break;
     }
     case State::Done:
-      if (confirm || back) finish();
+      if (confirm || back) close();
       break;
     case State::Failed:
       if (back) {
-        finish();
+        close();
       } else if (confirm && failure_ != Result::CONFLICT) {
         cancel_ = false;
         setState(State::Checking);

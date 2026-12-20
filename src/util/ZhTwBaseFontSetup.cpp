@@ -215,6 +215,12 @@ bool copyUsable() {
 }
 }  // namespace
 
+void rememberPromptDeclined() {
+  if (SETTINGS.zhTwBaseFontPromptDeclined != 0) return;
+  SETTINGS.zhTwBaseFontPromptDeclined = 1;
+  SETTINGS.saveToFile();
+}
+
 void prepareAtBoot() {
   // No card (the SD error screen boots fonts too): nothing to recover into or attach.
   if (!embedded_font::needsSdFont() || embedded_font::attachedAsset() != nullptr || !Storage.ready()) return;
@@ -239,6 +245,11 @@ void prepareAtBoot() {
     return;
   }
   attach();
+  // Attached once: a font that later goes missing is prompted for again.
+  if (embedded_font::attachedAsset() != nullptr && SETTINGS.zhTwBaseFontPromptDeclined != 0) {
+    SETTINGS.zhTwBaseFontPromptDeclined = 0;
+    SETTINGS.saveToFile();
+  }
 }
 
 }  // namespace zh_tw_base_font

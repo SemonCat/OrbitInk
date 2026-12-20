@@ -414,6 +414,64 @@ TEST_F(EmbeddedFontSd, BookTextNeedsTheFullFontAndTheUiPrefersTheSdCopy) {
   EXPECT_EQ(readerAsset(), nullptr);
 }
 
+// Repeated characters of an SD-backed chapter are measured from RAM: the reader size keeps more
+// metric slots than bitmap cells, found through a chained index. Every glyph still matches the
+// in-memory font, also after the table wraps many times; in-memory fonts keep their slot count.
+TEST_F(EmbeddedFontSd, RepeatedTextReadsEachGlyphRecordOnceAtReaderSizes) {
+  std::vector<RawGlyph> g;
+  for (uint32_t i = 0; i < 600; ++i) {
+    g.push_back(glyph(0x4E00 + i, 30 + static_cast<int>(i % 9), 34, 2, 34, static_cast<uint16_t>(i % 50 == 0 ? 500 : 1000),
+                      [i](int x, int y) { return ((x * 3 + y * (i % 7 + 1)) % 5) < 2; }));
+  }
+  PackMeta m;
+  m.masterPpem = 44;
+  m.upem = 1000;
+  m.ascender = 880;
+  m.descender = -120;
+  m.lineHeight = 1000;
+  std::snprintf(m.name, sizeof(m.name), "%s", FAMILY_NAME);
+  std::vector<uint8_t> full;
+  ASSERT_EQ(packAsset(g, m, full), "");
+  Asset mem;
+  ASSERT_EQ(mem.parse(full.data(), full.size()), Asset::Error::None);
+  HalStorage::registerTestFile(SD_PATH, full);
+  SdAsset sd;
+  ASSERT_EQ(sd.open(SD_PATH, static_cast<uint32_t>(full.size()), mem.contentHash(), nullptr), SdAsset::Status::Ok);
+  struct Case {
+    uint8_t pt;
+    size_t cache;
+    bool twoBit;
+  };
+  for (const Case c : {Case{28, EmbeddedEpdFont::READER_CACHE_BYTES, false},
+                       Case{20, EmbeddedEpdFont::READER_CACHE_BYTES_2BIT, true}}) {
+    EmbeddedEpdFont ext, inMem;
+    ASSERT_TRUE(ext.load(sd.asset(), c.pt, c.cache, c.twoBit));
+    ASSERT_TRUE(inMem.load(mem, c.pt, c.cache, c.twoBit));
+    EXPECT_EQ(inMem.slotCount(), inMem.arenaSlotCount()) << "flash-backed fonts: unchanged";
+    EXPECT_GE(ext.slotCount(), EmbeddedEpdFont::EXTERNAL_READER_METRIC_SLOTS - ext.arenaSlotCount());
+    EXPECT_LE(ext.slotCount(), EmbeddedEpdFont::MAX_SLOTS);
+    EXPECT_EQ(ext.slotCount() % ext.arenaSlotCount(), 0) << "slot s keeps cell s % cells";
+    EXPECT_LT(ext.arenaSlotCount(), 144) << "the case below is beyond the bitmap cells";
+    // 144 different characters, 30 times over (the parent's measurement shape).
+    std::vector<uint32_t> text;
+    for (int round = 0; round < 30; ++round)
+      for (uint32_t i = 0; i < 144; ++i) text.push_back(0x4E00 + (i * 7) % 600);
+    const uint32_t before = sd.reads();
+    const EpdFontFamily ef = ext.family();
+    for (const uint32_t cp : text) ASSERT_NE(ef.getGlyph(cp), nullptr);
+    EXPECT_EQ(sd.reads() - before, 144u) << "one record read per distinct character";
+    // Wrapping the table many times (600 distinct, then repeats): every metric and bitmap is right.
+    std::vector<uint32_t> wide;
+    for (int round = 0; round < 3; ++round)
+      for (uint32_t i = 0; i < 600; ++i) wide.push_back(0x4E00 + (i * 13 + round) % 600);
+    expectSameGlyphs(inMem, ext, wide);
+  }
+  // A UI budget keeps its old size: the UI's fixed strings come from the subset.
+  EmbeddedEpdFont ui;
+  ASSERT_TRUE(ui.load(sd.asset(), 14, EmbeddedEpdFont::UI_CACHE_BYTES));
+  EXPECT_EQ(ui.slotCount(), ui.arenaSlotCount());
+}
+
 // The pinned asset itself (ORBITINK_EMBEDDED_FONT_ASSET): a 2,900-glyph subset cut from it
 // accelerates the file; every glyph at every size matches the in-memory asset bit for bit.
 TEST_F(EmbeddedFontSd, PinnedAssetMatchesGlyphForGlyphAtEverySize) {

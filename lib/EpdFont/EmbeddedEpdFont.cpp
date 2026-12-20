@@ -10,6 +10,8 @@ namespace {
 EmbeddedEpdFont* liveFonts = nullptr;
 constexpr uint32_t NO_CODEPOINT = 0xFFFFFFFFu;
 constexpr uint16_t NO_SLOT = 0xFFFF;
+constexpr uint8_t NO_SLOT8 = 0xFF;  // slot ids are 0..MAX_SLOTS - 1
+static_assert(EmbeddedEpdFont::MAX_SLOTS <= NO_SLOT8, "slot ids fit the 8-bit index");
 }  // namespace
 
 EmbeddedEpdFont::EmbeddedEpdFont() {
@@ -64,23 +66,31 @@ bool EmbeddedEpdFont::load(const embedded_font::Asset& asset, const uint8_t poin
   size_t slots = slotBytes_ ? cacheBytes / slotBytes_ : 0;
   if (slots < MIN_SLOTS) slots = MIN_SLOTS;
   if (slots > MAX_SLOTS) slots = MAX_SLOTS;
+  arenaSlots_ = static_cast<uint16_t>(slots);
+  // A glyph outside the subset costs a card read per metric miss: keep more metrics than bitmaps
+  // for the reader size, a whole multiple of the cells (see EXTERNAL_READER_METRIC_SLOTS).
+  if (asset.external() && cacheBytes >= READER_CACHE_BYTES && slots < EXTERNAL_READER_METRIC_SLOTS) {
+    const size_t factor = (EXTERNAL_READER_METRIC_SLOTS + slots - 1) / slots;
+    slots *= factor;
+    while (slots > MAX_SLOTS) slots -= arenaSlots_;
+  }
   slots_ = static_cast<uint16_t>(slots);
 
   glyphs_.reset(new (std::nothrow) EpdGlyph[slots_]);
   cps_.reset(new (std::nothrow) uint32_t[slots_]);
-  recs_.reset(new (std::nothrow) embedded_font::GlyphRecord[slots_]);
-  owners_.reset(new (std::nothrow) const embedded_font::Asset*[slots_]);
-  if (!glyphs_ || !cps_ || !recs_ || !owners_) {
+  recs_.reset(new (std::nothrow) SlotRec[slots_]);
+  chain_.reset(new (std::nothrow) uint8_t[slots_]);
+  if (!glyphs_ || !cps_ || !recs_ || !chain_) {
     LOG_ERR("EMBF", "No memory for %u glyph slots", static_cast<unsigned>(slots_));
     return false;
   }
   for (uint16_t i = 0; i < slots_; ++i) {
     cps_[i] = NO_CODEPOINT;
-    recs_[i] = embedded_font::GlyphRecord{};
-    owners_[i] = nullptr;
+    recs_[i] = SlotRec{};
+    chain_[i] = NO_SLOT8;
     glyphs_[i] = EpdGlyph{};
   }
-  for (uint8_t& h : hint_) h = 0;
+  for (uint8_t& b : buckets_) b = NO_SLOT8;
   next_ = 0;
 
   const auto lm = embedded_font::lineMetrics(scale_, asset.upem(), asset.ascenderUnits(), asset.descenderUnits(),
@@ -127,7 +137,7 @@ bool EmbeddedEpdFont::ensureArena() {
   }
   if (tables_ && scratch_ && (code_ || !needCode) && !arena_) {
     // Full cache first, then halves: a fragmented heap still gets a working (smaller) cache.
-    for (uint16_t cells = slots_; cells >= 1; cells = static_cast<uint16_t>(cells / 2)) {
+    for (uint16_t cells = arenaSlots_; cells >= 1; cells = static_cast<uint16_t>(cells / 2)) {
       std::unique_ptr<uint16_t[]> owners(new (std::nothrow) uint16_t[cells]);
       const size_t bytes = static_cast<size_t>(cells) * slotBytes_;
       const bool allowed = testArenaLimitBytes == 0 || bytes <= testArenaLimitBytes;
@@ -137,9 +147,9 @@ bool EmbeddedEpdFont::ensureArena() {
         cellOwner_ = std::move(owners);
         arena_ = std::move(arena);
         cells_ = cells;
-        if (cells < slots_) {
+        if (cells < arenaSlots_) {
           LOG_INF("EMBF", "%upt glyph cache reduced to %u of %u cells (heap pressure)", static_cast<unsigned>(pointSize_),
-                  static_cast<unsigned>(cells), static_cast<unsigned>(slots_));
+                  static_cast<unsigned>(cells), static_cast<unsigned>(arenaSlots_));
         }
         break;
       }
@@ -156,24 +166,43 @@ bool EmbeddedEpdFont::ensureArena() {
   return false;
 }
 
+void EmbeddedEpdFont::unlinkSlot(const uint16_t slot) {
+  if (cps_[slot] == NO_CODEPOINT) return;
+  uint8_t* link = &buckets_[cps_[slot] & 0xFF];
+  while (*link != NO_SLOT8 && *link != slot) link = &chain_[*link];
+  if (*link == slot) *link = chain_[slot];
+  chain_[slot] = NO_SLOT8;
+  cps_[slot] = NO_CODEPOINT;
+}
+
+embedded_font::GlyphRecord EmbeddedEpdFont::recordOf(const uint16_t slot) const {
+  const SlotRec& r = recs_[slot];
+  embedded_font::GlyphRecord rec;
+  rec.width = r.width;
+  rec.height = r.height;
+  rec.left = r.left;
+  rec.top = r.top;
+  rec.advanceUnits = r.advanceUnits;
+  rec.streamBegin = r.begin & 0xFFFFFFu;
+  rec.streamEnd = rec.streamBegin + r.length;
+  return rec;
+}
+
 const EpdGlyph* EmbeddedEpdFont::fault(const uint32_t cp) {
   if (asset_ == nullptr) return nullptr;
-  const uint8_t h = hint_[cp & 0xFF];
-  if (h < slots_ && cps_[h] == cp) return &glyphs_[h];
-  for (uint16_t i = 0; i < slots_; ++i) {
-    if (cps_[i] == cp) {
-      hint_[cp & 0xFF] = static_cast<uint8_t>(i);
-      return &glyphs_[i];
-    }
+  for (uint8_t s = buckets_[cp & 0xFF]; s != NO_SLOT8; s = chain_[s]) {
+    if (cps_[s] == cp) return &glyphs_[s];
   }
   embedded_font::GlyphRecord rec;
   const embedded_font::Asset* owner = asset_->find(cp, rec);
   if (owner == nullptr) return nullptr;
   const auto box = embedded_font::targetBox(rec, scale_, asset_->upem());
 
+  if (rec.streamEnd - rec.streamBegin > 0xFFFFu) return nullptr;  // never: maxCodeBytes() is far below
   ++stats_.metricMisses;
   const uint16_t slot = next_;
   next_ = static_cast<uint16_t>((next_ + 1) % slots_);
+  unlinkSlot(slot);
   if (oversizeOwner_ == &glyphs_[slot]) oversizeOwner_ = nullptr;
   if (cells_ != 0 && cellOwner_[slot % cells_] == slot) cellOwner_[slot % cells_] = NO_SLOT;
   EpdGlyph g{};
@@ -188,10 +217,17 @@ const EpdGlyph* EmbeddedEpdFont::fault(const uint32_t cp) {
     g.dataOffset = static_cast<uint32_t>(slot) * static_cast<uint32_t>(slotBytes_);
   }
   glyphs_[slot] = g;
+  SlotRec& r = recs_[slot];
+  r.begin = rec.streamBegin | (owner != asset_ ? SlotRec::FROM_ACCEL : 0);
+  r.length = static_cast<uint16_t>(rec.streamEnd - rec.streamBegin);
+  r.advanceUnits = rec.advanceUnits;
+  r.width = rec.width;
+  r.height = rec.height;
+  r.left = rec.left;
+  r.top = rec.top;
   cps_[slot] = cp;
-  recs_[slot] = rec;
-  owners_[slot] = owner;
-  hint_[cp & 0xFF] = static_cast<uint8_t>(slot);
+  chain_[slot] = buckets_[cp & 0xFF];
+  buckets_[cp & 0xFF] = static_cast<uint8_t>(slot);
   return &glyphs_[slot];
 }
 
@@ -215,8 +251,10 @@ const uint8_t* EmbeddedEpdFont::bitmap(const EpdGlyph* glyph) {
     if (cellOwner_[cell] == slot) return dst;
     cellOwner_[cell] = NO_SLOT;  // being overwritten: owned by nobody until the decode succeeds
   }
-  const embedded_font::GlyphRecord& rec = recs_[slot];
-  const embedded_font::Asset* owner = owners_[slot];
+  if (cps_[slot] == NO_CODEPOINT) return nullptr;
+  const embedded_font::GlyphRecord rec = recordOf(slot);
+  const embedded_font::Asset* owner =
+      (recs_[slot].begin & SlotRec::FROM_ACCEL) != 0 ? asset_->accelerator() : asset_;
   if (owner == nullptr) return nullptr;
   const uint8_t* code = owner->code(rec, code_.get(), code_ ? asset_->maxCodeBytes() : 0);
   if (code == nullptr ||

@@ -697,10 +697,12 @@ bool SdCardFontSystem::readerWaitsForBaseFont() const {
 #if CROSSPOINT_VECTOR_FONTS
   if (vectorFont_) return false;
 #endif
+  // Nothing loaded for OrbitInk Kai, or for the legacy package name: its own files are gone, or the
+  // wanted size has no file of its own (a partial package, topped up with entries only the full
+  // font can serve) or does not load. The selection and size are kept (keepsSelectionOnFailure),
+  // and the basic font is what reads them.
   const char* name = SETTINGS.sdFontFamilyName;
-  if (std::strcmp(name, embedded_font::FAMILY_NAME) == 0) return true;
-  // The legacy package name reads through OrbitInk Kai only while its own files are gone.
-  return std::strcmp(name, embedded_font::LEGACY_SD_FAMILY) == 0 && registry_.findFamily(name) == nullptr;
+  return std::strcmp(name, embedded_font::FAMILY_NAME) == 0 || std::strcmp(name, embedded_font::LEGACY_SD_FAMILY) == 0;
 }
 
 bool SdCardFontSystem::loadReaderFamily(const SdCardFontFamilyInfo& family, GfxRenderer& renderer,

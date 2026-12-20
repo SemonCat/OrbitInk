@@ -104,11 +104,13 @@ constexpr bool keepsSelectionWithoutFont(const bool needsSdFont, const bool font
   return needsSdFont && !fontAvailable && selectionUsesEmbedded;
 }
 
-// Opening a book whose reader font waits for this font: say so once per boot (download, copy, or
-// read on with the built-in font). Images (BMP) and pre-rendered XTC books need no font.
+// Opening a book whose reader font waits for this font: say so (download, copy, or read on with the
+// built-in font) until the prompt is declined once (persisted, so a wake into the book after a Back
+// at the prompt does not ask again), and at most once per boot. Images (BMP) and pre-rendered XTC
+// books need no font.
 constexpr bool promptOnOpen(const bool needsSdFont, const bool fontAvailable, const bool readerWaitsForFont,
-                            const bool promptedThisBoot, const bool bookUsesFonts) {
-  return needsSdFont && !fontAvailable && readerWaitsForFont && !promptedThisBoot && bookUsesFonts;
+                            const bool promptedThisBoot, const bool bookUsesFonts, const bool declined) {
+  return needsSdFont && !fontAvailable && readerWaitsForFont && !promptedThisBoot && bookUsesFonts && !declined;
 }
 
 // ---- Verified marker -----------------------------------------------------------------------------

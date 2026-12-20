@@ -232,6 +232,12 @@ constexpr OfferStep offerStep(const bool startsByItself, const uint32_t elapsedM
   return startsByItself && elapsedMs >= AUTO_START_DELAY_MS ? OfferStep::Connect : OfferStep::Wait;
 }
 
+// The font screens close on a key press (skip, cancel, done) but leave only once no key is held,
+// on the frame of the release, so neither the release nor a held key's long-press timer reaches the
+// screen underneath, the book the reader opens next, or Home. A key pressed after that belongs to
+// the next screen.
+constexpr bool leaveNow(const bool closeRequested, const bool anyKeyHeld) { return closeRequested && !anyKeyHeld; }
+
 // Boot or a font change: KaiPixel did not load (no PSRAM this boot, a refused allocation, a bad
 // file). A KaiPixel the user picked keeps its selection and size for a later boot; this boot reads
 // with the embedded font (or the built-in one). A KaiPixel this feature applied falls back as

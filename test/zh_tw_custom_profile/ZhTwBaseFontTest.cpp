@@ -137,12 +137,14 @@ TEST(ZhTwBaseFont, SelectionsWaitForTheFontAndArePromptedOncePerBoot) {
   EXPECT_FALSE(ZhTwBaseFont::keepsSelectionWithoutFont(true, true, true)) << "loads normally";
   EXPECT_FALSE(ZhTwBaseFont::keepsSelectionWithoutFont(true, false, false)) << "another family: old rules";
   EXPECT_FALSE(ZhTwBaseFont::keepsSelectionWithoutFont(false, false, true)) << "full image: old rules";
-  EXPECT_TRUE(ZhTwBaseFont::promptOnOpen(true, false, true, false, true));
-  EXPECT_FALSE(ZhTwBaseFont::promptOnOpen(true, false, true, true, true)) << "once per boot";
-  EXPECT_FALSE(ZhTwBaseFont::promptOnOpen(true, false, false, false, true)) << "an HQ or SD family reads";
-  EXPECT_FALSE(ZhTwBaseFont::promptOnOpen(true, false, true, false, false)) << "BMP and XTC need no font";
-  EXPECT_FALSE(ZhTwBaseFont::promptOnOpen(true, true, true, false, true));
-  EXPECT_FALSE(ZhTwBaseFont::promptOnOpen(false, false, true, false, true));
+  EXPECT_TRUE(ZhTwBaseFont::promptOnOpen(true, false, true, false, true, false)) << "the first open, any route";
+  EXPECT_FALSE(ZhTwBaseFont::promptOnOpen(true, false, true, true, true, false)) << "once per boot";
+  EXPECT_FALSE(ZhTwBaseFont::promptOnOpen(true, false, true, false, true, true))
+      << "declined: not again on a wake into the book (a chip reset clears the per-boot flag)";
+  EXPECT_FALSE(ZhTwBaseFont::promptOnOpen(true, false, false, false, true, false)) << "an HQ or SD family reads";
+  EXPECT_FALSE(ZhTwBaseFont::promptOnOpen(true, false, true, false, false, false)) << "BMP and XTC need no font";
+  EXPECT_FALSE(ZhTwBaseFont::promptOnOpen(true, true, true, false, true, false));
+  EXPECT_FALSE(ZhTwBaseFont::promptOnOpen(false, false, true, false, true, false));
 }
 
 TEST(ZhTwBaseFont, VerifiedMarkerDescribesOnlyThatExactFile) {
@@ -238,6 +240,7 @@ TEST(ZhTwBaseFont, HomeOffersItFirstAndTheReaderAndSettingsReachIt) {
   EXPECT_NE(enter.find("ZhTwHqFontActivity::Mode::Prompt"), std::string::npos);
   EXPECT_NE(enter.find("skipInitialRender = false;"), std::string::npos) << "no stale Quick Resume frame";
   EXPECT_NE(enter.find("[this](const ActivityResult&) { openBook(); }"), std::string::npos) << "Back reads on";
+  EXPECT_NE(enter.find("SETTINGS.zhTwBaseFontPromptDeclined != 0"), std::string::npos) << "a decline is kept";
   const auto settings = source("src/activities/settings/SettingsActivity.cpp");
   EXPECT_NE(settings.find("StrId::STR_ZH_BASE_FONT, SettingAction::ZhTwBaseFont"), std::string::npos);
   const auto activity = source("src/activities/settings/ZhTwHqFontActivity.cpp");
@@ -268,9 +271,64 @@ TEST(ZhTwBaseFont, InstallerSetsADamagedCopyAsideOnlyForTheBaseFont) {
   }
 }
 
+TEST(ZhTwBaseFont, ADeclinedReaderPromptStaysDeclinedUntilTheFontIsAttached) {
+  const auto activity = source("src/activities/settings/ZhTwHqFontActivity.cpp");
+  const auto skip = between(activity, "case ZhTwHqFont::OfferStep::Skip:", "break;");
+  EXPECT_NE(skip.find("if (mode_ == Mode::Prompt) zh_tw_base_font::rememberPromptDeclined();"), std::string::npos);
+  const auto noWifi = between(activity, "void ZhTwHqFontActivity::onWifiResult(", "\n}\n");
+  EXPECT_NE(noWifi.find("if (mode_ == Mode::Prompt) zh_tw_base_font::rememberPromptDeclined();"), std::string::npos)
+      << "backing out of the network list declines too";
+  EXPECT_EQ(count(activity, "rememberPromptDeclined()"), 2u) << "a failed download is not a decline";
+  const auto setup = source("src/util/ZhTwBaseFontSetup.cpp");
+  const auto remember = between(setup, "void rememberPromptDeclined()", "\n}\n");
+  EXPECT_LT(remember.find("return;"), remember.find("SETTINGS.saveToFile();")) << "saved once, not per skip";
+  const auto boot = between(setup, "void prepareAtBoot()", "\n}\n");
+  EXPECT_LT(boot.find("attach();"), boot.find("SETTINGS.zhTwBaseFontPromptDeclined = 0;"))
+      << "cleared once the font is attached";
+}
+
+TEST(ZhTwBaseFont, APartialLegacyPackageWaitsForTheFontInsteadOfReadingLatin) {
+  const auto system = source("src/SdCardFontSystem.cpp");
+  const auto waits = between(system, "bool SdCardFontSystem::readerWaitsForBaseFont() const {", "\n}\n");
+  ASSERT_FALSE(waits.empty());
+  EXPECT_NE(waits.find("std::strcmp(name, embedded_font::LEGACY_SD_FAMILY) == 0;"), std::string::npos);
+  EXPECT_EQ(waits.find("registry_.findFamily(name) == nullptr"), std::string::npos)
+      << "a family on the card whose wanted size only the full font serves still waits (and prompts)";
+  EXPECT_LT(waits.find("manager_.currentFamilyName().empty()"), waits.find("LEGACY_SD_FAMILY"))
+      << "a legacy size that loads from its own file reads as before";
+  EXPECT_TRUE(ZhTwBaseFont::keepsSelectionWithoutFont(true, false, true)) << "family and size are kept";
+}
+
+TEST(ZhTwBaseFont, TheFontScreensLeaveOnlyAfterTheKeyIsReleased) {
+  EXPECT_FALSE(ZhTwHqFont::leaveNow(true, true)) << "Back still down: its release would reach the book";
+  EXPECT_TRUE(ZhTwHqFont::leaveNow(true, false)) << "the frame of the release";
+  EXPECT_FALSE(ZhTwHqFont::leaveNow(false, false));
+  const auto activity = source("src/activities/settings/ZhTwHqFontActivity.cpp");
+  EXPECT_EQ(count(activity, "finish();"), 2u) << "close() and the closing branch of loop() only";
+  const auto close = between(activity, "void ZhTwHqFontActivity::close()", "\n}\n");
+  EXPECT_NE(close.find("ZhTwHqFont::leaveNow(closing_, buttonHeld())"), std::string::npos);
+  EXPECT_NE(close.find("finish();"), std::string::npos);
+  const auto loop = between(activity, "void ZhTwHqFontActivity::loop()", "\n}\n");
+  const auto closing = loop.find("if (closing_) {");
+  ASSERT_NE(closing, std::string::npos);
+  EXPECT_LT(closing, loop.find("if (workPending_)")) << "checked before anything else runs";
+  EXPECT_NE(between(loop, "if (closing_) {", "return;\n  }").find("ZhTwHqFont::leaveNow(closing_, buttonHeld())"),
+            std::string::npos);
+  for (const char* exit : {"case ZhTwHqFont::OfferStep::Skip:", "case State::Done:", "case State::Failed:"}) {
+    const auto branch = between(loop, exit, "break;");
+    EXPECT_NE(branch.find("close();"), std::string::npos) << exit;
+  }
+  EXPECT_NE(between(activity, "void ZhTwHqFontActivity::onWifiResult(", "\n}\n").find("close();"), std::string::npos)
+      << "the network list closes on a press: delayed transitions wait too";
+  const auto held = between(activity, "bool ZhTwHqFontActivity::buttonHeld() const {", "\n}\n");
+  for (const char* key : {"B::Back", "B::Confirm", "B::Power", "B::PageBack", "B::PageForward"}) {
+    EXPECT_NE(held.find(key), std::string::npos) << key;
+  }
+}
+
 TEST(ZhTwBaseFont, SettingsPersistAndEveryNewStringIsTranslated) {
   const auto settings = source("src/CrossPointSettings.cpp");
-  for (const char* key : {"zhTwBaseFontAutoDone", "zhTwBaseFontRecoveryDone"}) {
+  for (const char* key : {"zhTwBaseFontAutoDone", "zhTwBaseFontRecoveryDone", "zhTwBaseFontPromptDeclined"}) {
     EXPECT_NE(settings.find(std::string("doc[\"") + key + "\"] = " + key + ";"), std::string::npos) << key;
     EXPECT_NE(settings.find(std::string(key) + " = doc[\"" + key + "\"] | static_cast<uint8_t>(0);"),
               std::string::npos)

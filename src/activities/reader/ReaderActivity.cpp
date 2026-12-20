@@ -155,12 +155,14 @@ void ReaderActivity::onEnter() {
 
   sdFontSystem.ensureLoaded(renderer);
 
-  // UI-subset image whose reader font waits for the basic Chinese font: say so once per boot,
-  // offering the download (or the offline copy path); Back reads on with the built-in font.
+  // UI-subset image whose reader font waits for the basic Chinese font: say so once per boot until
+  // declined (ZhTwBaseFont::promptOnOpen), offering the download or the offline copy path. Back
+  // reads on with the built-in font; the book stays open (the prompt leaves only after the release).
   static bool promptedThisBoot = false;
   const bool usesFonts = !isBmpFile(initialBookPath) && !isXtcFile(initialBookPath);
   if (ZhTwBaseFont::promptOnOpen(embedded_font::needsSdFont(), zh_tw_base_font::fontAvailable(),
-                                 sdFontSystem.readerWaitsForBaseFont(), promptedThisBoot, usesFonts)) {
+                                 sdFontSystem.readerWaitsForBaseFont(), promptedThisBoot, usesFonts,
+                                 SETTINGS.zhTwBaseFontPromptDeclined != 0)) {
     promptedThisBoot = true;
     // The prompt replaces any restored Quick Resume frame: the book's first page is a full render.
     allowFastInitialRefresh = false;
