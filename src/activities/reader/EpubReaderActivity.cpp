@@ -62,6 +62,7 @@
 #include "QueuedTurns.h"
 #include "activities/util/PositionChoiceActivity.h"
 #include "util/ProgressSyncPosition.h"
+#include "util/ReadingResumeSync.h"
 #include "util/ScreenshotUtil.h"
 
 namespace {
@@ -560,6 +561,60 @@ void EpubReaderActivity::openPositionChoice() {
       });
 }
 
+bool EpubReaderActivity::readyForResumeCompare() const {
+  // The resumed page untouched and settled: nothing to flush, lay out, move or ask, no overlay.
+  return section && !section->isBuilding() && footnoteDepth == 0 && isQuickResumeEligibleBaseView() &&
+         !remotePositionPending && !positionChoicePending && !readingNavigationPending && pendingManualTurn == 0 &&
+         !endOfBookOptions.menuActive() && currentSpineIndex < epub->getSpineItemsCount() &&
+         activityManager.isRenderSettled();
+}
+
+void EpubReaderActivity::runResumeCompare() {
+  BookOrbitAutoSync::ResumeResult result;
+  {
+    // The render task (and its SD font reads and idle preload) waits while the compare loads the
+    // book's cache and uses the radio; the reader keeps its page, nothing is drawn meanwhile.
+    RenderLock lock;
+    // The open's own re-save of the resumed event (no navigation, same origin time) goes to disk
+    // first, so the compare reads exactly the page on screen.
+    if (progressDebounce.hasPendingChange() &&
+        saveProgress(currentSpineIndex, section->currentPage, section->estimatedTotalPages())) {
+      progressDebounce.markFlushed();
+    }
+    if (auto* fcm = renderer.getFontCacheManager()) fcm->forceReleaseTransientCaches();
+    result = ReadingResumeSync::run(epub->getPath(), renderer);
+  }
+  // The main loop was blocked for the compare: do not count it as idle time toward auto-sleep.
+  activityManager.requestIdleTimerReset();
+  if (result.interrupted || !result.remoteStaged) return;
+  adoptStagedRemote();
+}
+
+void EpubReaderActivity::adoptStagedRemote() {
+  // Same decision as an open with a staged position ("When positions differ"): another chapter is
+  // decided now, the same chapter once laid out (remotePositionPending); Ask shows the question.
+  RenderLock lock;
+  if (const auto target = ProgressSyncDeferred::readerSpine(epub)) {
+    LOG_INF("ERS", "Resume compare: moving to BookOrbit's newer position");
+    currentSpineIndex = *target;
+    nextPageNumber = 0;
+    cachedChapterTotalPageCount = 0;
+    remotePositionPending = true;
+    remoteApplyAttempted = false;
+    remoteBuildFailed = false;
+    readingNavigationPending = false;
+    section.reset();
+    requestUpdate();
+    return;
+  }
+  ProgressSyncDeferred::PositionChoice choice;
+  if (ProgressSyncDeferred::pendingChoice(epub->getPath(), choice)) {
+    positionChoiceShown = false;  // this compare's question, asked once
+    armPositionChoice();
+    requestUpdate();
+  }
+}
+
 bool EpubReaderActivity::buildTickHeapGate() {
   const size_t freeHeap = ESP.getFreeHeap();
   const size_t maxBlock = ESP.getMaxAllocHeap();
@@ -783,6 +838,12 @@ void EpubReaderActivity::loop() {
   if (positionChoicePending && !positionChoiceShown && pageRenders > positionChoiceArmedAt && section &&
       !section->isBuilding() && !RenderLock::peek()) {
     openPositionChoice();
+    return;
+  }
+
+  // Smart/Aggressive after a long sleep: one compare once this first page sat idle (no input).
+  if (ReadingResumeSync::armed() && ReadingResumeSync::due(epub->getPath(), readyForResumeCompare())) {
+    runResumeCompare();
     return;
   }
 

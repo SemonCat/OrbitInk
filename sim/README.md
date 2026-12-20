@@ -107,9 +107,12 @@ a button, exactly as before.
 | `CROSSFADE_SIM_TIMER_MAX_WAKES=K` | Bounds the run: after K relaunches, or when a sleep arms nothing, the process exits 0. |
 | `CROSSFADE_SIM_TIMER_HEAP_SCHEDULE=free:largest,-,...` | Sets the simulator's existing `CROSSPOINT_SIM_FREE_HEAP`/`MAX_ALLOC_HEAP` for each relaunch in turn (`-` = unset). |
 | `CROSSFADE_SIM_TIMER_TRACE=/abs/path` | One line per sleep: wall time, the exact `uint64` delay armed, and what the adapter did. |
+| `CROSSFADE_SIM_BUTTON_SLEEP_US=N` | Each button sleep lasts N microseconds for the RTC clock (`HalPowerManager::rtcClockMicros()`), without waiting: "the reader slept 20 minutes" for the reading-sync resume compare. |
 
-RTC slow memory (the retained armed delay and the sleep-cycle counter) is modeled by environment
-variables the relaunch inherits, so a fresh launch is a power-on. A timer relaunch parks the
+RTC slow memory (the retained armed delay, the sleep-cycle counter and `retainedWord()`) is modeled
+by environment variables the relaunch inherits, so a fresh launch is a power-on. The RTC clock is
+the host's monotonic clock plus every delay an accelerated timer sleep did not actually wait, so a
+sleep anchor keeps counting through timer wakes as on the device. A timer relaunch parks the
 `*_AFTER_WAKE` input/screenshot schedules that `rebootAsPowerWake()` would otherwise promote onto it,
 and hands them back to the eventual button wake. The accelerated wait is not interruptible by
 buttons. `scripts/sim_periodic_sync_smoke.py` drives all of this against the fixture bridge.

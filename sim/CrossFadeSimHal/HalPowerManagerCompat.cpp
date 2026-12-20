@@ -23,6 +23,11 @@ namespace {
 //   CROSSFADE_SIM_TIMER_WAKE           read once by crossfadeWakeupReason() (HalGPIOCompat.cpp)
 //   CROSSFADE_SIM_RTC_TIMER_DELAY      the RTC copy of the armed delay
 //   CROSSFADE_SIM_RTC_SLEEP_CYCLES     the RTC sleep counter
+//   CROSSFADE_SIM_RTC_WORD_<n>         HalPowerManager::retainedWord(n)
+//   CROSSFADE_SIM_RTC_CLOCK_OFFSET_US  sleep time the host did not actually wait (see rtcClockMicros)
+// Opt-in, read at every button sleep:
+//   CROSSFADE_SIM_BUTTON_SLEEP_US      how long a button sleep lasts for the RTC clock (default 0):
+//                                      a scenario's "the reader slept 20 minutes" without waiting
 constexpr char DIVISOR_ENV[] = "CROSSFADE_SIM_TIMER_DIVISOR";
 constexpr char MAX_WAKES_ENV[] = "CROSSFADE_SIM_TIMER_MAX_WAKES";
 constexpr char HEAP_SCHEDULE_ENV[] = "CROSSFADE_SIM_TIMER_HEAP_SCHEDULE";
@@ -30,6 +35,9 @@ constexpr char TRACE_ENV[] = "CROSSFADE_SIM_TIMER_TRACE";
 constexpr char TIMER_WAKE_ENV[] = "CROSSFADE_SIM_TIMER_WAKE";
 constexpr char RTC_DELAY_ENV[] = "CROSSFADE_SIM_RTC_TIMER_DELAY";
 constexpr char RTC_CYCLES_ENV[] = "CROSSFADE_SIM_RTC_SLEEP_CYCLES";
+constexpr char RTC_WORD_ENV_PREFIX[] = "CROSSFADE_SIM_RTC_WORD_";
+constexpr char RTC_CLOCK_OFFSET_ENV[] = "CROSSFADE_SIM_RTC_CLOCK_OFFSET_US";
+constexpr char BUTTON_SLEEP_ENV[] = "CROSSFADE_SIM_BUTTON_SLEEP_US";
 constexpr char FREE_HEAP_ENV[] = "CROSSPOINT_SIM_FREE_HEAP";
 constexpr char MAX_ALLOC_ENV[] = "CROSSPOINT_SIM_MAX_ALLOC_HEAP";
 
@@ -89,9 +97,17 @@ void applyNextHeapEntry() {
   setenv(HEAP_SCHEDULE_ENV, rest.c_str(), 1);
 }
 
+void advanceRtcClock(const uint64_t micros) {
+  uint64_t offset = 0;
+  readUnsigned(RTC_CLOCK_OFFSET_ENV, offset);
+  setenv(RTC_CLOCK_OFFSET_ENV, std::to_string(offset + micros).c_str(), 1);
+}
+
 // Button wake: the user's interactive session gets back what timer relaunches parked, and no
 // heap figure scheduled for an unattended wake.
 void prepareButtonWake() {
+  uint64_t slept = 0;
+  if (readUnsigned(BUTTON_SLEEP_ENV, slept)) advanceRtcClock(slept);
   for (const auto& names : AFTER_WAKE_ENVS) moveEnv(names[1], names[0]);
   if (std::getenv(HEAP_SCHEDULE_ENV)) {
     unsetenv(FREE_HEAP_ENV);
@@ -108,6 +124,31 @@ uint64_t HalPowerManager::retainedTimerDelayMicros() {
 uint32_t HalPowerManager::retainedSleepCycles() {
   uint64_t value = 0;
   return readUnsigned(RTC_CYCLES_ENV, value) ? static_cast<uint32_t>(value) : 0;
+}
+
+uint64_t HalPowerManager::retainedWord(const uint8_t slot) {
+  uint64_t value = 0;
+  return slot < RETAINED_WORDS && readUnsigned((RTC_WORD_ENV_PREFIX + std::to_string(slot)).c_str(), value) ? value
+                                                                                                        : 0;
+}
+
+void HalPowerManager::setRetainedWord(const uint8_t slot, const uint64_t value) {
+  if (slot >= RETAINED_WORDS) return;
+  const std::string name = RTC_WORD_ENV_PREFIX + std::to_string(slot);
+  if (value == 0) {
+    unsetenv(name.c_str());
+  } else {
+    setenv(name.c_str(), std::to_string(value).c_str(), 1);
+  }
+}
+
+uint64_t HalPowerManager::rtcClockMicros() {
+  uint64_t offset = 0;
+  readUnsigned(RTC_CLOCK_OFFSET_ENV, offset);
+  const auto now = std::chrono::duration_cast<std::chrono::microseconds>(
+                       std::chrono::steady_clock::now().time_since_epoch())
+                       .count();
+  return static_cast<uint64_t>(now) + offset;
 }
 
 // Device semantics (lib/hal/HalPowerManager.cpp): deep sleep with an RTC timer wake scheduled
@@ -145,6 +186,8 @@ void HalPowerManager::startDeepSleep(HalGPIO& gpio, uint64_t sleepDelayMicros) c
   // Not interruptible by buttons: the accelerated run models an unattended overnight sleep.
   const uint64_t waitMicros = sleepDelayMicros / divisor;
   std::this_thread::sleep_for(std::chrono::microseconds(waitMicros < 1000 ? 1000 : waitMicros));
+  // The RTC clock counts the whole armed delay, as on the device.
+  if (sleepDelayMicros > waitMicros) advanceRtcClock(sleepDelayMicros - waitMicros);
   if (bounded) setenv(MAX_WAKES_ENV, std::to_string(wakesLeft - 1).c_str(), 1);
   applyNextHeapEntry();
   for (const auto& names : AFTER_WAKE_ENVS) moveEnv(names[0], names[1]);

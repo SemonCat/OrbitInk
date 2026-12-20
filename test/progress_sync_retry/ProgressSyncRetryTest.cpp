@@ -660,12 +660,13 @@ TEST(ProgressSyncRetry, HeadlessWakeReArmsRetainedDelayOnlyForUnreadableStores) 
   EXPECT_LT(after, body.find("ProgressSyncReceipt::commit(nextSyncDelayMicros)"));
   EXPECT_LT(after, body.find("BatteryDiagnostics::beforeSleep();"));
 
-  // RTC copy: cleared before arming, kept only for a timer the hardware accepted, on the X3 only.
+  // RTC copy: cleared before arming, kept only for a timer the hardware accepted, on a board that
+  // can arm one (the X3 and, since the reading sync modes, the X4C; never the C3 X4).
   const auto hal = source("/lib/hal/HalPowerManager.cpp");
   EXPECT_NE(hal.find("RTC_DATA_ATTR uint64_t rtcArmedTimerDelayMicros"), std::string::npos);
   EXPECT_LT(hal.find("  rtcArmedTimerDelayMicros = 0;\n"), hal.find("rtcArmedTimerDelayMicros = retryDelayMicros;"));
-  EXPECT_NE(hal.find("gpio.deviceIsX3() && retryDelayMicros != 0 && esp_sleep_enable_timer_wakeup(retryDelayMicros) "
-                     "== ESP_OK"),
+  EXPECT_NE(hal.find("timer_wake::supported(target) && retryDelayMicros != 0 &&\n      "
+                     "esp_sleep_enable_timer_wakeup(retryDelayMicros) == ESP_OK"),
             std::string::npos);
 }
 
@@ -698,15 +699,23 @@ TEST(ProgressSyncRetry, LowBatteryTimerWakeReturnsBeforeStorageReceiptAndRadio) 
       EXPECT_EQ(part->find(touched), std::string::npos) << touched;
     }
   }
-  // The branch is: deep sleep with the retained cadence (gated), then return -- nothing else runs.
-  const auto sleep =
-      paths.early.find("powerManager.startDeepSleep(gpio, HalPowerManager::retainedTimerDelayMicros());");
+  // The branch is: deep sleep with the retained delay (gated), then return -- nothing else runs.
+  // Reading sync modes: the delay comes from RTC memory only, through skippedWakeFallback(), which
+  // keeps a cadence's retained delay and counts a Smart retry against its three (or ends it).
+  const auto fallback = paths.early.find(
+      "ProgressSyncSchedule::skippedWakeFallback(\n        HalPowerManager::retainedTimerDelayMicros(),");
+  const auto slot = paths.early.find("HalPowerManager::setRetainedWord(ProgressSyncSchedule::RTC_RETRY, skipped.word);");
+  const auto sleep = paths.early.find("powerManager.startDeepSleep(gpio, skipped.delayMicros);");
+  ASSERT_NE(fallback, std::string::npos);
+  ASSERT_NE(slot, std::string::npos);
   ASSERT_NE(sleep, std::string::npos);
+  EXPECT_LT(fallback, slot);
+  EXPECT_LT(slot, sleep);
   const auto ret = paths.early.find("return;", sleep);
   ASSERT_NE(ret, std::string::npos);
   EXPECT_EQ(paths.early.find(';', paths.early.find(';', sleep) + 1), ret + 6);  // `return;` is the next statement
   EXPECT_EQ(paths.early.substr(ret + 7).find(';'), std::string::npos);
-  EXPECT_EQ(occurrences(paths.early, ";"), 3u);  // the log line, the sleep, the return
+  EXPECT_EQ(occurrences(paths.early, ";"), 5u);  // the log line, the fallback, its RTC slot, the sleep, the return
 
   // startDeepSleep(): the battery gate sits between clearing the old timer and arming the new one.
   const auto hal = source("/lib/hal/HalPowerManager.cpp");

@@ -213,6 +213,36 @@ inline Record afterPush(const std::string& owner, const std::string& document, c
   return r;
 }
 
+// The local event is the server's own record: a remote this device applied (or found on this
+// event's own page) is remembered as the event's equivalent with the event's own origin time
+// (BookOrbitSyncStateStore::recordEquivalent). Such an event has nothing to upload. The record
+// keeps this through later saves of the same event (a failed sync's Pending/Offline included); a
+// page turn is a new event with a new time and is not covered.
+inline bool localIsServerRecord(const Record* stored, const std::string& owner, const std::string& document,
+                                const LocalSnapshot& local) {
+  return stored && stored->owner == owner && stored->document == document && !stored->equivalentXpath.empty() &&
+         local.has && !local.legacy && local.timestamp != 0 && stored->equivalentTimestamp == local.timestamp &&
+         sameLocal(eventIdentity(stored->local), eventIdentity(local));
+}
+
+// Whether this local reading event may still have to be uploaded, as far as the record stored
+// before a transaction knows: never for an event that is never pushed (no valid origin time, an
+// old record without one, another account's), nor for the server's own record (an applied pull),
+// nor once a record for this very event settled it (verified, a held conflict, or older than a
+// staged newer remote). Otherwise -- never synced, read on since, or a push that failed or could
+// not be read back -- it may be. The Smart mode retries only a failure while this holds
+// (ProgressSyncRetry::Upload).
+inline bool uploadOutstanding(const Record* stored, const std::string& owner, const std::string& document,
+                              const LocalSnapshot& local, const bool foreign) {
+  if (foreign || !local.has || local.legacy || !ProgressTimestamp::valid(local.timestamp)) return false;
+  if (localIsServerRecord(stored, owner, document, local)) return false;
+  if (!stored || stored->owner != owner || stored->document != document || !sameLocal(stored->local, local)) {
+    return true;
+  }
+  if (stored->state == State::Verified || stored->state == State::Conflict) return false;
+  return !(stored->state == State::Pending && stored->reason == Reason::RemoteNewerStaged);
+}
+
 // A failed or skipped transaction must not erase a confirmation of the same local event, nor an
 // unresolved conflict's recoverable remote position.
 inline bool shouldReplace(const Record* existing, const Record& next) {

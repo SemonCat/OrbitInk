@@ -27,6 +27,11 @@ void CrossPointState::toJson(JsonDocument& doc) const {
   doc["openEpubPath"] = openEpubPath;
   doc["progressRetryPath"] = progressSyncRetry.path;
   doc["progressRetryProviders"] = progressSyncRetry.providers;
+  if (progressSyncRetry.uploadPending()) {
+    doc["progressUploadPath"] = progressSyncRetry.uploadPath;
+    doc["progressUploadEvent"] = progressSyncRetry.uploadEvent;
+    doc["progressUploadAttempts"] = progressSyncRetry.uploadAttempts;
+  }
   if (deferredProgress.valid()) {
     doc["deferredProgressProvider"] = deferredProgress.provider;
     doc["deferredProgressPath"] = deferredProgress.path;
@@ -82,6 +87,17 @@ bool CrossPointState::fromJson(JsonVariantConst doc) {
   openEpubPath = doc["openEpubPath"] | "";
   progressSyncRetry.path = doc["progressRetryPath"] | "";
   progressSyncRetry.providers = doc["progressRetryProviders"] | static_cast<uint8_t>(0);
+  // Smart's pending upload (ProgressSyncRetry::State). Files without it, or with a value an older
+  // or damaged file cannot mean, start without a chain: no timer is armed for it.
+  progressSyncRetry.clearUpload();
+  const uint64_t uploadEvent = doc["progressUploadEvent"] | static_cast<uint64_t>(0);
+  const uint64_t uploadAttempts = doc["progressUploadAttempts"] | static_cast<uint64_t>(UINT64_MAX);
+  const char* uploadPath = doc["progressUploadPath"] | "";
+  if (uploadPath[0] != '\0' && ProgressTimestamp::valid(uploadEvent) && uploadAttempts <= 3) {
+    progressSyncRetry.uploadPath = uploadPath;
+    progressSyncRetry.uploadEvent = uploadEvent;
+    progressSyncRetry.uploadAttempts = static_cast<uint8_t>(uploadAttempts);
+  }
   progressSyncRetry.prune(openEpubPath, 3);
   deferredProgress.clear();
   const uint64_t deferredProvider = doc["deferredProgressProvider"] | static_cast<uint64_t>(0);

@@ -7,6 +7,7 @@
 #endif
 #include <PowerManager.h>
 #include <WiFi.h>
+#include <esp_rtc_time.h>
 #include <esp_sleep.h>
 #include <soc/soc_caps.h>
 
@@ -16,6 +17,8 @@
 #if defined(ORBITINK_TARGET_X4C) && ORBITINK_TARGET_X4C
 #include "HalStorage.h"
 #endif
+#include "TimerWakePolicy.h"
+#include "X4cTimerWake.h"
 #include "X3Battery.h"
 #include "X3BatteryGuard.h"
 
@@ -25,7 +28,32 @@ namespace {
 // RTC_DATA_ATTR is reinitialized (to 0) by every boot except a deep-sleep wake.
 RTC_DATA_ATTR uint64_t rtcArmedTimerDelayMicros = 0;
 RTC_DATA_ATTR uint32_t rtcSleepCycles = 0;
+RTC_DATA_ATTR uint64_t rtcWords[HalPowerManager::RETAINED_WORDS] = {};
 }  // namespace
+
+uint64_t HalPowerManager::retainedWord(const uint8_t slot) { return slot < RETAINED_WORDS ? rtcWords[slot] : 0; }
+void HalPowerManager::setRetainedWord(const uint8_t slot, const uint64_t value) {
+  if (slot < RETAINED_WORDS) rtcWords[slot] = value;
+}
+uint64_t HalPowerManager::rtcClockMicros() { return esp_rtc_get_time_us(); }
+
+bool HalPowerManager::unattendedBatteryCheck() {
+#if defined(ORBITINK_TARGET_X4C) && ORBITINK_TARGET_X4C
+  // Read-only, fresh, nothing cached: VCELL twice plus MODE/VERSION (lib/hal/X4cTimerWake.h).
+  return x4c_timer_wake::batteryAllows();
+#else
+  return true;  // X3: X3BatteryGuard decides (LowBatteryGuard, gateTimer)
+#endif
+}
+
+timer_wake::Target HalPowerManager::timerTarget(const HalGPIO& gpio) {
+#if defined(ORBITINK_TARGET_X4C) && ORBITINK_TARGET_X4C
+  (void)gpio;
+  return timer_wake::Target::X4C;
+#else
+  return gpio.deviceIsX3() ? timer_wake::Target::X3 : timer_wake::Target::Other;
+#endif
+}
 
 uint64_t HalPowerManager::retainedTimerDelayMicros() { return rtcArmedTimerDelayMicros; }
 uint32_t HalPowerManager::retainedSleepCycles() { return rtcSleepCycles; }
@@ -147,14 +175,20 @@ void HalPowerManager::startDeepSleep(HalGPIO& gpio, uint64_t retryDelayMicros) c
   freeink::PowerManager::powerDownRailsForSleep();
 
   // The SDK adds button wake without clearing other wake sources. Explicitly
-  // remove any old timer when all progress has been confirmed. X4 cuts MCU power
-  // on battery, so this retry mechanism is enabled only on the X3.
+  // remove any old timer when all progress has been confirmed. The C3 X4 cuts MCU
+  // power on battery, so only the X3 and the X4C arm a timer (timer_wake::Target).
   esp_sleep_disable_wakeup_source(ESP_SLEEP_WAKEUP_TIMER);
   rtcArmedTimerDelayMicros = 0;
-  // Every X3 sleep (interactive, rejected/USB boot, headless, retained re-arm)
-  // passes here: TDA, SYSDWN, FD or an untrusted gauge arms no timer. Button wake stays.
+  // Every sleep (interactive, rejected/USB boot, headless, retained re-arm) passes here. X3: TDA,
+  // SYSDWN, FD or an untrusted gauge arms no timer. X4C: a fresh read-only CW2017 voltage check
+  // that is low, implausible or unreadable arms none. Button wake stays either way.
+  const timer_wake::Target target = timerTarget(gpio);
   if (gpio.deviceIsX3()) retryDelayMicros = X3BatteryGuard::gateTimer(retryDelayMicros);
-  if (gpio.deviceIsX3() && retryDelayMicros != 0 && esp_sleep_enable_timer_wakeup(retryDelayMicros) == ESP_OK) {
+  retryDelayMicros = timer_wake::armedDelay(
+      target, retryDelayMicros, retryDelayMicros,
+      target == timer_wake::Target::X4C && retryDelayMicros != 0 && unattendedBatteryCheck());
+  if (timer_wake::supported(target) && retryDelayMicros != 0 &&
+      esp_sleep_enable_timer_wakeup(retryDelayMicros) == ESP_OK) {
     rtcArmedTimerDelayMicros = retryDelayMicros;
   }
   rtcSleepCycles++;

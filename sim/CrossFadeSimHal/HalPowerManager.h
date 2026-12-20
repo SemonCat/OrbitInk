@@ -112,6 +112,13 @@ class HalPowerManager {
   // relaunch inherits; a fresh launch is a power-on and reads 0. Static: no layout change.
   static uint64_t retainedTimerDelayMicros();
   static uint32_t retainedSleepCycles();
+  // Mirrors lib/hal/HalPowerManager.h: RTC words (environment, like the two above) and the RTC
+  // clock, which here is the host's monotonic clock plus every slept delay the accelerated timer
+  // skipped (and CROSSFADE_SIM_BUTTON_SLEEP_US per button sleep). A fresh launch reads no words.
+  static constexpr uint8_t RETAINED_WORDS = 3;
+  static uint64_t retainedWord(uint8_t slot);
+  static void setRetainedWord(uint8_t slot, uint64_t value);
+  static uint64_t rtcClockMicros();
 };
 
 // Layout guard. This pins the size of *this* declaration, which is the one thing a future edit is

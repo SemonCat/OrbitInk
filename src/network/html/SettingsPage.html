@@ -470,10 +470,15 @@
         pwrBtnFootnoteBackRow.style.display = 'none';
       }
     }
+    // The periodic cadence belongs to the Aggressive reading sync mode (value 2) only.
+    const syncIntervalRow = document.getElementById('row-setting-aggressiveSyncInterval');
+    if (syncIntervalRow) {
+      syncIntervalRow.style.display = getControlValue('readingSyncMode') === 2 ? '' : 'none';
+    }
   }
 
   function handleSettingChanged(key) {
-    if (key === 'shortPwrBtn') {
+    if (key === 'shortPwrBtn' || key === 'readingSyncMode') {
       updateSettingsVisibility();
     }
     markChanged();

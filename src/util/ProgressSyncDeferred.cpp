@@ -234,8 +234,11 @@ bool stage(const DeferredProgress& candidate) {
     return APP_STATE.deferredProgress.covers(candidate);
   }
 
+  // The Quick Resume frame and its skip-render flag belong to the open book (the one the next
+  // resume shows). A candidate for another book (a timer retry of a closed book) leaves them.
+  const bool openBook = candidate.path == APP_STATE.openEpubPath;
   const bool oldQuickResumeEligible = APP_STATE.quickResumeSkipRenderEligible;
-  APP_STATE.quickResumeSkipRenderEligible = false;
+  if (openBook) APP_STATE.quickResumeSkipRenderEligible = false;
   if (!APP_STATE.saveToFile()) {
     APP_STATE.deferredProgress = before;
     APP_STATE.quickResumeSkipRenderEligible = oldQuickResumeEligible;
@@ -245,8 +248,14 @@ bool stage(const DeferredProgress& candidate) {
 
   // The retained pixels represent the old progress. Removing the file prevents even a transient
   // stale-page restore on the next X3 wake; the normal boot/render path remains the fallback.
-  Storage.remove(SLEEP_FRAME_FILE);
+  if (openBook) Storage.remove(SLEEP_FRAME_FILE);
   return true;
+}
+
+bool wouldEvictOpenBook(const DeferredProgress& candidate) {
+  const auto& slot = APP_STATE.deferredProgress;
+  return slot.valid() && !APP_STATE.openEpubPath.empty() && slot.path == APP_STATE.openEpubPath &&
+         candidate.path != slot.path;
 }
 
 bool pendingForBook(const std::string& path, DeferredProgress& out) {
@@ -367,12 +376,16 @@ BookOrbitSyncStateStore::RestoreResult restoreHeldForCurrentAccount(const std::s
       BookOrbitSyncStateStore::restoreHeld(cachePath, owner, document, BookOrbitSyncStateStore::readLocal(cachePath));
   if (result == BookOrbitSyncStateStore::RestoreResult::Restored) {
     LOG_INF("SyncDef", "Restored this account's reading event held while another account was configured");
-    // Same as an applied pull: the remembered sleep frame and quick resume show the old page.
-    if (APP_STATE.quickResumeSkipRenderEligible) {
-      APP_STATE.quickResumeSkipRenderEligible = false;
-      APP_STATE.saveToFile();
+    // Same as an applied pull: the remembered sleep frame and quick resume show the old page --
+    // of the open book only. A timer retry of a closed book leaves the open book's frame alone.
+    if (!APP_STATE.openEpubPath.empty() &&
+        Epub(APP_STATE.openEpubPath, "/.crosspoint").getCachePath() == cachePath) {
+      if (APP_STATE.quickResumeSkipRenderEligible) {
+        APP_STATE.quickResumeSkipRenderEligible = false;
+        APP_STATE.saveToFile();
+      }
+      Storage.remove(SLEEP_FRAME_FILE);
     }
-    Storage.remove(SLEEP_FRAME_FILE);
   }
   return result;
 }
@@ -590,6 +603,17 @@ bool applyForBookImpl(const std::string& path, GfxRenderer& renderer) {
   }
   LOG_INF("SyncDef", "Applied deferred provider=%u progress %.4f to spine=%d page=%d/%d", deferred.provider,
           deferred.percentage, mapped->spineIndex, mapped->pageNumber, mapped->totalPages);
+  // The new local event IS the server's record (its anchor and origin time): remember the remote as
+  // its equivalent, so no later sync treats it as an upload still owed (a Smart retry included).
+  // A web reset is not: its start record still runs its acknowledgement handshake.
+  if (deferred.provider == 2 && !deferred.bookOrbitReset) {
+    const auto applied = BookOrbitSyncStateStore::readLocal(epub->getCachePath());
+    if (!applied.has || applied.timestamp != deferred.timestamp ||
+        !BookOrbitSyncStateStore::recordEquivalent(epub->getCachePath(), deferred.owner, deferred.document, applied,
+                                                   deferred.xpath, deferred.timestamp)) {
+      LOG_ERR("SyncDef", "Could not remember the applied position as BookOrbit's record");
+    }
+  }
   persistClear(/*disableQuickResume=*/true, &deferred);
   Storage.remove(SLEEP_FRAME_FILE);
   return true;

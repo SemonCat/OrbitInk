@@ -24,6 +24,7 @@
 #include "SdCardFontSystem.h"
 #include "SdFirmwareUpdateActivity.h"
 #include "SettingsList.h"
+#include "util/ProgressSyncSchedule.h"
 #include "StatusBarSettingsActivity.h"
 #include "TextSettingsActivity.h"
 #include "ZhTwBaseFont.h"
@@ -78,6 +79,12 @@ void SettingsActivity::rebuildSettingsLists() {
       }
       controlsSettings.push_back(setting);
     } else if (setting.category == StrId::STR_CAT_SYSTEM) {
+      // The periodic cadence applies only to the Aggressive reading sync mode; hidden otherwise
+      // (the web page hides its row the same way), its value kept for switching back.
+      if (setting.nameId == StrId::STR_PERIODIC_SYNC_INTERVAL &&
+          SETTINGS.readingSyncMode != ProgressSyncSchedule::Aggressive) {
+        continue;
+      }
       systemSettings.push_back(setting);
     }
   }

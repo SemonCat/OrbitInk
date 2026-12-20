@@ -3,6 +3,7 @@
 #ifndef SIMULATOR
 #include <Arduino.h>
 #include <HalGPIO.h>
+#include <HalPowerManager.h>
 #include <Logging.h>
 #include <X3BatteryGuard.h>
 
@@ -14,6 +15,13 @@ namespace {
 using X3BatteryGuard::Level;
 bool polled = false;
 uint32_t lastPoll = 0;
+#if defined(ORBITINK_TARGET_X4C) && ORBITINK_TARGET_X4C
+// X4C timer wake only: the fresh read-only CW2017 check of this headless run (checkTimerWake(), again
+// after the sync in recheck()). A timer wake never becomes an interactive boot, so this never
+// outlives the run it was read for; interactive boots keep the X4C's ungated behaviour.
+bool timerWake = false;
+bool timerWakeBatteryOk = true;
+#endif
 
 const char* name(Level level) {
   switch (level) {
@@ -45,7 +53,19 @@ bool checkAtBoot() {
   return X3BatteryGuard::sleepsNow(now);
 }
 
+void checkTimerWake() {
+#if defined(ORBITINK_TARGET_X4C) && ORBITINK_TARGET_X4C
+  // Before SD, stores, receipt and radio (main.cpp synchronizeProgressHeadlessly()). Low,
+  // implausible or unreadable: the wake syncs nothing and arms no new timer.
+  timerWake = true;
+  timerWakeBatteryOk = HalPowerManager::unattendedBatteryCheck();
+#endif
+}
+
 void recheck(bool rendering) {
+#if defined(ORBITINK_TARGET_X4C) && ORBITINK_TARGET_X4C
+  if (timerWake) timerWakeBatteryOk = HalPowerManager::unattendedBatteryCheck();
+#endif
   if (!gpio.deviceIsX3() || BatteryDiagnostics::gaugeBusy()) return;
   const auto before = X3BatteryGuard::current();
   if (!rendering) {
@@ -74,7 +94,14 @@ void poll() {
   note(before, X3BatteryGuard::check(false));
 }
 
-bool unattendedAllowed() { return X3BatteryGuard::allowsUnattended(X3BatteryGuard::current()); }
+bool unattendedAllowed() {
+#if defined(ORBITINK_TARGET_X4C) && ORBITINK_TARGET_X4C
+  if (timerWake && !timerWakeBatteryOk) return false;
+#endif
+  return X3BatteryGuard::allowsUnattended(X3BatteryGuard::current());
+}
+
+bool backgroundAllowed() { return unattendedAllowed() && HalPowerManager::unattendedBatteryCheck(); }
 
 bool critical() { return X3BatteryGuard::sleepsNow(X3BatteryGuard::current()); }
 
@@ -83,10 +110,12 @@ bool warning() { return X3BatteryGuard::warns(X3BatteryGuard::current()); }
 #else
 namespace LowBatteryGuard {
 bool checkAtBoot() { return false; }
+void checkTimerWake() {}
 void recheck(bool) {}
 void poll() {}
 void pollSoon() {}
 bool unattendedAllowed() { return true; }
+bool backgroundAllowed() { return true; }
 bool critical() { return false; }
 bool warning() { return false; }
 }  // namespace LowBatteryGuard

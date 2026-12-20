@@ -13,7 +13,9 @@
 //
 // One text line per event in /.crosspoint/sync-receipts.log (rotated once to .1.log at 8 KiB).
 // Written when the device is about to deep sleep (sleep entry, a timer wake, the two boot paths that
-// go straight back to sleep) and once per interactive boot -- never while reading. A line holds no
+// go straight back to sleep), once per interactive boot, and once per resume compare (Trigger::Resume,
+// src/util/ReadingResumeSync.cpp: started or refused for heap, with the heap it saw) -- never for
+// reading itself. A line holds no
 // book path, title, document hash, SSID, server URL, user name, device id or credential.
 //
 // `cycle` and `prev` come from RTC memory (HalPowerManager), which only a deep-sleep wake keeps:
@@ -21,7 +23,7 @@
 // was reset rather than waking from that sleep; a gap in cycle means events that left no line.
 namespace ProgressSyncReceipt {
 
-enum class Trigger : uint8_t { Sleep, Timer, UsbBoot, RejectedWake, Boot };
+enum class Trigger : uint8_t { Sleep, Timer, UsbBoot, RejectedWake, Boot, Resume };
 enum class Wifi : uint8_t { NotTried, Connected, Failed };
 
 struct Record {
@@ -58,6 +60,8 @@ inline const char* triggerName(Trigger trigger) {
       return "rejected-wake";
     case Trigger::Boot:
       return "boot";
+    case Trigger::Resume:
+      return "resume";
   }
   return "?";
 }

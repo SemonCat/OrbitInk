@@ -39,10 +39,7 @@ namespace BookOrbitAutoSync {
 namespace {
 
 
-bool userRequestedAbort() {
-  gpio.update();
-  return gpio.wasAnyPressed();
-}
+bool userRequestedAbort() { return ProgressSyncNetwork::inputInterrupted(); }
 
 bool connectToSavedWifi() {
   if (!ProgressSyncNetwork::connect()) return false;
@@ -187,6 +184,13 @@ struct SyncStateNote {
     }
     return BookOrbitSyncState::sameAsRemote(anchorsEqual, remote.isWebReset(), ownEvent, knownEquivalent);
   }
+  // Before any network: may this event still need an upload (BookOrbitSyncState::uploadOutstanding)?
+  bool uploadOutstanding() const {
+    if (!usable()) return false;
+    BookOrbitSyncState::Record stored;
+    const bool hasStored = BookOrbitSyncStateStore::load(cachePath, owner, document, stored);
+    return BookOrbitSyncState::uploadOutstanding(hasStored ? &stored : nullptr, owner, document, local, foreign);
+  }
   bool repeatSuppressed(const BookOrbitProgress& remote) const {
     if (!usable()) return false;
     BookOrbitSyncState::Record stored;
@@ -288,9 +292,11 @@ StandingResetResult handleStandingReset(BookOrbitSyncClient::Session& session, c
 
 // What runs on the progress session after the progress decision. Full: stats + bookmarks (open,
 // close, sleep, manual). StatsOnly: periodic timer wake -- stats only; bookmarks and the catalog
-// never run there (docs/periodic-progress-sync.md). Either way this happens exactly once per
-// window, on the session that is already open, before the caller's single disconnectWifi().
-enum class AfterProgress : uint8_t { Full, StatsOnly };
+// never run there (docs/periodic-progress-sync.md). None: the resume compare, which keeps the
+// reader waiting as briefly as possible; queued stats and bookmarks stay on the card for the next
+// close or sleep. Either way this happens at most once per window, on the session that is already
+// open, before the caller's single disconnectWifi().
+enum class AfterProgress : uint8_t { Full, StatsOnly, None };
 
 // Stats phase bounds per window (see BookOrbitStats::drainWindow()): other books' non-empty
 // queues after the current book, and one deadline for the whole phase.
@@ -307,6 +313,7 @@ constexpr uint32_t STATS_PHASE_BUDGET_MS = 15000;
 // OTHER_STATS_BOOKS_PER_WINDOW other owner-matching queued books, fairly rotated) runs once under
 // one deadline and stops at the first failure that would only repeat -- see drainWindow().
 void drainStats(BookOrbitSyncClient::Session& session, const std::string& epubPath, const AfterProgress after) {
+  if (after == AfterProgress::None) return;
   const std::string statsHash = ProgressSyncNetwork::binaryDocument(epubPath);
   if (BookOrbitStats::drainPossible() && !statsHash.empty()) {
     BookOrbitStats::WindowLimits limits;
@@ -342,8 +349,11 @@ ProgressSyncRetry::Outcome synchronizeProgress(const std::string& epubPath, GfxR
   using ProgressPullPolicy::RemoteState;
   using ProgressPullPolicy::SyncAction;
   using ProgressSyncRetry::Outcome;
-  const auto finish = [&epubPath](Outcome outcome) {
-    ProgressSyncRetry::record(ProgressSyncRetry::Provider::BookOrbit, epubPath, outcome);
+  // Whether a failure leaves a local position to upload: decided from the stored record before
+  // the network, then from the comparison itself once it was made (only a push leaves one).
+  ProgressSyncRetry::Upload upload;
+  const auto finish = [&epubPath, &upload](Outcome outcome) {
+    ProgressSyncRetry::record(ProgressSyncRetry::Provider::BookOrbit, epubPath, outcome, upload);
     return outcome;
   };
   // Low battery: no EPUB/hash work, radio or retry bookkeeping (the timer is not re-armed either).
@@ -426,6 +436,8 @@ ProgressSyncRetry::Outcome synchronizeProgress(const std::string& epubPath, GfxR
   draft.legacyAnchor = legacyPush ? legacyPush->xpath : std::string();
   draft.legacyPercentage = legacyPush ? legacyPush->percentage : 0.0f;
   const SyncStateNote note = std::move(draft);
+  upload.event = localTimestamp;
+  upload.pending = note.uploadOutstanding();
   epub.reset();
   if (renderer) {
     if (auto* fcm = renderer->getFontCacheManager()) fcm->forceReleaseTransientCaches();
@@ -532,6 +544,8 @@ ProgressSyncRetry::Outcome synchronizeProgress(const std::string& epubPath, GfxR
           static_cast<long long>(remote.timestamp), hasDeferred ? "" : "none ",
           hasDeferred ? deferred.percentage : 0.0f,
           static_cast<unsigned long long>(hasDeferred ? deferred.timestamp : 0), static_cast<unsigned>(action));
+  // The comparison was made: only a push still to be confirmed leaves an upload behind.
+  upload.pending = action == SyncAction::PushLocal && !note.foreign;
 
   if (action == SyncAction::PullRemote && keptStillHolds(note, hasLocal, localTimestamp, localLegacy, remote, bookOpen)) {
     // Neither staged again (no handoff, no sleep-frame or quick-resume churn) nor pushed over:
@@ -544,7 +558,11 @@ ProgressSyncRetry::Outcome synchronizeProgress(const std::string& epubPath, GfxR
   }
 
   if (action == SyncAction::PullRemote) {
-    const bool staged = ProgressSyncDeferred::stage(remoteCandidate);
+    // A headless retry of a closed book never evicts the open book's staged remote: not staged now,
+    // and nothing is owed (upload.pending is false), so the chain ends; the book's next sync pulls it.
+    const bool evicts = renderer == nullptr && ProgressSyncDeferred::wouldEvictOpenBook(remoteCandidate);
+    if (evicts) LOG_INF("BOAuto", "Sync: newer remote kept on the server; the open book's staged position stays");
+    const bool staged = !evicts && ProgressSyncDeferred::stage(remoteCandidate);
     if (staged) note.state(State::Pending, Reason::RemoteNewerStaged, &remote);
     drainStats(session, epubPath, after);
     disconnectWifi();
@@ -892,6 +910,16 @@ void syncOnSleep(GfxRenderer& renderer) {
   }
   // synchronizeProgress's Session and TLS transport have been destroyed before layout work.
   if (!ProgressSyncNetwork::active()) ProgressSyncDeferred::applyForBook(path, renderer);
+}
+
+ResumeResult syncOnResume(const std::string& epubPath, GfxRenderer& renderer) {
+  const auto outcome = synchronizeProgress(epubPath, &renderer, /*buildIfMissing=*/false, AfterProgress::None);
+  if (outcome == ProgressSyncRetry::Outcome::Confirmed) KOReaderAutoSync::recordProviderSuccess(false);
+  ResumeResult result;
+  result.interrupted = ProgressSyncNetwork::interrupted();
+  DeferredProgress staged;
+  result.remoteStaged = ProgressSyncDeferred::pendingForBook(epubPath, staged);
+  return result;
 }
 
 void syncHeadlessly(const std::string& epubPath) {

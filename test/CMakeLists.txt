@@ -96,6 +96,7 @@ add_subdirectory(dictionary)
 add_subdirectory(epub_ports)
 
 add_subdirectory(progress_sync_retry)
+add_subdirectory(reading_sync_mode)
 add_subdirectory(progress_mapper_chapter_safe)
 add_subdirectory(secure_sync_transport)
 add_subdirectory(firmware_update)

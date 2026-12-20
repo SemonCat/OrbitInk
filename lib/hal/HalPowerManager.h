@@ -9,6 +9,7 @@
 #include <cassert>
 
 #include "HalGPIO.h"
+#include "TimerWakePolicy.h"
 
 class HalPowerManager;
 extern HalPowerManager powerManager;  // Singleton
@@ -62,6 +63,20 @@ class HalPowerManager {
   // Deep sleeps entered since the last reset that was not a deep-sleep wake, in the same RTC
   // memory. Back at 0 means RTC power or state was lost (power cut, brownout, panic, restart).
   static uint32_t retainedSleepCycles();
+  // Small words the firmware keeps across deep sleep in the same RTC memory (0 after any other
+  // reset). ProgressSyncSchedule owns the slots: the user's sleep anchor and the armed retry.
+  static constexpr uint8_t RETAINED_WORDS = 3;
+  static uint64_t retainedWord(uint8_t slot);
+  static void setRetainedWord(uint8_t slot, uint64_t value);
+  // The RTC counter in microseconds. It keeps counting through deep sleep (and timer wakes) and
+  // restarts at power-on, so a difference is only meaningful with an anchor kept in RTC memory.
+  static uint64_t rtcClockMicros();
+  // Battery check for new unattended work (timer wakes, their re-arm, the resume compare), fresh
+  // on every call. X4C: two read-only CW2017 voltage readings (lib/hal/TimerWakePolicy.h); other
+  // boards answer true here (the X3 has X3BatteryGuard).
+  static bool unattendedBatteryCheck();
+  // Whether this board can arm a deep-sleep timer at all (X3, X4C; never the C3 X4).
+  static timer_wake::Target timerTarget(const HalGPIO& gpio);
 
   // Get battery percentage (range 0-100)
   uint16_t getBatteryPercentage() const;

@@ -16,6 +16,7 @@
 #include "ReaderFontSizes.h"
 #include "activities/settings/SettingsActivity.h"
 #include "util/DictionaryRegistry.h"
+#include "util/ProgressSyncSchedule.h"
 
 // Build the font family setting dynamically. When registry is non-null, SD card fonts
 // are appended after the built-in fonts. Otherwise only built-in fonts are listed.
@@ -348,11 +349,20 @@ void forEachBaseSetting(Fn&& fn) {
          StrId::STR_TIME_TO_SLEEP, &CrossPointSettings::sleepTimeoutMinutes,
          {CrossPointSettings::MIN_SLEEP_TIMEOUT_MINUTES, CrossPointSettings::MAX_SLEEP_TIMEOUT_MINUTES, 1},
          "sleepTimeoutMinutes", StrId::STR_CAT_SYSTEM));
-  fn(SettingInfo::Enum(StrId::STR_PERIODIC_SYNC_INTERVAL, &CrossPointSettings::periodicSyncInterval,
-                       {StrId::STR_STATE_OFF, StrId::STR_SYNC_EVERY_30_MINUTES, StrId::STR_SYNC_EVERY_1_HOUR,
-                        StrId::STR_SYNC_EVERY_3_HOURS, StrId::STR_SYNC_EVERY_6_HOURS,
-                        StrId::STR_SYNC_EVERY_12_HOURS, StrId::STR_SYNC_EVERY_24_HOURS},
-                       "periodicSyncInterval", StrId::STR_CAT_SYSTEM));
+  // Reading sync mode: exactly three choices, values ProgressSyncSchedule::Mode. Migrated and
+  // validated in CrossPointSettings::fromJson() (the generic clamp runs first).
+  fn(SettingInfo::Enum(StrId::STR_READING_SYNC_MODE, &CrossPointSettings::readingSyncMode,
+                       {StrId::STR_SYNC_MODE_SAVER, StrId::STR_SYNC_MODE_SMART, StrId::STR_SYNC_MODE_AGGRESSIVE},
+                       "readingSyncMode", StrId::STR_CAT_SYSTEM));
+  // The Aggressive cadence: positive intervals only, so no index means Off. Shown on the device and
+  // the web page only while the mode is Aggressive; persisted by hand in toJson()/fromJson().
+  fn(SettingInfo::DynamicEnum(
+      StrId::STR_PERIODIC_SYNC_INTERVAL,
+      {StrId::STR_SYNC_EVERY_30_MINUTES, StrId::STR_SYNC_EVERY_1_HOUR, StrId::STR_SYNC_EVERY_3_HOURS,
+       StrId::STR_SYNC_EVERY_6_HOURS, StrId::STR_SYNC_EVERY_12_HOURS, StrId::STR_SYNC_EVERY_24_HOURS},
+      [] { return ProgressSyncSchedule::cadenceChoice(SETTINGS.periodicSyncInterval); },
+      [](uint8_t choice) { SETTINGS.periodicSyncInterval = ProgressSyncSchedule::cadenceFromChoice(choice); },
+      "aggressiveSyncInterval", StrId::STR_CAT_SYSTEM));
   fn(SettingInfo::Toggle(StrId::STR_SHOW_HIDDEN_FILES, &CrossPointSettings::showHiddenFiles, "showHiddenFiles",
                          StrId::STR_CAT_SYSTEM));
   fn(SettingInfo::Enum(StrId::STR_FILE_BROWSER_VIEW, &CrossPointSettings::fileBrowserView,
