@@ -22,9 +22,9 @@ Verification (fails closed):
   * ELF: one strong project esp_app_desc, no C3 eFuse shim, Xtensa panic capture linked, and a
     strong verifyRollbackLater (OTA confirmation deferred to the end of setup());
   * --reproduce: a clean second build must produce a byte-identical firmware.bin;
-  * --nightly-kai ASSET (paired Nightly CI only): the pinned OrbitInk Kai asset is verified before
-    the build and must be linked exactly once into an orbitink-x4c-nightly image; without it the
-    image must not contain the asset (scripts/orbitink_kai.py).
+  * --nightly-kai ASSET (paired Nightly CI only): the pinned OrbitInk Kai UI subset is verified
+    before the build and must be linked exactly once, without the full asset, into an
+    orbitink-x4c-nightly image; without it the image must contain neither (scripts/orbitink_kai.py).
 """
 
 from __future__ import annotations
@@ -361,7 +361,7 @@ def build(pio: str, root: Path, snap: dict, log_path: Path, kai: Path | None = N
 
 
 def release(root: Path, pio: str, reproduce: bool, kai: Path | None = None) -> dict:
-    """kai: path of the pinned OrbitInk Kai asset (paired Nightly only, scripts/orbitink_kai.py)."""
+    """kai: path of the pinned OrbitInk Kai UI subset (paired Nightly only, scripts/orbitink_kai.py)."""
     started = time.monotonic()
     snap = snapshot(root)
     version = read_crosspoint_version(root)
@@ -370,8 +370,9 @@ def release(root: Path, pio: str, reproduce: bool, kai: Path | None = None) -> d
     validate_x4c_ini((root / "platformio.ini").read_text(encoding="utf-8"))
     validate_partitions((root / "partitions_x4c.csv").read_text(encoding="utf-8"))
     if kai is not None:
-        # Before any build: the exact pinned bytes, outside the checkout, for the Nightly channel.
-        kai = kai_gate(orbitink_kai.verify_asset_file, Path(kai), root)[0]
+        # Before any build: the exact pinned UI subset bytes, outside the checkout, with a pin that
+        # is current for this checkout's zh-TW strings, for the Nightly channel.
+        kai = kai_gate(orbitink_kai.verify_nightly_asset, Path(kai), root)[0]
         kai_gate(orbitink_kai.require_nightly_config, root, "x4c")
     out = root / "dist" / "x4c"
     out.mkdir(parents=True, exist_ok=True)
@@ -418,8 +419,8 @@ def main(argv=None) -> int:
     parser.add_argument("--pio", help="pio executable (default: ORBITINK_PIO, PATH, ~/.platformio)")
     parser.add_argument("--reproduce", action="store_true", help="clean rebuild and require identical bytes")
     parser.add_argument("--nightly-kai", type=Path, metavar="ASSET",
-                        help="paired Nightly only: embed the pinned OrbitInk Kai asset "
-                             "(from scripts/orbitink_kai.py fetch; never for stable or ordinary builds)")
+                        help="paired Nightly only: embed the pinned OrbitInk Kai UI subset "
+                             "(from scripts/orbitink_kai.py subset; never for stable or ordinary builds)")
     args = parser.parse_args(argv)
     try:
         release(REPO_ROOT, find_pio(args.pio), args.reproduce, args.nightly_kai)

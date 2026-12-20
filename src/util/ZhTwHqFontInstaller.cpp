@@ -9,6 +9,7 @@
 #include <Logging.h>
 #include <Memory.h>
 #include <SdCardFont.h>
+#include <EmbeddedFontAsset.h>
 #include <SdCardFontRegistry.h>
 #include <VectorFontSupport.h>
 #include <mbedtls/sha256.h>
@@ -19,6 +20,7 @@
 
 #include "CrossPointSettings.h"
 #include "CustomZhTwProfile.h"
+#include "ZhTwBaseFont.h"
 #include "network/OtaChannel.h"
 #include "util/LowBatteryGuard.h"
 #include "util/TaskWatchdog.h"
@@ -40,14 +42,16 @@ enum class Check : uint8_t { Match, Mismatch, Cancelled, Oom };
 
 bool cancelled(const Installer::Hooks& hooks) { return hooks.cancel != nullptr && *hooks.cancel; }
 
-const char* familyRoot(const char* family) {
-  const char* root = SdCardFontRegistry::findFamilyRoot(family);
+const char* familyRoot(const ZhTwHqFont::Package& p) {
+  if (p.root != nullptr) return p.root;
+  const char* root = SdCardFontRegistry::findFamilyRoot(p.family);
   return root != nullptr ? root : SdCardFontRegistry::defaultWriteRoot();
 }
 
 void finalPath(const ZhTwHqFont::Package& p, const char* name, char* out) {
-  snprintf(out, PATH_MAX_LEN, "%s/%s/%s", familyRoot(p.family), p.family, name);
+  snprintf(out, PATH_MAX_LEN, "%s/%s/%s", familyRoot(p), p.family, name);
 }
+void badPath(const char* name, char* out) { snprintf(out, PATH_MAX_LEN, "%s/%s.bad", ZhTwHqFont::STAGING_DIR, name); }
 void stagedPath(const char* name, char* out) { snprintf(out, PATH_MAX_LEN, "%s/%s", ZhTwHqFont::STAGING_DIR, name); }
 void partPath(const char* name, char* out) { snprintf(out, PATH_MAX_LEN, "%s/%s.part", ZhTwHqFont::STAGING_DIR, name); }
 
@@ -109,6 +113,12 @@ Check fileMatches(const char* path, const ZhTwHqFont::File& spec, const Installe
   return result;
 }
 
+// A file the font registry reads (a .cpfont or a vector font), as opposed to the base font's .oief.
+bool registryFont(const char* name) {
+  const size_t n = std::strlen(name);
+  return SdCardFontRegistry::isVectorFontFilename(name) || (n > 7 && std::strcmp(name + n - 7, ".cpfont") == 0);
+}
+
 Result fromCheck(const Check c) { return c == Check::Cancelled ? Result::CANCELLED : Result::OOM; }
 
 #if !defined(SIMULATOR)
@@ -157,6 +167,26 @@ const ZhTwHqFont::Package* boardPackage() {
 }
 
 void armFirstHome() { armed = true; }
+
+bool verifyFile(const char* path, const ZhTwHqFont::File& spec) {
+  volatile uint64_t done = 0;
+  volatile uint64_t total = 0;
+  return fileMatches(path, spec, Installer::Hooks{}, done, total) == Check::Match;
+}
+
+bool beginBaseAutoRun(const bool fontAvailable) {
+  if (!armed) return false;
+  const bool batteryOk = LowBatteryGuard::unattendedAllowed() && !LowBatteryGuard::warning();
+  if (!ZhTwBaseFont::shouldAutoStart(embedded_font::needsSdFont(), fontAvailable, true,
+                                     SETTINGS.zhTwBaseFontAutoDone != 0, batteryOk)) {
+    return false;
+  }
+  armed = false;  // this boot's first-Home run; the HQ run waits for a later cold boot
+  SETTINGS.zhTwBaseFontAutoDone = 1;
+  SETTINGS.saveToFile();
+  LOG_INF("HQF", "First Home without the basic Chinese font: offering it");
+  return true;
+}
 
 bool takeFirstHome() {
   const bool was = armed;
@@ -272,13 +302,16 @@ Result Installer::inspect(const Hooks& hooks) {
   // (SdCardFontRegistry::preferVectorFile): that folder is the user's, leave it alone.
   // On the X4C a vector file would also take over a .cpfont-only family (the registry renders the
   // vector file first), so there any foreign vector file in the folder stops the run.
+  // A package of files the registry never reads (the base font) competes with nothing there.
   bool packageHasVector = false;
+  bool packageHasRegistryFont = false;
   for (size_t i = 0; i < package_.count; ++i) {
     packageHasVector = packageHasVector || SdCardFontRegistry::isVectorFontFilename(package_.files[i].name);
+    packageHasRegistryFont = packageHasRegistryFont || registryFont(package_.files[i].name);
   }
-  if (packageHasVector || CROSSPOINT_VECTOR_FONTS) {
+  if (packageHasRegistryFont && (packageHasVector || CROSSPOINT_VECTOR_FONTS)) {
     char dirP[PATH_MAX_LEN];
-    snprintf(dirP, sizeof(dirP), "%s/%s", familyRoot(package_.family), package_.family);
+    snprintf(dirP, sizeof(dirP), "%s/%s", familyRoot(package_), package_.family);
     HalFile dir = Storage.open(dirP);
     if (dir && dir.isDirectory()) {
       char name[128];
@@ -311,7 +344,22 @@ Result Installer::inspect(const Hooks& hooks) {
       const Check c = fileMatches(finalP, spec, hooks, done_, total_);
       if (c == Check::Cancelled || c == Check::Oom) return fromCheck(c);
       facts.finalMatches = c == Check::Match;
-    } else {
+      // A damaged copy under a content-addressed name (an interrupted offline copy): set aside, kept
+      // once, and fetched again. Every other package never touches a file it did not verify.
+      if (!facts.finalMatches && package_.replaceMismatch) {
+        char badP[PATH_MAX_LEN];
+        badPath(spec.name, badP);
+        if (!Storage.exists(ZhTwHqFont::STAGING_DIR) && !Storage.mkdir(ZhTwHqFont::STAGING_DIR)) return Result::SD_ERROR;
+        if (Storage.exists(badP)) Storage.remove(badP);
+        if (!Storage.rename(finalP, badP)) {
+          LOG_ERR("HQF", "Cannot move the damaged %s aside", finalP);
+          return Result::SD_ERROR;
+        }
+        LOG_ERR("HQF", "%s failed the check; moved to %s and fetched again", finalP, badP);
+        facts.finalExists = false;
+      }
+    }
+    if (!facts.finalExists) {
       if (Storage.exists(stagedP)) {
         const Check c = fileMatches(stagedP, spec, hooks, done_, total_);
         if (c == Check::Cancelled || c == Check::Oom) return fromCheck(c);
@@ -489,7 +537,7 @@ Result Installer::downloadOne(const size_t index, const Hooks& hooks) {
 Result Installer::commit() {
   if (!inspected_) return Result::VERIFY;
   phase_ = Phase::Installing;
-  const char* root = familyRoot(package_.family);
+  const char* root = familyRoot(package_);
   char dirP[PATH_MAX_LEN];
   snprintf(dirP, sizeof(dirP), "%s/%s", root, package_.family);
   if (!Storage.exists(dirP) && !Storage.mkdir(dirP)) {

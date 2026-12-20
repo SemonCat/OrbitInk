@@ -8,11 +8,17 @@ reads Chinese EPUBs: no fonts folder, network, copy or download is needed.
 Each board can additionally download a higher-quality font once, see [zh-tw-hq-font.md](zh-tw-hq-font.md);
 the embedded font stays the offline fallback.
 
+Nightlies after build 4501 embed only the **UI subset** of OrbitInk Kai (896 glyphs, 57,836 bytes
+instead of 1,092,536): enough for every fixed zh-TW UI string, not for book text. See
+[Nightly after 4501: the UI subset](#nightly-after-4501-the-ui-subset).
+
 ## Who builds and signs it
 
-- **Paired Nightly: embedded by default.** Every X3 and X4C Nightly that CI builds from this
-  change onward embeds OrbitInk Kai: the exact asset of the reviewed 1.4.0 stable images, taken
-  from a pinned public input (see [Nightly: the pinned public input](#nightly-the-pinned-public-input)).
+- **Paired Nightly: embedded by default.** Nightlies after build 4002 up to build 4501 embed the
+  exact OrbitInk Kai asset of the reviewed 1.4.0 stable images, taken from a pinned public input (see
+  [Nightly: the pinned public input](#nightly-the-pinned-public-input)). Every X3 and X4C Nightly
+  that CI builds after 4501 embeds only the pinned UI subset cut from that same asset, never the
+  full asset (see [Nightly after 4501: the UI subset](#nightly-after-4501-the-ui-subset)).
   Nightly build 4002 and every earlier Nightly are ordinary images without the font.
 - **Everything else stays plain.** A plain `pio run`, and the release scripts without
   `--nightly-kai`, build exactly the ordinary images. The release scripts refuse the build
@@ -62,33 +68,104 @@ dd if=OrbitInk-1.4.0-x3.bin of=OrbitInkKai-a6dffac61a87.oief bs=1 skip=259432 co
 sha256sum OrbitInkKai-a6dffac61a87.oief  # a6dffac6...3e140ea9
 ```
 
+The same bytes are published by themselves as
+`https://github.com/SemonCat/OrbitInk/releases/download/orbitink-fonts-base-v1/OrbitInkKai-a6dffac61a87.oief`,
+and a device keeps its copy at `/fonts/OrbitInkKai/OrbitInkKai-a6dffac61a87.oief` on the SD card
+(how the firmware obtains and uses it: [zh-tw-hq-font.md](zh-tw-hq-font.md)). That copy is the
+same pinned size and SHA-256; the Nightly build never downloads it from there.
+
+## Nightly after 4501: the UI subset
+
+Nightly images after build 4501 link a subset of the asset above, pinned in
+`scripts/orbitink_kai_ui.json` (generated, never edited by hand):
+
+| | |
+|---|---|
+| Asset | `OrbitInkKai-9d4dde5cc4ce.oief`, 57,836 bytes (5.3% of 1,092,536) |
+| SHA-256 | `9d4dde5cc4ce4d69dbf66b71a1c3dd5f73d6b246ddda0c6ec48d85b93ad2d741` |
+| Glyphs | 896 of 16,313 (the limit is fewer than 3,000) |
+| Cut from | `OrbitInkKai-a6dffac61a87.oief` above, after its whole-source and asset digests verify |
+
+It is the same font, not a new rendering: same family name (`OrbitInkKai`), master size, line
+metrics and probability table, and each kept glyph's box, advance and coded bits are copied
+verbatim, so every kept glyph decodes and renders bit for bit as in the full asset (including the
+X4C 2-bit reader path). Only the code point map, records and stream offsets are rebuilt, in exactly
+the packer's layout: from all 16,313 glyphs the same writer reproduces the full asset byte for byte.
+Its font ids differ from the full asset's (they hash the content), so section caches never mix them.
+
+The code point set is derived from the checkout, then kept where the full asset has a glyph:
+
+- every code point of every string in `lib/I18n/translations/chinese-traditional.yaml` (including
+  `_language_name`) and `lib/I18n/translations/english.yaml` (gen_i18n.py's fallback for any key
+  zh-TW lacks);
+- every code point of every C/C++ string literal in the tracked files under `src/` and `lib/`,
+  except `lib/Epub/` (EPUB entity and text decoding: book content) and the translation files;
+- the whole blocks ASCII (U+0020 to U+007E), General Punctuation (U+2000 to U+206F), CJK Symbols
+  and Punctuation (U+3000 to U+303F) and Halfwidth and Fullwidth Forms (U+FF00 to U+FFEF).
+
+A string with a CJK code point (`utf8IsCjkCodepoint`, or the test of
+`check_zh_tw_embedded_glyphs.py`) is drawn by the embedded font as a whole, so every one of its code
+points must be in the full asset; a missing one stops the derivation. Dynamic text (titles, authors,
+book content) is outside the set; [zh-tw-hq-font.md](zh-tw-hq-font.md) describes how the firmware
+draws it.
+
+Reproduce, generate or check it (all directories outside the checkout):
+
+```sh
+python3 scripts/orbitink_kai.py fetch --out-dir <dir>
+python3 scripts/orbitink_kai.py subset --base <dir>/OrbitInkKai-a6dffac61a87.oief --out-dir <dir2>
+#   prints <dir2>/OrbitInkKai-9d4dde5cc4ce.oief; refuses unless it is exactly the pinned subset
+python3 scripts/orbitink_kai.py check-subset --asset <dir2>/OrbitInkKai-9d4dde5cc4ce.oief \
+    --base <dir>/OrbitInkKai-a6dffac61a87.oief   # pin, checkout coverage and a byte-exact rebuild
+python3 scripts/orbitink_kai.py check-firmware --nightly --firmware firmware.bin
+```
+
+**When translations or fixed UI strings change.** If a change adds or drops a code point,
+`subset` (CI's step), `--nightly-kai` and the offline test `CommittedUiPin` in
+`scripts/test_orbitink_kai.py` fail and name the code points. Refresh the pin and commit it with the
+change:
+
+```sh
+python3 scripts/orbitink_kai.py subset --base <dir>/OrbitInkKai-a6dffac61a87.oief --out-dir <dir2> --refresh
+git add scripts/orbitink_kai_ui.json   # new name, digest, size and code points; review the diff
+```
+
+Rewording with characters already in the set needs no refresh. CI never refreshes the pin.
+
 Then build a Nightly image as CI does: with `platformio.local.ini` naming the board's Nightly
 channel (`x3_ota_channel = orbitink-x3-nightly`, `x4c_ota_channel = orbitink-x4c-nightly`), run
-`python3 scripts/release_x3_zh_tw.py --cold --nightly-kai <dir>/OrbitInkKai-a6dffac61a87.oief` or
+`python3 scripts/release_x3_zh_tw.py --cold --nightly-kai <dir2>/OrbitInkKai-9d4dde5cc4ce.oief` or
 `python3 scripts/release_x4c_zh_tw.py --nightly-kai <same path>`. Each corresponding-source archive
-records this input under `embedded_font` in `SOURCE-PROVENANCE.json` and contains this page,
-`scripts/orbitink_kai.py` and the licence. The asset itself is not in the source archive; it comes
-from the pinned release above.
+records this input under `embedded_font` in `SOURCE-PROVENANCE.json` (the subset pin and the full
+asset with its public source) and contains this page, `scripts/orbitink_kai.py`,
+`scripts/orbitink_kai_ui.json`, the translations and sources it is derived from, and the licence.
+Neither asset is in the source archive; both come from the pinned release above.
 
 Checks, all fail closed (`scripts/orbitink_kai.py`, `scripts/orbitink_ci.py`):
 
-- before the build: `scripts/check_zh_tw_embedded_glyphs.py --asset` confirms that every code
-  point of every CJK zh-TW UI string has a glyph in the pinned asset (a new string with a glyph
-  the font lacks stops the Nightly); the asset file has the pinned name, size and SHA-256, lies
-  outside the checkout, and the configured channel is the Nightly; the PlatformIO script accepts
-  the variable in a release build only with that marker and that exact digest;
-- after the build: the asset is in the image exactly once, under the Nightly identity;
-- staging and again before the signing key is written: the image contains the asset exactly once,
-  and the private build record names this pin at exactly that image offset;
+- before the build: the full asset has the pinned name, size and SHA-256 (after the whole source
+  image); `subset` rederives the set from the checkout and requires exactly the pinned code points
+  and digest; `scripts/check_zh_tw_embedded_glyphs.py --asset` confirms on the subset that every
+  code point of every CJK zh-TW UI string has a glyph; `--nightly-kai` requires the subset file's
+  pinned name, size and SHA-256, a valid OIEF of exactly the pinned code points, a pin still current
+  for the checkout, a path outside the checkout, and the board's Nightly channel; the PlatformIO
+  script accepts the variable in a release build only with the marker naming the digest of
+  `scripts/orbitink_kai_ui.json`, and only that exact asset (the full asset is refused);
+- after the build: the subset is in the image exactly once and the full asset not at all, under the
+  Nightly identity;
+- staging and again before the signing key is written: the same image check, and the private build
+  record names the subset pin at exactly that image offset;
 - before signing and again before anything is uploaded, on the public release files only
-  (`publish` never reads the private staging record): the image contains the asset exactly once,
-  `SOURCE-PROVENANCE.json` is for this image and names the pin at that offset, the source archive
-  carries the licence, `scripts/orbitink_kai.py` and this page, and the licence (staged, at the top
-  of the ZIP and under `licenses/project/licenses/` in it) is the reviewed text; the ZIP's copy of
-  the source archive must equal the published one.
+  (`publish` never reads the private staging record): the image contains the subset exactly once
+  and no full asset, `SOURCE-PROVENANCE.json` is for this image and names the subset pin at that
+  offset, the source archive carries the licence, `scripts/orbitink_kai.py`,
+  `scripts/orbitink_kai_ui.json` and this page, and the licence (staged, at the top of the ZIP and
+  under `licenses/project/licenses/` in it) is the reviewed text; the ZIP's copy of the source
+  archive must equal the published one.
 
 The size, target, board, build, version and SDK checks, the paired publication and every
-legacy URL are unchanged.
+legacy URL are unchanged. Plain builds contain neither asset; stable images keep their own
+reviewed path (above), unchanged.
 
 ## Shipping the notices
 
@@ -136,7 +213,7 @@ X4C-only release Latest: X3 devices would find no X3 manifest and get no stable 
 - It is renamed because the original reserves the names "原俠" and "GuanKiap". Licence and
   attribution are in [licenses/OrbitInkKai-OFL.txt](../licenses/OrbitInkKai-OFL.txt);
   ship that file with every image built this way.
-- What it contains:
+- What it contains (the full asset; Nightlies after 4501 carry the UI subset above):
   - every code point of the seven `.cpfont` files (16,313 glyphs) plus the zh-TW UI strings;
   - one 1-bit master at 44 px per em, compressed to about 1.09 MB;
   - a per-glyph scaler on the device for all seven sizes, with no SD or PSRAM needed.

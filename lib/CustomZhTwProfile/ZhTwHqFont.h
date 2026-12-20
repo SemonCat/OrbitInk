@@ -30,6 +30,13 @@ struct Package {
   const File* files;
   size_t count;
   const char* baseUrl = BASE_URL;  // release folder the files are fetched from
+  // Fixed font root for the family folder ("/fonts"); nullptr: the root the registry uses for the
+  // family, else its default write root.
+  const char* root = nullptr;
+  // A file in the family folder with a package name that fails the check is moved aside (to
+  // STAGING_DIR/<name>.bad) and fetched again, instead of stopping the run as a CONFLICT. Only for
+  // a content-addressed name no other file can legitimately carry (the base font).
+  bool replaceMismatch = false;
 };
 
 // X3: OrbitInk Kai HD, 2-bit v4 .cpfont files with the public charset. 14 pt serves the UI.
@@ -224,6 +231,12 @@ constexpr OfferStep offerStep(const bool startsByItself, const uint32_t elapsedM
   if (confirm) return OfferStep::Connect;
   return startsByItself && elapsedMs >= AUTO_START_DELAY_MS ? OfferStep::Connect : OfferStep::Wait;
 }
+
+// The font screens close on a key press (skip, cancel, done) but leave only once no key is held,
+// on the frame of the release, so neither the release nor a held key's long-press timer reaches the
+// screen underneath, the book the reader opens next, or Home. A key pressed after that belongs to
+// the next screen.
+constexpr bool leaveNow(const bool closeRequested, const bool anyKeyHeld) { return closeRequested && !anyKeyHeld; }
 
 // Boot or a font change: KaiPixel did not load (no PSRAM this boot, a refused allocation, a bad
 // file). A KaiPixel the user picked keeps its selection and size for a later boot; this boot reads

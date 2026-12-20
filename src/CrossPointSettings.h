@@ -452,6 +452,15 @@ class CrossPointSettings : public PersistableStore<CrossPointSettings> {
   // 1 while the applied KaiPixel replaced a managed KaiVector: if KaiPixel later does not load,
   // the reader goes back to KaiVector (still on the card) instead of the embedded font.
   uint8_t zhTwHqFontReplacedLegacy = 0;
+  // Basic Chinese font on the SD card (ZhTwBaseFont.h; UI-subset images only): its automatic
+  // first-Home offer was shown once (saved before any network use; Settings is the retry), and the
+  // one recovery attempt from the previous app slot ran (saved before it starts).
+  uint8_t zhTwBaseFontAutoDone = 0;
+  uint8_t zhTwBaseFontRecoveryDone = 0;
+  // The reader's prompt for the basic Chinese font was declined (Back at the offer or the network
+  // list): not shown again on later opens and wakes. Settings stays the retry; cleared once the
+  // font is attached, so a font that later goes missing is prompted for once more.
+  uint8_t zhTwBaseFontPromptDeclined = 0;
   // The first-run BookOrbit setup guide was handled: the user chose "Later", or BookOrbit was seen fully
   // configured once. Set once, never cleared (clearing credentials does not reset it); separate from the
   // credentials. See BookOrbitSetupPolicy.h and BookOrbitSetupGuideActivity::recordHandledIfConfigured.

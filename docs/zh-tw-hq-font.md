@@ -1,7 +1,8 @@
 # zh-TW high-quality font (download once per board)
 
-The embedded OrbitInk Kai keeps every zh-TW image readable offline. On top of it, each board can
-download one fixed high-quality font package and read with it:
+The embedded OrbitInk Kai keeps every zh-TW image readable offline (images that embed only its UI
+subset read book text with the basic Chinese font on the card, see below). On top of it, each board
+can download one fixed high-quality font package and read with it:
 
 | Board | Family folder | Files | Release |
 |---|---|---|---|
@@ -18,6 +19,96 @@ download one fixed high-quality font package and read with it:
   exact Content-Length, no chunked bodies, a 20 s idle timeout, and the watchdog fed. Font caches are
   released before every TLS connection. TLS peers are not verified, as in every request this firmware
   makes; the compiled-in SHA-256 is what authenticates the bytes.
+
+## Basic Chinese font (UI-subset images)
+
+Nightly images embed only the UI subset of OrbitInk Kai (every fixed zh-TW UI string, fewer than
+3,000 glyphs; see [zh-tw-embedded-font.md](zh-tw-embedded-font.md)). Book text needs the full
+OrbitInk Kai, which these images read from the SD card. Legacy images that embed the full font,
+and plain images without it, behave as before and never use this file.
+
+| | |
+|---|---|
+| File on the card | `/fonts/OrbitInkKai/OrbitInkKai-a6dffac61a87.oief` (exactly this path) |
+| Size / SHA-256 | 1,092,536 bytes, `a6dffac61a870c51dfb406906c16edd065da2e543a826bba7aff87213e140ea9` |
+| Download | `https://github.com/SemonCat/OrbitInk/releases/download/orbitink-fonts-base-v1/OrbitInkKai-a6dffac61a87.oief` |
+
+It is the exact asset of the earlier full images, so rendering, metrics, font ids and section caches
+are those of the full embedded font. Name, size and SHA-256 are compiled in
+(`lib/CustomZhTwProfile/ZhTwBaseFont.h`).
+
+**How it gets onto the card** (the first that applies):
+
+1. **Offline copy.** Copy the file to the path above with a computer. At the next boot it is checked
+   (SHA-256, about a second, once) and used.
+2. **Upgrade from a full image.** On the first boot after an OTA from a full image (such as Nightly
+   4501), the previous app slot still holds the asset. While the card has no usable copy (missing or
+   failing its check), the firmware looks for it at the 4501 offsets (X3 262688, X4C 288576), else by
+   scanning the slot for its header. The slot is only read. The bytes must match the pinned SHA-256
+   in flash before anything is written. They are then written to the staging folder, checked again
+   from the card and moved into place like a download. Nothing is downloaded, and only the staging
+   file and the pinned name are written. The card needs the file size plus 4 MiB free.
+   `zhTwBaseFontRecoveryDone` is saved before each attempt, so a crash or power loss during one
+   never repeats it. A slot without the asset is scanned once. When the asset was found but the card
+   failed (full, a write or check error), the marker is cleared and the next boot tries again, as
+   long as that slot still holds it.
+3. **Download.** On the first armed Home (`zhTwBaseFontAutoDone`, saved before any network use),
+   a subset image without the font offers it before the optional HQ font. The screen shows the size
+   and the offline copy path. Confirm connects and Back skips. It never connects or counts down by
+   itself, even with a saved network, so a wake never brings up Wi-Fi uninvited. The HQ offer waits
+   for a later boot. **Settings → Reader → 中文字型** is the retry; it also checks a copied file. Downloads
+   use the HQ installer: staging, resume, free-space check and the TLS rules below.
+
+**Without it** the UI stays fully readable from the embedded subset, and no setting is lost:
+
+- The zh-TW profile still applies on a blank card. The reader font setting is OrbitInk Kai (or keeps
+  `GuanKiapTsingKhai`, KaiPixel and every other choice), but OrbitInk Kai does not load for book
+  text. The subset never stands in for book text. Books read with the built-in font this boot, and
+  the selection stays for when the font is there.
+- Opening an EPUB or TXT book shows the same offer as a prompt (download or offline copy), at most
+  once per boot. Back at the offer declines it (`zhTwBaseFontPromptDeclined`) and opens the book
+  with the built-in font; the book stays open. After Confirm, Back at the network list also records
+  the decline, but leaving the Wi-Fi screen currently restarts the device to Home (the book is not
+  reopened). After a decline, later opens and wakes into the book do not ask again. Settings → Reader → 中文字型 stays the retry. The decline is
+  cleared once the font is attached, so a font that later goes missing is prompted for once more.
+  A Home skip is not a decline: the first open of a book still asks. BMP and XTC need no font and
+  are not prompted.
+- A `GuanKiapTsingKhai` selection whose size has no file of its own (a partial package) or does not
+  load is treated like OrbitInk Kai: family and size are kept, the book reads with the built-in font
+  and the prompt explains why. The size list still shows the seven sizes, which the font serves once
+  it is on the card.
+- The font screens close on a key press (skip, cancel, done, or Back at the network list) but leave
+  only on the frame of the release, so neither the release nor a held key's long-press reaches the
+  book that opens next, the screen underneath or Home. The next key press belongs to the next screen.
+  (After the network list, the Wi-Fi exit restarts the device to Home, as every Wi-Fi screen does.)
+- Book titles and authors in the UI use the SD font when it is attached, else the subset (where
+  characters outside the subset are not drawn).
+
+**Runtime.** The file is read in place with bounded memory. The X3 never holds the 1 MB asset in RAM:
+
+- the cmap, rank and advance tables stay resident (about 8.6 KB);
+- the probability table is the embedded subset's (checked equal at boot);
+- each glyph's 8-byte record and its code (at most a few hundred bytes) are read when first needed;
+- the reader size keeps more glyph metrics than bitmap cells, about 33 bytes each, found through a
+  256-bucket index. The slot count is the cells times the smallest factor that reaches 192, reduced
+  by whole groups of cells to fit 255 (176 to 248 at the measured sizes). X3 28 pt: 46 cells and
+  230 slots, about 7.6 KB plus the index. X4C 20 pt: 88 cells and 176 slots. A chapter's repeated
+  characters are measured from RAM. A 144-character passage (126 distinct characters) repeated 30
+  times costs 79 card reads instead of 2,400 (28 pt) and 2,370 (20 pt); 500 different characters
+  still cost 462. Flash-backed fonts and UI sizes keep their old slot count.
+
+Subset glyphs, which cover every UI string, come from flash first with no card access. The file
+stays open, and reads are serialized. A failed read (card removed, damaged sector) leaves that
+glyph missing and nothing else, and the fixed UI stays readable from flash. The file is attached
+only at boot, so a card swapped while running is noticed at the next boot.
+
+**Checks at boot.** A marker `/.crosspoint/basefont.ok` records the SHA-256 check, with the
+file's size and FAT modification stamp. A boot whose marker describes the file only checks the
+header (size, content hash, name), the resident tables and the probability table. Any other file
+(a new copy, another card, a missing marker) is hashed once. A file that fails the check is not
+used. The next install moves it to `/.crosspoint/hqfont/<name>.bad` (kept, never deleted) and
+fetches it again. Only this content-addressed name is ever replaced. Every HQ package keeps its
+"never overwritten" rule.
 
 ## When it runs
 
@@ -177,7 +268,15 @@ the cache only replaces SD reads.
   wiring. Set
   `ORBITINK_HQ_FONT_MANIFEST=<manifest.tsv>` to compare the compiled-in values with the release
   manifest (`basename size sha256` per line).
+- Basic Chinese font: `zh_tw_custom_profile_tests` (`ZhTwBaseFontTest.cpp`) covers the pinned
+  file, the recovery, offer, prompt and selection rules, the verified marker, the header scan and
+  their wiring. `EmbeddedFontSdTest` covers the external asset on the real `EmbeddedEpdFont.cpp`:
+  the same records, codes, bitmaps and font ids as the in-memory font, subset glyphs without card
+  reads, failed reads, and missing, truncated, foreign and damaged files. Set
+  `ORBITINK_EMBEDDED_FONT_ASSET` to the pinned `.oief` to compare every glyph at every size.
 - Every zh-TW UI string, including the new ones, has glyphs in all seven `OrbitInkKaiHD` files and
   in the public charset (so also in the embedded font).
 - Simulator: there is no network, so the download step reports a network error. Files placed in
   `/.crosspoint/hqfont/` or the family folder beforehand exercise inspect, commit and activation.
+  The basic Chinese font works the same way from `/fonts/OrbitInkKai/`; the simulator has no app
+  slots, so it never recovers one.

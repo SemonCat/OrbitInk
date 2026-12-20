@@ -13,10 +13,12 @@
 
 #include "CrossPointSettings.h"
 #include "CustomZhTwProfile.h"
+#include "ZhTwBaseFont.h"
 #include "ReaderFontSizes.h"
 #include "components/UITheme.h"
 #include "fontIds.h"
 #include "util/UiFontPolicy.h"
+#include "util/ZhTwBaseFontSetup.h"
 #include "util/ZhTwHqFontInstaller.h"
 
 #if CROSSPOINT_VECTOR_FONTS
@@ -211,6 +213,11 @@ void SdCardFontSystem::begin(GfxRenderer& renderer) {
             static_cast<unsigned>(heap_caps_get_largest_free_block(MALLOC_CAP_SPIRAM)));
   }
 #endif
+#if CROSSFADE_CUSTOM_ZH_TW
+  // UI-subset images: recover, check and attach the basic Chinese font from the card before any
+  // font loads (book text reads with it; without it the selection waits, the UI uses the subset).
+  zh_tw_base_font::prepareAtBoot();
+#endif
   registry_.discover();
   ++discoveries_;
   noteUiFontIntent();
@@ -273,6 +280,12 @@ void SdCardFontSystem::begin(GfxRenderer& renderer) {
     // and replace it once they load: shouldMoveToSdPackage below).
     const auto tryProfile = [&](const SdCardFontFamilyInfo* candidate) {
       if (candidate == nullptr) return false;
+      // A UI-subset image without the basic Chinese font on the card: the subset renders the whole
+      // UI (ensureEmbeddedUiFallbacks below), so the profile applies; book text waits for the font
+      // (the selection is kept, see keepsSelectionOnFailure).
+      if (candidate == embeddedFamily && embedded_font::readerAsset() == nullptr) {
+        return embedded_font::uiAsset() != nullptr;
+      }
       const bool readerLoaded = manager_.loadFamily(*candidate, renderer, CustomZhTwProfile::READER_POINT_SIZE);
       const int uiFontId =
           readerLoaded ? manager_.loadFamilyExtraSize(*candidate, renderer, CustomZhTwProfile::UI_POINT_SIZE) : 0;
@@ -662,14 +675,34 @@ void SdCardFontSystem::ensureLoadedImpl(GfxRenderer& renderer) {
 }
 
 bool SdCardFontSystem::keepsSelectionOnFailure(const std::string& family) {
+  // OrbitInk Kai (or the legacy package name it reads) on a UI-subset image whose basic Chinese
+  // font is not on the card: kept for when it is.
+  if (ZhTwBaseFont::keepsSelectionWithoutFont(
+          embedded_font::needsSdFont(), embedded_font::readerAsset() != nullptr,
+          family == embedded_font::FAMILY_NAME || family == embedded_font::LEGACY_SD_FAMILY)) {
+    return true;
+  }
 #if CROSSFADE_CUSTOM_ZH_TW && defined(ORBITINK_TARGET_X4C) && ORBITINK_TARGET_X4C
   return ZhTwHqFont::pixelFailureKeepsSelection(
       zh_tw_hq_font::appliedPackage(family.c_str()) == zh_tw_hq_font::AppliedHq::KaiPixel,
       SETTINGS.zhTwHqFontAuto != 0);
 #else
-  (void)family;
   return false;
 #endif
+}
+
+bool SdCardFontSystem::readerWaitsForBaseFont() const {
+  if (!embedded_font::needsSdFont() || embedded_font::readerAsset() != nullptr) return false;
+  if (!manager_.currentFamilyName().empty()) return false;  // a real SD family reads the books
+#if CROSSPOINT_VECTOR_FONTS
+  if (vectorFont_) return false;
+#endif
+  // Nothing loaded for OrbitInk Kai, or for the legacy package name: its own files are gone, or the
+  // wanted size has no file of its own (a partial package, topped up with entries only the full
+  // font can serve) or does not load. The selection and size are kept (keepsSelectionOnFailure),
+  // and the basic font is what reads them.
+  const char* name = SETTINGS.sdFontFamilyName;
+  return std::strcmp(name, embedded_font::FAMILY_NAME) == 0 || std::strcmp(name, embedded_font::LEGACY_SD_FAMILY) == 0;
 }
 
 bool SdCardFontSystem::loadReaderFamily(const SdCardFontFamilyInfo& family, GfxRenderer& renderer,
@@ -679,7 +712,7 @@ bool SdCardFontSystem::loadReaderFamily(const SdCardFontFamilyInfo& family, GfxR
   if (manager_.loadFamily(family, renderer, pointSize)) return true;
   const bool legacy = family.name == embedded_font::LEGACY_SD_FAMILY;
   const bool keptPixel = keepsSelectionOnFailure(family.name);
-  if (embedded_font::linkedAsset() == nullptr || (!legacy && !keptPixel)) return false;
+  if (embedded_font::readerAsset() == nullptr || (!legacy && !keptPixel)) return false;
   const auto* embedded = registry_.findFamily(embedded_font::FAMILY_NAME);
   if (embedded == nullptr || !manager_.loadFamily(*embedded, renderer, pointSize)) return false;
   legacyFallback_ = legacy;
@@ -857,7 +890,9 @@ int SdCardFontSystem::resolveFontId(const char* familyName, uint8_t /*pointSize*
 }
 
 void SdCardFontSystem::ensureEmbeddedUiFallbacks(GfxRenderer& renderer) {
-  const embedded_font::Asset* asset = embedded_font::linkedAsset();
+  // The SD font when attached (titles and authors get every glyph, fixed strings still come from
+  // the image's subset first), else the linked asset.
+  const embedded_font::Asset* asset = embedded_font::uiAsset();
   if (asset == nullptr) return;
   for (const auto& ui : kUiFontSizes) {
     if (renderer.fallbackFontFor(ui.fontId) != 0) continue;  // the reader family already covers it

@@ -1,6 +1,7 @@
 #include "SettingsActivity.h"
 
 #include <BoardConfig.h>
+#include <EmbeddedFontAsset.h>
 #include <GfxRenderer.h>
 #include <Logging.h>
 
@@ -25,6 +26,7 @@
 #include "SettingsList.h"
 #include "StatusBarSettingsActivity.h"
 #include "TextSettingsActivity.h"
+#include "ZhTwBaseFont.h"
 #include "ZhTwHqFontActivity.h"
 #include "activities/network/WifiSelectionActivity.h"
 #include "activities/util/IntervalSelectionActivity.h"
@@ -159,6 +161,11 @@ void SettingsActivity::rebuildSettingsLists() {
   // zh-TW: this board's high-quality font (download, retry, re-apply); docs/zh-tw-hq-font.md.
   if (zh_tw_hq_font::boardPackage() != nullptr) {
     readerSettings.insert(readerSettings.begin() + 1, SettingInfo::Action(StrId::STR_HQ_FONT, SettingAction::ZhTwHqFont));
+  }
+  // UI-subset images: the basic Chinese font for book text (download, retry, check a copy).
+  if (embedded_font::needsSdFont()) {
+    readerSettings.insert(readerSettings.begin() + 1,
+                          SettingInfo::Action(StrId::STR_ZH_BASE_FONT, SettingAction::ZhTwBaseFont));
   }
 #endif
   readerSettings.push_back(SettingInfo::Action(StrId::STR_CUSTOMISE_STATUS_BAR, SettingAction::CustomiseStatusBar));
@@ -508,6 +515,12 @@ void SettingsActivity::toggleCurrentSetting() {
                                                                       ZhTwHqFontActivity::Mode::Manual),
                                  resultHandler);
         }
+        break;
+      case SettingAction::ZhTwBaseFont:
+        startActivityForResult(std::make_unique<ZhTwHqFontActivity>(renderer, mappedInput, ZhTwBaseFont::PACKAGE,
+                                                                    ZhTwHqFontActivity::Mode::Manual,
+                                                                    ZhTwHqFontActivity::Kind::Base),
+                               resultHandler);
         break;
       case SettingAction::TextSettings:
         startActivityForResult(std::make_unique<TextSettingsActivity>(renderer, mappedInput, &sdFontSystem.registry(),

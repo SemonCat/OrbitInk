@@ -35,6 +35,10 @@ class SdCardFontSystem {
   /// Returns 0 if not found. Used by CrossPointSettings::getReaderFontId().
   int resolveFontId(const char* familyName, uint8_t pointSize) const;
 
+  /// UI-subset images: the reader selection is OrbitInk Kai (or the legacy name read through it)
+  /// but the basic Chinese font is not on the card, so books read with the built-in font this boot.
+  bool readerWaitsForBaseFont() const;
+
   /// Access the registry (e.g. for settings UI to enumerate available fonts).
   const SdCardFontRegistry& registry() const { return registry_; }
 

@@ -24,7 +24,9 @@ void SdCardFontManager::destroy(LoadedFont& lf) {
 
 int SdCardFontManager::loadEmbedded(const SdCardFontFileInfo& file, const char* familyName, GfxRenderer& renderer,
                                     const bool reader) {
-  const embedded_font::Asset* asset = embedded_font::linkedAsset();
+  // Book text needs the full font (a UI-subset image without its SD copy loads no reader size);
+  // UI sizes take the SD copy when attached, else the subset.
+  const embedded_font::Asset* asset = reader ? embedded_font::readerAsset() : embedded_font::uiAsset();
   if (!asset) return 0;
   auto* font = new (std::nothrow) EmbeddedEpdFont();
   // X4C reader: 2-bit coverage for text AA (B/W pixels unchanged); UI sizes and the X3 stay 1-bit.

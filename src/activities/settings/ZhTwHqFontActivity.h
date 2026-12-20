@@ -20,13 +20,20 @@
 //
 // Leaving the screen with Wi-Fi up, or after the font changed, restarts silently to Home: that frees
 // the TLS heap and loads the new font through the normal boot path (SdCardFontSystem::begin).
+//
+// Kind::Base installs the basic Chinese font (ZhTwBaseFont::PACKAGE, about 1 MB) of a UI-subset
+// image instead: the same checks, staging and resume, its own texts (with the offline copy path),
+// and no reader font change (the restart attaches it). Mode::Prompt is the reader's notice when a
+// book opens without it: the offer is always shown first and never starts by itself; Back returns
+// to the caller, which opens the book with the built-in font.
 class ZhTwHqFontActivity final : public Activity {
  public:
-  enum class Mode : uint8_t { Auto, Manual };
+  enum class Mode : uint8_t { Auto, Manual, Prompt };
+  enum class Kind : uint8_t { Hq, Base };
 
   ZhTwHqFontActivity(GfxRenderer& renderer, MappedInputManager& mappedInput, const ZhTwHqFont::Package& package,
-                     Mode mode)
-      : Activity("ZhTwHqFont", renderer, mappedInput), installer_(package), mode_(mode) {}
+                     Mode mode, Kind kind = Kind::Hq)
+      : Activity("ZhTwHqFont", renderer, mappedInput), installer_(package), mode_(mode), kind_(kind) {}
 
   void onEnter() override;
   void onExit() override;
@@ -40,6 +47,7 @@ class ZhTwHqFontActivity final : public Activity {
 
   zh_tw_hq_font::Installer installer_;
   const Mode mode_;
+  const Kind kind_;
   volatile State state_ = State::Checking;
   volatile bool cancel_ = false;
   zh_tw_hq_font::Result failure_ = zh_tw_hq_font::Result::OK;
@@ -51,6 +59,11 @@ class ZhTwHqFontActivity final : public Activity {
   unsigned long offerShownAt_ = 0;
   int lastPaintKey_ = -1;
 
+  // Leaves the screen once no key is held (see loop()); every way out goes through it.
+  void close();
+  bool buttonHeld() const;
+  bool closing_ = false;
+  bool closed_ = false;
   bool busy() const { return state_ == State::Checking || state_ == State::Downloading; }
   void setState(State s);
   void runCheck();

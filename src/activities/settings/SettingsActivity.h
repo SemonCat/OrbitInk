@@ -37,6 +37,7 @@ enum class SettingAction {
   ControlsTouch,
   About,
   ZhTwHqFont,
+  ZhTwBaseFont,
 };
 
 struct SettingInfo {

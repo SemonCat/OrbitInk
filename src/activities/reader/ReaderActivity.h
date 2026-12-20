@@ -29,6 +29,8 @@ class ReaderActivity final : public Activity {
   void onGoToBmpViewer(const std::string& path);
 
   void onGoBack();
+  // Opens initialBookPath in the reader for its type (after the basic-font prompt, if any).
+  void openBook();
   int initialRefreshCountdown() const;
 
  public:
