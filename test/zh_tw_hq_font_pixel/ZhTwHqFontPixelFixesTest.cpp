@@ -94,8 +94,10 @@ TEST(ZhTwHqFontPixelOffer, TheActivityAnnouncesOnceAndConnectsOnlyFromTheLoop) {
   const auto network = check.find("const bool savedNetwork = WIFI_STORE.getCredentialCount() > 0;");
   ASSERT_NE(network, std::string::npos);
   EXPECT_LT(network, starts);
-  // Only the automatic run counts down (the reader's prompt reaches this offer too and never does).
-  EXPECT_NE(ifBlock.find("offerStartsByItself(\n        mode_ == Mode::Auto, savedNetwork,"), std::string::npos);
+  // Only the automatic HQ run counts down (the reader's prompt and the basic font's offer reach this
+  // offer too and never do).
+  EXPECT_NE(ifBlock.find("offerStartsByItself(\n        mode_ == Mode::Auto && kind_ == Kind::Hq, savedNetwork,"),
+            std::string::npos);
   EXPECT_NE(ifBlock.find("LowBatteryGuard::unattendedAllowed() && !LowBatteryGuard::warning()"), std::string::npos);
 
   const auto loop = between(activity, "void ZhTwHqFontActivity::loop()", "\n}\n");

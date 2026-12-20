@@ -68,15 +68,29 @@ inline size_t nextMagic(const uint8_t* buf, const size_t len, size_t from) {
 
 // ---- Decisions -----------------------------------------------------------------------------------
 
-// The one recovery attempt from the previous app slot: only on a subset image, only while the card
-// has no copy, and once (`done` is saved before the attempt, so a crash never repeats it).
-constexpr bool shouldAttemptRecovery(const bool needsSdFont, const bool fileOnCard, const bool done) {
-  return needsSdFont && !fileOnCard && !done;
+// A recovery attempt from the previous app slot: only on a subset image, only while the card has no
+// usable copy (missing, or failing its check), and only while `done` is clear. `done` is saved
+// before each attempt, so a crash or power loss during one never repeats it.
+constexpr bool shouldAttemptRecovery(const bool needsSdFont, const bool fileUsable, const bool done) {
+  return needsSdFont && !fileUsable && !done;
 }
 
+enum class RecoveryOutcome : uint8_t {
+  NoSource,   // no slot holds the pinned asset (or its bytes fail the SHA-256): nothing to retry
+  Recovered,  // installed and checked on the card
+  Retry,      // the valid asset was found, but the card could not take it (full, write or check
+              // failure): try again next boot while that slot still holds it
+};
+
+// `done` after an attempt: set unless a valid source was found and the card failed. An empty slot
+// is scanned once; a full or failing card is retried on later boots.
+constexpr bool recoveryDoneAfter(const RecoveryOutcome o) { return o != RecoveryOutcome::Retry; }
+
 // The automatic first-Home offer: once (recorded before any network use), on a boot armed for it
-// (a normal cold boot to Home), while the battery allows unattended work, and only while book
-// text has no font. With a saved network it downloads by itself (about 1 MB); without one it asks.
+// (a cold boot or a power-button wake that lands on Home), while the battery allows unattended
+// work, and only while book text has no font. It always asks first: Confirm connects, Back skips;
+// it never connects or counts down by itself (ZhTwHqFontActivity, Kind::Base), so a wake to Home
+// never brings up Wi-Fi uninvited.
 constexpr bool shouldAutoStart(const bool needsSdFont, const bool fontAvailable, const bool armedThisBoot,
                                const bool autoDone, const bool batteryOk) {
   return needsSdFont && !fontAvailable && armedThisBoot && !autoDone && batteryOk;

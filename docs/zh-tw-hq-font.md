@@ -42,17 +42,21 @@ are those of the full embedded font. Name, size and SHA-256 are compiled in
 1. **Offline copy.** Copy the file to the path above with a computer. At the next boot it is checked
    (SHA-256, about a second, once) and used.
 2. **Upgrade from a full image.** On the first boot after an OTA from a full image (such as Nightly
-   4501), the previous app slot still holds the asset. The firmware looks for it once
-   (`zhTwBaseFontRecoveryDone`, saved before the attempt, so a crash never repeats it): at the 4501
-   offsets (X3 262688, X4C 288576), else by scanning the slot for its header. The slot is only read.
-   The bytes must match the pinned SHA-256 in flash before anything is written; they are then written
-   to the staging folder, checked again from the card and moved into place like a download. The
-   card needs the file size plus 4 MiB free. Nothing is downloaded.
-3. **Download.** On the first Home of a cold boot (`zhTwBaseFontAutoDone`, saved before any network
-   use), a subset image without the font offers it before the optional HQ font. With a saved
-   Wi-Fi network it downloads by itself (about 1 MB); otherwise the screen shows the size and the
-   offline copy path, and Confirm connects while Back skips. The HQ offer waits for a later cold
-   boot. **Settings → Reader → 中文字型** is the retry; it also checks a copied file. Downloads
+   4501), the previous app slot still holds the asset. While the card has no usable copy (missing or
+   failing its check), the firmware looks for it at the 4501 offsets (X3 262688, X4C 288576), else by
+   scanning the slot for its header. The slot is only read. The bytes must match the pinned SHA-256
+   in flash before anything is written. They are then written to the staging folder, checked again
+   from the card and moved into place like a download. Nothing is downloaded, and only the staging
+   file and the pinned name are written. The card needs the file size plus 4 MiB free.
+   `zhTwBaseFontRecoveryDone` is saved before each attempt, so a crash or power loss during one
+   never repeats it. A slot without the asset is scanned once. When the asset was found but the card
+   failed (full, a write or check error), the marker is cleared and the next boot tries again, as
+   long as that slot still holds it.
+3. **Download.** On the first armed Home (`zhTwBaseFontAutoDone`, saved before any network use),
+   a subset image without the font offers it before the optional HQ font. The screen shows the size
+   and the offline copy path. Confirm connects and Back skips. It never connects or counts down by
+   itself, even with a saved network, so a wake never brings up Wi-Fi uninvited. The HQ offer waits
+   for a later boot. **Settings → Reader → 中文字型** is the retry; it also checks a copied file. Downloads
    use the HQ installer: staging, resume, free-space check and the TLS rules below.
 
 **Without it** the UI stays fully readable from the embedded subset, and no setting is lost:

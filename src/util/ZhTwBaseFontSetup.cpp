@@ -74,6 +74,7 @@ bool flashSha256Matches(const esp_partition_t* part, const uint32_t at, uint8_t*
   bool ok = true;
   for (uint32_t done = 0; done < ZhTwBaseFont::SIZE && ok;) {
     resetTaskWatchdogIfSubscribed();
+    yield();  // the render task and the idle task run between chunks
     const uint32_t n = ZhTwBaseFont::SIZE - done < CHUNK ? ZhTwBaseFont::SIZE - done : CHUNK;
     ok = esp_partition_read(part, at + done, buf, n) == ESP_OK;
     if (ok) mbedtls_sha256_update(&ctx, buf, n);
@@ -101,6 +102,7 @@ bool locate(const esp_partition_t* part, uint8_t* buf, uint32_t& at) {
   }
   for (uint32_t pos = 0; pos < part->size && part->size - pos >= ZhTwBaseFont::SIZE; pos += CHUNK) {
     resetTaskWatchdogIfSubscribed();
+    yield();
     const uint32_t n = part->size - pos < CHUNK ? part->size - pos : CHUNK;
     if (esp_partition_read(part, pos, buf, n) != ESP_OK) return false;
     for (size_t i = ZhTwBaseFont::nextMagic(buf, n, 0); i < n; i = ZhTwBaseFont::nextMagic(buf, n, i + 1)) {
@@ -130,6 +132,7 @@ bool copyToStaging(const esp_partition_t* part, const uint32_t at, uint8_t* buf)
   bool ok = true;
   for (uint32_t done = 0; done < ZhTwBaseFont::SIZE && ok;) {
     resetTaskWatchdogIfSubscribed();
+    yield();
     const uint32_t n = ZhTwBaseFont::SIZE - done < CHUNK ? ZhTwBaseFont::SIZE - done : CHUNK;
     ok = esp_partition_read(part, at + done, buf, n) == ESP_OK && file.write(buf, n) == n;
     done += n;
@@ -142,38 +145,41 @@ bool copyToStaging(const esp_partition_t* part, const uint32_t at, uint8_t* buf)
   return ok;
 }
 
-bool recoverFromPreviousApp() {
+ZhTwBaseFont::RecoveryOutcome recoverFromPreviousApp() {
+  using ZhTwBaseFont::RecoveryOutcome;
   auto buf = makeUniqueNoThrow<uint8_t[]>(CHUNK);
-  if (!buf) return false;
+  if (!buf) return RecoveryOutcome::Retry;  // no memory this boot: the source was not even looked at
   const esp_partition_t* running = esp_ota_get_running_partition();
   esp_partition_iterator_t it = esp_partition_find(ESP_PARTITION_TYPE_APP, ESP_PARTITION_SUBTYPE_ANY, nullptr);
-  bool recovered = false;
-  for (; it != nullptr && !recovered; it = esp_partition_next(it)) {
+  const esp_partition_t* source = nullptr;
+  uint32_t at = 0;
+  for (; it != nullptr; it = esp_partition_next(it)) {
     const esp_partition_t* part = esp_partition_get(it);
     if (part == nullptr || (running != nullptr && part->address == running->address)) continue;
-    uint32_t at = 0;
     if (!locate(part, buf.get(), at)) continue;
     LOG_INF("BASEF", "Found the font asset in %s at %u", part->label, static_cast<unsigned>(at));
     if (!flashSha256Matches(part, at, buf.get())) {
       LOG_ERR("BASEF", "Asset in %s does not match the pinned SHA-256", part->label);
       continue;
     }
-    recovered = copyToStaging(part, at, buf.get());
-    break;  // one verified candidate is enough; a failed copy is not retried this boot
+    source = part;
+    break;
   }
   if (it != nullptr) esp_partition_iterator_release(it);
+  if (source == nullptr) return RecoveryOutcome::NoSource;
+  // From here the source is valid: every failure is the card's, and the next boot tries again.
+  if (!copyToStaging(source, at, buf.get())) return RecoveryOutcome::Retry;
   buf.reset();
-  if (!recovered) return false;
   zh_tw_hq_font::Installer installer(ZhTwBaseFont::PACKAGE);
   const auto r = installer.inspect(zh_tw_hq_font::Installer::Hooks{});
   const auto c = r == zh_tw_hq_font::Result::OK ? installer.commit() : r;
   if (c != zh_tw_hq_font::Result::OK) {
     LOG_ERR("BASEF", "Recovered copy not installed: %s", zh_tw_hq_font::resultName(c));
-    return false;
+    return RecoveryOutcome::Retry;
   }
   rememberVerified();
   LOG_INF("BASEF", "Basic Chinese font recovered from the previous firmware");
-  return true;
+  return RecoveryOutcome::Recovered;
 }
 #endif
 }  // namespace
@@ -193,30 +199,44 @@ void rememberVerified() {
   f.close();
 }
 
+namespace {
+// The copy at ZhTwBaseFont::PATH passed its check (the marker, else a full SHA-256 now).
+bool copyUsable() {
+  if (!Storage.exists(ZhTwBaseFont::PATH)) return false;
+  if (markerSaysVerified()) return true;
+  LOG_INF("BASEF", "Checking %s", ZhTwBaseFont::PATH);
+  if (!zh_tw_hq_font::verifyFile(ZhTwBaseFont::PATH, ZhTwBaseFont::FILES[0])) {
+    Storage.remove(ZhTwBaseFont::MARKER_PATH);
+    LOG_ERR("BASEF", "%s is incomplete or damaged; not used", ZhTwBaseFont::PATH);
+    return false;
+  }
+  rememberVerified();
+  return true;
+}
+}  // namespace
+
 void prepareAtBoot() {
   // No card (the SD error screen boots fonts too): nothing to recover into or attach.
   if (!embedded_font::needsSdFont() || embedded_font::attachedAsset() != nullptr || !Storage.ready()) return;
-  bool onCard = Storage.exists(ZhTwBaseFont::PATH);
-  if (ZhTwBaseFont::shouldAttemptRecovery(true, onCard, SETTINGS.zhTwBaseFontRecoveryDone != 0)) {
+  bool usable = copyUsable();
+  if (ZhTwBaseFont::shouldAttemptRecovery(true, usable, SETTINGS.zhTwBaseFontRecoveryDone != 0)) {
     SETTINGS.zhTwBaseFontRecoveryDone = 1;  // before the attempt: a crash in it never repeats it
     SETTINGS.saveToFile();
 #if !defined(SIMULATOR)
-    recoverFromPreviousApp();
+    const auto outcome = recoverFromPreviousApp();
+#else
+    const auto outcome = ZhTwBaseFont::RecoveryOutcome::NoSource;  // no app slots on a host
 #endif
-    onCard = Storage.exists(ZhTwBaseFont::PATH);
-  }
-  if (!onCard) {
-    LOG_INF("BASEF", "No basic Chinese font on the card; the UI uses the built-in subset");
-    return;
-  }
-  if (!markerSaysVerified()) {
-    LOG_INF("BASEF", "Checking %s", ZhTwBaseFont::PATH);
-    if (!zh_tw_hq_font::verifyFile(ZhTwBaseFont::PATH, ZhTwBaseFont::FILES[0])) {
-      Storage.remove(ZhTwBaseFont::MARKER_PATH);
-      LOG_ERR("BASEF", "%s is incomplete or damaged; not used (Settings can fetch it again)", ZhTwBaseFont::PATH);
-      return;
+    if (!ZhTwBaseFont::recoveryDoneAfter(outcome)) {
+      SETTINGS.zhTwBaseFontRecoveryDone = 0;  // the slot still holds it: the next boot tries again
+      SETTINGS.saveToFile();
     }
-    rememberVerified();
+    // Only an installed copy is used, checked again like any other (verify before use).
+    if (outcome == ZhTwBaseFont::RecoveryOutcome::Recovered) usable = copyUsable();
+  }
+  if (!usable) {
+    LOG_INF("BASEF", "No usable basic Chinese font on the card; the UI uses the built-in subset");
+    return;
   }
   attach();
 }

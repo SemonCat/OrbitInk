@@ -112,11 +112,15 @@ TEST(ZhTwBaseFont, HeaderRecognitionAndScanFindOnlyThePinnedAsset) {
 
 // ---- Decisions ---------------------------------------------------------------------------------------
 
-TEST(ZhTwBaseFont, RecoveryRunsOnceOnASubsetImageWithoutACopy) {
-  EXPECT_TRUE(ZhTwBaseFont::shouldAttemptRecovery(true, false, false)) << "upgrade from a full image";
-  EXPECT_FALSE(ZhTwBaseFont::shouldAttemptRecovery(true, false, true)) << "once";
-  EXPECT_FALSE(ZhTwBaseFont::shouldAttemptRecovery(true, true, false)) << "a copy on the card is kept";
+TEST(ZhTwBaseFont, RecoveryRetriesOnlyWhileAValidSourceMetAFailingCard) {
+  EXPECT_TRUE(ZhTwBaseFont::shouldAttemptRecovery(true, false, false)) << "upgrade, or a damaged copy";
+  EXPECT_FALSE(ZhTwBaseFont::shouldAttemptRecovery(true, false, true)) << "done: no repeat";
+  EXPECT_FALSE(ZhTwBaseFont::shouldAttemptRecovery(true, true, false)) << "a usable copy is kept";
   EXPECT_FALSE(ZhTwBaseFont::shouldAttemptRecovery(false, false, false)) << "full or plain image";
+  using ZhTwBaseFont::RecoveryOutcome;
+  EXPECT_TRUE(ZhTwBaseFont::recoveryDoneAfter(RecoveryOutcome::NoSource)) << "an empty slot is scanned once";
+  EXPECT_TRUE(ZhTwBaseFont::recoveryDoneAfter(RecoveryOutcome::Recovered));
+  EXPECT_FALSE(ZhTwBaseFont::recoveryDoneAfter(RecoveryOutcome::Retry)) << "full card: next boot tries again";
 }
 
 TEST(ZhTwBaseFont, AutoOfferNeedsEveryCondition) {
@@ -165,12 +169,25 @@ TEST(ZhTwBaseFont, BootRecoversOnceReadOnlyThenVerifiesBeforeAttaching) {
   EXPECT_LT(boot.find("SETTINGS.zhTwBaseFontRecoveryDone = 1;"), boot.find("recoverFromPreviousApp()"))
       << "recorded before the attempt: a crash never repeats it";
   EXPECT_LT(boot.find("SETTINGS.saveToFile();"), boot.find("recoverFromPreviousApp()"));
-  EXPECT_LT(boot.find("verifyFile("), boot.find("attach();")) << "SHA-256 before first use";
-  EXPECT_LT(boot.find("markerSaysVerified()"), boot.find("verifyFile(")) << "hashed once, not every boot";
+  const auto retry = between(boot, "if (!ZhTwBaseFont::recoveryDoneAfter(outcome))", "}");
+  EXPECT_NE(retry.find("SETTINGS.zhTwBaseFontRecoveryDone = 0;"), std::string::npos) << "cleared only for Retry";
+  EXPECT_NE(retry.find("SETTINGS.saveToFile();"), std::string::npos);
+  EXPECT_LT(boot.find("usable = copyUsable();"), boot.find("attach();")) << "checked before first use";
+  EXPECT_NE(boot.find("if (!usable)"), std::string::npos);
+  const auto usable = between(setup, "bool copyUsable()", "\n}\n");
+  EXPECT_LT(usable.find("markerSaysVerified()"), usable.find("verifyFile(")) << "hashed once, not every boot";
+  const auto recoverFn = between(setup, "ZhTwBaseFont::RecoveryOutcome recoverFromPreviousApp()", "\n}\n");
+  EXPECT_LT(recoverFn.find("return RecoveryOutcome::NoSource;"), recoverFn.find("copyToStaging("))
+      << "no valid source: done for good";
+  EXPECT_NE(between(recoverFn, "if (!copyToStaging(", ";").find("RecoveryOutcome::Retry"), std::string::npos)
+      << "a full or failing card after a valid source: retried";
+  for (const char* loop : {"bool flashSha256Matches(", "bool locate(", "bool copyToStaging("}) {
+    EXPECT_NE(between(setup, loop, "\n}\n").find("yield();"), std::string::npos) << loop << " lets other tasks run";
+  }
   EXPECT_EQ(count(setup, "esp_partition_write"), 0u) << "the previous slot is only read";
   EXPECT_EQ(count(setup, "esp_partition_erase"), 0u);
   EXPECT_EQ(count(setup, "esp_ota_set_boot"), 0u);
-  const auto recover = between(setup, "bool recoverFromPreviousApp()", "\n}\n");
+  const auto recover = between(setup, "ZhTwBaseFont::RecoveryOutcome recoverFromPreviousApp()", "\n}\n");
   EXPECT_LT(recover.find("flashSha256Matches("), recover.find("copyToStaging(")) << "checked before any write";
   EXPECT_LT(recover.find("copyToStaging("), recover.find("installer.inspect(")) << "then checked from the card";
   EXPECT_NE(recover.find("part->address == running->address"), std::string::npos) << "never the running slot";
@@ -229,6 +246,11 @@ TEST(ZhTwBaseFont, HomeOffersItFirstAndTheReaderAndSettingsReachIt) {
   EXPECT_EQ(baseBranch.find("activateIfManaged"), std::string::npos) << "the base font changes no setting";
   EXPECT_NE(baseBranch.find("rememberVerified()"), std::string::npos);
   EXPECT_NE(activity.find("ZhTwBaseFont::PATH"), std::string::npos) << "the offline copy path is shown";
+  // Never Wi-Fi uninvited: the basic font's automatic offer always asks and never counts down.
+  const auto check = between(activity, "void ZhTwHqFontActivity::runCheck()", "\n}\n");
+  EXPECT_NE(check.find("const bool baseAuto = kind_ == Kind::Base && mode_ == Mode::Auto;"), std::string::npos);
+  EXPECT_NE(check.find("if (mode_ == Mode::Prompt || baseAuto ||"), std::string::npos);
+  EXPECT_NE(check.find("mode_ == Mode::Auto && kind_ == Kind::Hq, savedNetwork,"), std::string::npos);
 }
 
 TEST(ZhTwBaseFont, InstallerSetsADamagedCopyAsideOnlyForTheBaseFont) {

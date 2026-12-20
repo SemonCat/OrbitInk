@@ -131,10 +131,12 @@ void ZhTwHqFontActivity::runCheck() {
   // Back is pressed (ZhTwHqFont::offerStartsByItself); without one it waits for Confirm.
   const bool savedNetwork = WIFI_STORE.getCredentialCount() > 0;
   // The reader's prompt always asks (the user came to read, not to download) and never counts down.
-  if (mode_ == Mode::Prompt ||
+  // The basic font's automatic offer asks too and never counts down: no Wi-Fi uninvited on a wake.
+  const bool baseAuto = kind_ == Kind::Base && mode_ == Mode::Auto;
+  if (mode_ == Mode::Prompt || baseAuto ||
       (mode_ == Mode::Auto && (!savedNetwork || ZhTwHqFont::autoRunAsksFirst(installer_.bytesToDownload())))) {
     offerStartsByItself_ = ZhTwHqFont::offerStartsByItself(
-        mode_ == Mode::Auto, savedNetwork, LowBatteryGuard::unattendedAllowed() && !LowBatteryGuard::warning());
+        mode_ == Mode::Auto && kind_ == Kind::Hq, savedNetwork, LowBatteryGuard::unattendedAllowed() && !LowBatteryGuard::warning());
     offerShownAt_ = millis();
     setState(State::Offer);
     activityManager.requestIdleTimerReset();
