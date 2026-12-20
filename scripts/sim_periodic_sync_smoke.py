@@ -34,6 +34,7 @@ power rails, or battery. Those remain device-verification items.
 
 import argparse
 import json
+import re
 import os
 import shutil
 import struct
@@ -563,8 +564,17 @@ def scenario_resume_press_during_get(s: Scenario):
     log = woken_log(s)
     s.need("Compare done: stopped by input" in log, "the press during the GET did not stop the compare")
     s.need("Resume compare: moving to BookOrbit" not in log, "the reader moved to the remote under the press")
+    # Three page turns after the compare (the interrupting press, handed back at once, plus the two
+    # scripted later), whatever the chapter layout of this build.
+    tail = log.split("Compare done: stopped by input", 1)[-1]
+    renders = [int(m) for m in re.findall(r"^\[(\d+)\] \[DBG\] \[ERS\] Rendered page in", tail, re.M)]
+    done = re.search(r"^\[(\d+)\] \[INF\] \[BOResume\] Compare done: stopped by input", log, re.M)
+    s.need(len(renders) == 3, f"page turns after the compare: {len(renders)} (want 3; the press lost?)")
+    s.need(done is not None and renders and renders[0] - int(done.group(1)) < 500,
+           "the interrupting press was not turned right after the compare")
     pb = s.progress_bin() or {}
-    s.need(pb.get("spine") == before.get("spine", -9) + 3, f"three turns expected after {before}, got {pb} (press lost?)")
+    s.need((pb.get("spine"), pb.get("page")) != (before.get("spine"), before.get("page")) and pb.get("spine") != 8,
+           f"the page turns did not move from {before}, got {pb}")
     s.need(pb.get("ts", 0) > remote.get("timestamp", 0), f"the user's move is not the newest event: {pb} vs {remote}")
     s.need(s.server_record() == remote, f"server record changed while awake: {s.server_record()}")
 
