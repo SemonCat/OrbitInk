@@ -11,6 +11,7 @@
 #include "ProgressSyncRetry.h"
 #include "ProgressSyncSchedule.h"
 #include "ReadingResumeSync.h"
+#include "TimerWakePolicy.h"
 
 namespace {
 using namespace ProgressSyncSchedule;
@@ -182,8 +183,9 @@ TEST(ReadingSyncMode, ATimerThatOutlivedItsReasonSyncsNothing) {
   EXPECT_EQ(timerWork(Aggressive, 0, Pending{}), TimerWork::None);
 }
 
-TEST(ReadingSyncMode, AnUnreadableCardNeitherEndsACadenceNorExtendsARetryChain) {
-  const auto cadence = storeFailureFallback(60 * MIN, 0);
+TEST(ReadingSyncMode, ASkippedWakeNeitherEndsACadenceNorExtendsARetryChain) {
+  // Skipped: the card cannot be read, or the gauge is low or untrusted (before the card).
+  const auto cadence = skippedWakeFallback(60 * MIN, 0);
   EXPECT_EQ(cadence.delayMicros, 60 * MIN);
   EXPECT_EQ(cadence.retry, 0);
   // A Smart chain on a card that stays unreadable: at most the three retry wakes, then nothing.
@@ -192,13 +194,19 @@ TEST(ReadingSyncMode, AnUnreadableCardNeitherEndsACadenceNorExtendsARetryChain) 
   int wakes = 0;
   while (delay != 0 && wakes < 10) {
     ++wakes;
-    const auto next = storeFailureFallback(delay, retry);
+    const auto next = skippedWakeFallback(delay, retry);
     delay = next.delayMicros;
     retry = next.retry;
   }
   EXPECT_EQ(wakes, 3);
-  EXPECT_EQ(storeFailureFallback(30 * MIN, 1).delayMicros, 120 * MIN);
-  EXPECT_EQ(storeFailureFallback(120 * MIN, 2).delayMicros, 360 * MIN);
+  EXPECT_EQ(skippedWakeFallback(30 * MIN, 1).delayMicros, 120 * MIN);
+  EXPECT_EQ(skippedWakeFallback(120 * MIN, 2).delayMicros, 360 * MIN);
+  EXPECT_EQ(skippedWakeFallback(360 * MIN, 3).delayMicros, 0u) << "the third skipped retry ends the chain";
+  // An empty or consumed RTC copy (no timer was armed): never a retry out of nothing.
+  for (const uint8_t retry : {0, 1, 2, 3}) {
+    EXPECT_EQ(skippedWakeFallback(0, retry).delayMicros, 0u) << int(retry);
+    EXPECT_EQ(skippedWakeFallback(0, retry).retry, 0) << int(retry);
+  }
   // The retries those wakes used count once the card reads again.
   EXPECT_EQ(reconcileAttempts(0, 3), 2);
   EXPECT_EQ(reconcileAttempts(2, 1), 2);
@@ -334,14 +342,15 @@ TEST(ReadingSyncMode, PendingUploadSurvivesSleepAndDamagedStateStartsWithoutACha
 
 TEST(ReadingSyncMode, OnlyAKnownLongSleepResumeIntoTheSameEpubComparesInSmartAndAggressive) {
   const uint64_t longSleep = 15 * MIN;
-  EXPECT_TRUE(resumeCompareDue(Smart, true, true, longSleep, true, true));
-  EXPECT_TRUE(resumeCompareDue(Aggressive, true, true, 8 * 60 * MIN, true, true));
-  EXPECT_FALSE(resumeCompareDue(Saver, true, true, 8 * 60 * MIN, true, true));
-  EXPECT_FALSE(resumeCompareDue(Smart, true, true, longSleep - 1, true, true)) << "a short sleep never connects";
-  EXPECT_FALSE(resumeCompareDue(Smart, true, false, 0, true, true)) << "unknown elapsed is never long";
-  EXPECT_FALSE(resumeCompareDue(Smart, false, true, longSleep, true, true)) << "timer, USB, flash or cold boot";
-  EXPECT_FALSE(resumeCompareDue(Smart, true, true, longSleep, false, true)) << "Home, another book, Safe Home";
-  EXPECT_FALSE(resumeCompareDue(Smart, true, true, longSleep, true, false)) << "TXT/XTC: no BookOrbit position";
+  EXPECT_TRUE(resumeCompareDue(Smart, true, true, longSleep, true, true, true));
+  EXPECT_TRUE(resumeCompareDue(Aggressive, true, true, 8 * 60 * MIN, true, true, true));
+  EXPECT_FALSE(resumeCompareDue(Saver, true, true, 8 * 60 * MIN, true, true, true));
+  EXPECT_FALSE(resumeCompareDue(Smart, true, true, longSleep - 1, true, true, true)) << "a short sleep never connects";
+  EXPECT_FALSE(resumeCompareDue(Smart, true, false, 0, true, true, true)) << "unknown elapsed is never long";
+  EXPECT_FALSE(resumeCompareDue(Smart, false, true, longSleep, true, true, true)) << "timer, USB, flash or cold boot";
+  EXPECT_FALSE(resumeCompareDue(Smart, true, true, longSleep, false, true, true)) << "Home, Safe Home, crash";
+  EXPECT_FALSE(resumeCompareDue(Smart, true, true, longSleep, true, false, true)) << "TXT/XTC: no BookOrbit position";
+  EXPECT_FALSE(resumeCompareDue(Smart, true, true, longSleep, true, true, false)) << "not the book that slept";
 }
 
 TEST(ReadingSyncMode, SleepTimeComesOnlyFromTheUsersAnchorAndKeepsCountingThroughTimerWakes) {
@@ -380,13 +389,13 @@ TEST(ReadingSyncMode, ResumeGateWaitsForAnIdleFirstPageAndAnyInputOrDelayCancels
 TEST(ReadingSyncMode, SleepAnchorIsSetByTheUsersSleepConsumedByInteractiveBootsAndNeverByTimers) {
   const auto main = source("/src/main.cpp");
   const auto enterSleep = between(main, "void enterDeepSleep(bool fromTimeout", "\n}\n");
-  EXPECT_NE(enterSleep.find("setRetainedWord(ProgressSyncSchedule::RTC_SLEEP_ANCHOR, HalPowerManager::rtcClockMicros() + 1)"),
-            std::string::npos);
+  EXPECT_NE(enterSleep.find("setRetainedWord(ProgressSyncSchedule::RTC_SLEEP_ANCHOR,"), std::string::npos);
+  EXPECT_NE(enterSleep.find("HalPowerManager::rtcClockMicros() + 1"), std::string::npos);
   const auto headless = between(main, "static void synchronizeProgressHeadlessly()", "\n}\n");
   ASSERT_FALSE(headless.empty());
   EXPECT_EQ(headless.find("RTC_SLEEP_ANCHOR"), std::string::npos) << "timer wakes keep the user's anchor";
   EXPECT_NE(headless.find("ProgressSyncRetry::timerWakeTarget(retainedRetry)"), std::string::npos);
-  EXPECT_NE(headless.find("storeFailureFallback("), std::string::npos);
+  EXPECT_NE(headless.find("skippedWakeFallback("), std::string::npos);
   const auto returnToSleep = between(main, "static void returnToSleep(", "\n}\n");
   EXPECT_EQ(returnToSleep.find("RTC_SLEEP_ANCHOR"), std::string::npos) << "a rejected press keeps the anchor";
   const auto setup = main.substr(main.find("void setup()"));
@@ -454,6 +463,188 @@ TEST(ReadingSyncMode, ManualSyncStaysReachableAndUngatedInEveryMode) {
   for (const char* event : {"void syncOnSleep(", "void syncOnClose(", "void syncOnOpen("}) {
     EXPECT_EQ(between(sync, event, "\n}\n").find("readingSyncMode"), std::string::npos) << event;
   }
+}
+
+// --- Timer capability per board, and the X4C battery rule -----------------------------------------
+
+TEST(ReadingSyncMode, OnlyTheX3AndTheX4ClassicArmTimersNeverTheC3X4) {
+  using timer_wake::Target;
+  EXPECT_TRUE(timer_wake::supported(Target::X3));
+  EXPECT_TRUE(timer_wake::supported(Target::X4C));
+  EXPECT_FALSE(timer_wake::supported(Target::Other)) << "the C3 X4's battery latch cuts the MCU in sleep";
+  const uint64_t hour = 60 * MIN;
+  EXPECT_EQ(timer_wake::armedDelay(Target::Other, hour, hour, true), 0u);
+  // X3: X3BatteryGuard::gateTimer() decides (including its bounded blind wakes); the X4C rule is ignored.
+  EXPECT_EQ(timer_wake::armedDelay(Target::X3, hour, hour, false), hour);
+  EXPECT_EQ(timer_wake::armedDelay(Target::X3, hour, 0, true), 0u);
+  // X4C: only a passing fresh check arms; X3's gate is never consulted there.
+  EXPECT_EQ(timer_wake::armedDelay(Target::X4C, hour, 0, true), hour);
+  EXPECT_EQ(timer_wake::armedDelay(Target::X4C, hour, hour, false), 0u);
+  for (const auto target : {Target::X3, Target::X4C, Target::Other}) {
+    EXPECT_EQ(timer_wake::armedDelay(target, 0, hour, true), 0u) << "nothing requested: nothing armed";
+  }
+}
+
+TEST(ReadingSyncMode, X4cUnattendedWorkNeedsTwoAgreeingPlausibleVoltagesAtOrAbove20Percent) {
+  using namespace timer_wake;
+  EXPECT_TRUE(x4cBatteryAllows(3900, 3905));
+  EXPECT_TRUE(x4cBatteryAllows(X4C_UNATTENDED_MIN_MV, X4C_UNATTENDED_MIN_MV + 10));
+  EXPECT_TRUE(x4cBatteryAllows(4350, 4350)) << "charging";
+  EXPECT_FALSE(x4cBatteryAllows(X4C_UNATTENDED_MIN_MV - 1, 3800)) << "the lower reading decides";
+  EXPECT_FALSE(x4cBatteryAllows(3600, 3600)) << "low";
+  EXPECT_FALSE(x4cBatteryAllows(0, 3900)) << "a failed read (0 mV) is unknown, never healthy";
+  EXPECT_FALSE(x4cBatteryAllows(0, 0));
+  EXPECT_FALSE(x4cBatteryAllows(3900, 3900 + X4C_MAX_SPREAD_MV + 1)) << "readings that disagree are untrusted";
+  EXPECT_FALSE(x4cBatteryAllows(4500, 4500)) << "implausible";
+  EXPECT_FALSE(x4cBatteryAllows(2900, 2950));
+}
+
+TEST(ReadingSyncMode, HalArmsOneTimerPerSleepWithEachBoardsGateAndNoX3CodeOnTheX4c) {
+  const auto hal = source("/lib/hal/HalPowerManager.cpp");
+  const auto sleep = between(hal, "void HalPowerManager::startDeepSleep(", "\n}\n");
+  ASSERT_FALSE(sleep.empty());
+  const auto cleared = sleep.find("esp_sleep_disable_wakeup_source(ESP_SLEEP_WAKEUP_TIMER);");
+  const auto x3 = sleep.find("if (gpio.deviceIsX3()) retryDelayMicros = X3BatteryGuard::gateTimer(retryDelayMicros);");
+  const auto policy = sleep.find("timer_wake::armedDelay(");
+  const auto x4c = sleep.find("target == timer_wake::Target::X4C && retryDelayMicros != 0 && unattendedBatteryCheck()");
+  const auto arm = sleep.find("timer_wake::supported(target) && retryDelayMicros != 0 &&");
+  const auto button = sleep.find("freeink::PowerManager::deepSleepUntilPowerButton();");
+  for (const auto at : {cleared, x3, policy, x4c, arm, button}) ASSERT_NE(at, std::string::npos);
+  EXPECT_LT(cleared, x3);
+  EXPECT_LT(x3, policy);
+  EXPECT_LT(policy, arm);
+  EXPECT_LT(arm, button) << "armed before the SDK's ext1 power-key wake, which leaves the timer source alone";
+  size_t arms = 0;
+  for (size_t at = hal.find("esp_sleep_enable_timer_wakeup("); at != std::string::npos;
+       at = hal.find("esp_sleep_enable_timer_wakeup(", at + 1)) {
+    ++arms;
+  }
+  EXPECT_EQ(arms, 1u);
+  // The X4C target is compiled in; X3 and the C3 X4 are told apart at run time as before.
+  const auto target = between(hal, "timer_wake::Target HalPowerManager::timerTarget(", "\n}\n");
+  EXPECT_NE(target.find("return timer_wake::Target::X4C;"), std::string::npos);
+  EXPECT_NE(target.find("gpio.deviceIsX3() ? timer_wake::Target::X3 : timer_wake::Target::Other"), std::string::npos);
+  // The X4C check reads VCELL only: never the SoC path that can rewrite the CW2017 profile.
+  const auto check = between(hal, "bool HalPowerManager::unattendedBatteryCheck()", "\n}\n");
+  EXPECT_NE(check.find("battery.readMillivolts()"), std::string::npos);
+  for (const char* never : {"readPercentageChecked", "readPercentage(", "readStatus", "loadDesignCapacity",
+                            "X3Battery::", "X3BatteryGuard::", "BQ27220", "static uint16_t", "static bool"}) {
+    EXPECT_EQ(check.find(never), std::string::npos) << never << ": nothing written, nothing cached";
+  }
+  // The SDK's S3 sleep path keeps an armed timer: ext1 arm and esp_deep_sleep_start only.
+  const auto sdk = source("/freeink-sdk-x4c/libs/hardware/PowerManager/src/PowerManager.cpp");
+  if (!sdk.empty()) {
+    EXPECT_EQ(sdk.find("esp_sleep_disable_wakeup_source"), std::string::npos);
+    EXPECT_NE(sdk.find("esp_sleep_enable_ext1_wakeup(gpioMask"), std::string::npos);
+    EXPECT_NE(sdk.find("esp_deep_sleep_start();"), std::string::npos);
+  }
+  // Recovery sleeps with 0: no timer and, by short circuit, no gauge read.
+  EXPECT_NE(source("/src/main.cpp").find("powerManager.startDeepSleep(gpio, 0);\n  for (;;) delay(1000);"),
+            std::string::npos);
+}
+
+TEST(ReadingSyncMode, X4cTimerWakesCheckTheGaugeBeforeCardAndRadioAndNewWorkIsGated) {
+  const auto guard = source("/src/util/LowBatteryGuard.cpp");
+  const auto timer = between(guard, "void checkTimerWake() {", "\n}\n");
+  EXPECT_NE(timer.find("timerWakeBatteryOk = HalPowerManager::unattendedBatteryCheck();"), std::string::npos);
+  // Interactive boots, X4C recovery included, read no gauge here.
+  EXPECT_EQ(between(guard, "bool checkAtBoot() {", "\n}\n").find("unattendedBatteryCheck"), std::string::npos);
+  EXPECT_NE(between(guard, "bool unattendedAllowed() {", "\n}\n").find("if (timerWake && !timerWakeBatteryOk) return false;"),
+            std::string::npos);
+  EXPECT_NE(between(guard, "void recheck(bool rendering) {", "\n}\n")
+                .find("if (timerWake) timerWakeBatteryOk = HalPowerManager::unattendedBatteryCheck();"),
+            std::string::npos)
+      << "read again after the sync, before the re-arm";
+  EXPECT_NE(guard.find("bool backgroundAllowed() { return unattendedAllowed() && HalPowerManager::unattendedBatteryCheck(); }"),
+            std::string::npos);
+  // Every new timer request and the resume compare ask for it.
+  const auto main = source("/src/main.cpp");
+  for (const char* fn : {"void enterDeepSleep(bool fromTimeout", "static void returnToSleep(",
+                         "static void synchronizeProgressHeadlessly()"}) {
+    EXPECT_NE(between(main, fn, "\n}\n").find("if (nextSyncDelayMicros != 0 && !LowBatteryGuard::backgroundAllowed()) "
+                                               "nextSyncDelayMicros = 0;"),
+              std::string::npos)
+        << fn;
+  }
+  const auto resume = source("/src/util/ReadingResumeSync.cpp");
+  EXPECT_NE(between(resume, "bool due(", "\n}\n").find("if (!LowBatteryGuard::backgroundAllowed()) {"), std::string::npos);
+  // A skipped wake (low, untrusted, X4C unreadable) touches no card and counts a Smart retry.
+  const auto headless = between(main, "static void synchronizeProgressHeadlessly()", "\n}\n");
+  const auto checked = headless.find("LowBatteryGuard::checkTimerWake();");
+  ASSERT_NE(checked, std::string::npos);
+  EXPECT_LT(headless.find("LowBatteryGuard::checkAtBoot();"), checked);
+  EXPECT_LT(checked, headless.find("if (!LowBatteryGuard::unattendedAllowed()) {"));
+  EXPECT_LT(checked, headless.find("Storage.begin()"));
+  const auto early = between(headless, "if (!LowBatteryGuard::unattendedAllowed()) {", "return;");
+  ASSERT_FALSE(early.empty());
+  EXPECT_NE(early.find("ProgressSyncSchedule::skippedWakeFallback("), std::string::npos);
+  EXPECT_NE(early.find("setRetainedWord(ProgressSyncSchedule::RTC_RETRY, skipped.retry)"), std::string::npos);
+  EXPECT_NE(early.find("powerManager.startDeepSleep(gpio, skipped.delayMicros);"), std::string::npos);
+  for (const char* never : {"Storage.", "APP_STATE", "SETTINGS", "WiFi.", "ProgressSyncNetwork", "BookOrbitAutoSync",
+                            "ProgressSyncRetry::", "halClock"}) {
+    EXPECT_EQ(early.find(never), std::string::npos) << never;
+  }
+}
+
+// --- The book the user slept in --------------------------------------------------------------------
+
+TEST(ReadingSyncMode, SleepBookIdentityMatchesOnlyTheSameFileAndIsNeverZero) {
+  const uint64_t a = bookIdentity("/book.epub", 123456);
+  EXPECT_NE(a, 0u);
+  EXPECT_EQ(a, bookIdentity("/book.epub", 123456));
+  EXPECT_NE(a, bookIdentity("/different.epub", 123456)) << "state.json names another book";
+  EXPECT_NE(a, bookIdentity("/book.epub", 123457)) << "another file at the same path";
+  EXPECT_TRUE(sameSleepBook(a, bookIdentity("/book.epub", 123456)));
+  EXPECT_FALSE(sameSleepBook(a, bookIdentity("/different.epub", 123456)));
+  EXPECT_FALSE(sameSleepBook(0, 0)) << "cold reset or a sleep outside the reader: no identity";
+  EXPECT_FALSE(sameSleepBook(a, 0)) << "the book cannot be opened";
+  EXPECT_FALSE(sameSleepBook(0, a));
+}
+
+TEST(ReadingSyncMode, SleepBookIsRecordedWithTheAnchorKeptByTimersAndCheckedBeforeArming) {
+  const auto main = source("/src/main.cpp");
+  const auto enterSleep = between(main, "void enterDeepSleep(bool fromTimeout", "\n}\n");
+  const auto book = enterSleep.find("setRetainedWord(ProgressSyncSchedule::RTC_SLEEP_BOOK, sleepBook);");
+  const auto anchor = enterSleep.find("setRetainedWord(ProgressSyncSchedule::RTC_SLEEP_ANCHOR,");
+  ASSERT_NE(book, std::string::npos);
+  EXPECT_LT(book, anchor);
+  EXPECT_NE(enterSleep.find("APP_STATE.lastSleepFromReader && FsHelpers::hasEpubExtension(APP_STATE.openEpubPath)"),
+            std::string::npos);
+  EXPECT_NE(enterSleep.find("sleepBook != 0 ? HalPowerManager::rtcClockMicros() + 1 : 0"), std::string::npos)
+      << "no book, no anchor";
+  for (const char* fn : {"static void synchronizeProgressHeadlessly()", "static void returnToSleep("}) {
+    EXPECT_EQ(between(main, fn, "\n}\n").find("RTC_SLEEP_BOOK"), std::string::npos) << fn;
+  }
+  const auto setup = main.substr(main.find("void setup()"));
+  const auto read = setup.find("HalPowerManager::retainedWord(ProgressSyncSchedule::RTC_SLEEP_BOOK)");
+  const auto clear = setup.find("setRetainedWord(ProgressSyncSchedule::RTC_SLEEP_BOOK, 0)");
+  const auto retry = setup.find("setRetainedWord(ProgressSyncSchedule::RTC_RETRY, 0)");
+  const auto same = setup.find("ProgressSyncSchedule::sameSleepBook(sleepBook, ReadingResumeSync::bookIdentity(path))");
+  const auto arm = setup.find("ReadingResumeSync::arm(path)");
+  for (const auto at : {read, clear, retry, same, arm}) ASSERT_NE(at, std::string::npos);
+  EXPECT_LT(read, clear);
+  EXPECT_LT(clear, same);
+  EXPECT_LT(same, arm);
+  EXPECT_LT(setup.find("gpio.verifyPowerButtonWakeup("), retry) << "a rejected press keeps the retry index";
+  // No path reaches a log line or the network before the first page.
+  const auto resume = source("/src/util/ReadingResumeSync.cpp");
+  std::istringstream lines(resume);
+  for (std::string line; std::getline(lines, line);) {
+    if (line.find("LOG_") != std::string::npos) EXPECT_EQ(line.find("path"), std::string::npos) << line;
+  }
+  const auto armLog = between(main, "Long sleep, but not the book that slept", "\n");
+  EXPECT_EQ(armLog.find("%s"), std::string::npos);
+}
+
+TEST(ReadingSyncMode, APressDuringABlockedRequestCountsAsInterruptingTheCompare) {
+  const auto resume = source("/src/util/ReadingResumeSync.cpp");
+  const auto run = between(resume, "BookOrbitAutoSync::ResumeResult run(", "\n}\n");
+  const auto sync = run.find("syncOnResume(path, renderer)");
+  const auto poll = run.find("if (!result.interrupted && ProgressSyncNetwork::inputInterrupted()) result.interrupted = true;");
+  const auto observerOff = run.find("ProgressSyncNetwork::setInterruptObserver(nullptr);");
+  for (const auto at : {sync, poll, observerOff}) ASSERT_NE(at, std::string::npos);
+  EXPECT_LT(sync, poll);
+  EXPECT_LT(poll, observerOff) << "the final poll still hands a page turn back";
 }
 
 }  // namespace

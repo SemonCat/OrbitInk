@@ -9,7 +9,8 @@ the FIXTURE bridge.
     python3 scripts/sim_periodic_sync_smoke.py --base-font <dir>/OrbitInkKai-a6dffac61a87.oief
 
 S1-S10 are the periodic cadence, so they run in the Aggressive reading sync mode (S4 in Saver);
-M* check the settings migration, T* the Smart mode's bounded retry, R* the long-sleep resume compare.
+M* check the settings migration, T* the Smart mode's bounded retry, R* the long-sleep resume compare
+(R7: a press during a slow GET, R8: another book named after the sleep, R9: Quick Resume).
 On a zh-TW UI-subset build an empty card would stop the reader at the basic Chinese font prompt:
 with --base-font (or ORBITINK_KAI_REFERENCE) each card gets the verified font, otherwise the fixture
 records the prompt as declined, which reads on with the built-in font. Every scenario requires the
@@ -540,6 +541,61 @@ def scenario_resume_pending(s: Scenario):
     s.need("progressUploadPath" not in json.loads((s.sd / "state.json").read_text()), "pending upload left behind")
 
 
+def scenario_resume_press_during_get(s: Scenario):
+    """R7: Smart, 20 min asleep, a newer remote and a slow server: DOWN during the GET keeps the page turn
+    and the reader never jumps to the remote under it."""
+    before, remote = {}, {}
+
+    def slow_newer_remote():
+        before.update(s.progress_bin() or {})
+        state = json.loads(s.state.read_text())
+        doc, rec = next(iter(state["progress"].items()))
+        remote.update(rec, progress="/body/DocFragment[9]/body", percentage=0.95, device="Other",
+                      device_id="0" * 32, timestamp=int(before.get("ts", 0)) + 1)
+        state["progress"][doc] = dict(remote)
+        state["faults"] = {"delay_ms": 2300}
+        s.state.write_text(json.dumps(state))
+    after = resume(s, SMART, 20, "2900:DOWN;6200:DOWN;6600:DOWN;9000:QUIT", between=slow_newer_remote)
+    # The owned SecureHttpClient polls the abort while the bridge runs (as the device client polls
+    # during TLS reads), so the press stops the GET in flight: the killed bridge may log nothing.
+    s.need([q["method"] for q in after] in ([], ["GET"]), f"woken requests {after}")
+    s.need("Comparing with BookOrbit after the resume" in woken_log(s), "the compare never started")
+    log = woken_log(s)
+    s.need("Compare done: stopped by input" in log, "the press during the GET did not stop the compare")
+    s.need("Resume compare: moving to BookOrbit" not in log, "the reader moved to the remote under the press")
+    pb = s.progress_bin() or {}
+    s.need(pb.get("spine") == before.get("spine", -9) + 3, f"three turns expected after {before}, got {pb} (press lost?)")
+    s.need(pb.get("ts", 0) > remote.get("timestamp", 0), f"the user's move is not the newest event: {pb} vs {remote}")
+    s.need(s.server_record() == remote, f"server record changed while awake: {s.server_record()}")
+
+
+def scenario_resume_other_book(s: Scenario):
+    """R8: Smart, 20 min asleep, state.json names another book at the wake: no compare for it."""
+    shutil.copy2(BOOK, s.work / "fs_" / "different.epub")
+
+    def other_book():
+        state = json.loads((s.sd / "state.json").read_text())
+        state["openEpubPath"] = "/different.epub"
+        state["lastSleepFromReader"] = True
+        (s.sd / "state.json").write_text(json.dumps(state))
+    after = resume(s, SMART, 20, "6000:QUIT", between=other_book)
+    s.need(after == [], f"woken requests {after}")
+    log = woken_log(s)
+    s.need("not the book that slept" in log and "compare armed" not in log, "compare armed for another book")
+    s.need("Entering activity: EpubReader" in log, "the other book did not open")
+
+
+def scenario_resume_quick(s: Scenario):
+    """R9: Smart with the Quick Resume sleep screen, 20 min asleep: the kept frame, then one compare."""
+    s.settings(sleepScreen=6)
+    after = resume(s, SMART, 20, "6000:QUIT")
+    s.need([q["method"] for q in after] == ["GET"], f"woken requests {after}")
+    log = woken_log(s)
+    s.need("Comparing with BookOrbit after the resume" in log, "no compare after a Quick Resume")
+    head = log.split("Comparing with BookOrbit after the resume", 1)[0]
+    s.need("[ERS] Page render" not in head, "the Quick Resume frame was re-rendered before the compare")
+
+
 SCENARIOS = {
     "S1": scenario_cadence, "S2": scenario_retry, "S3": scenario_low_memory, "S4": scenario_off,
     "S5": scenario_no_wifi, "S6": scenario_24h, "S7": scenario_corrupt_state, "S8": scenario_corrupt_wifi, "S9": scenario_legacy_only, "S10": scenario_corrupt_legacy,
@@ -548,6 +604,7 @@ SCENARIOS = {
     "T4": scenario_saver_failure,
     "R1": scenario_resume_long, "R2": scenario_resume_short, "R3": scenario_resume_saver,
     "R4": scenario_resume_input, "R5": scenario_resume_remote, "R6": scenario_resume_pending,
+    "R7": scenario_resume_press_during_get, "R8": scenario_resume_other_book, "R9": scenario_resume_quick,
 }
 
 

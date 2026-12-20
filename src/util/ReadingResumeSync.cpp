@@ -2,11 +2,14 @@
 
 #include <Arduino.h>
 #include <HalPowerManager.h>
+#include <HalStorage.h>
 #include <Logging.h>
 
 #include "BlePageTurnerHost.h"
+#include "LowBatteryGuard.h"
 #include "MappedInputManager.h"
 #include "ProgressSyncNetwork.h"
+#include "ProgressSyncSchedule.h"
 #include "activities/Activity.h"
 #include "activities/reader/ReaderUtils.h"
 
@@ -45,7 +48,22 @@ bool due(const std::string& path, const bool readerReady) {
     gate.cancel();
     return false;
   }
+  // Fresh battery check for this background work (X4C: read-only CW2017 voltage), once.
+  if (!LowBatteryGuard::backgroundAllowed()) {
+    LOG_INF("BOResume", "Compare not started: battery low or unknown");
+    gate.cancel();
+    return false;
+  }
   return true;
+}
+
+uint64_t bookIdentity(const std::string& path) {
+  if (path.empty()) return 0;
+  HalFile file = Storage.open(path.c_str());
+  if (!file.isOpen()) return 0;
+  const uint64_t size = file.fileSize64();
+  file.close();
+  return ProgressSyncSchedule::bookIdentity(path.c_str(), size);
 }
 
 BookOrbitAutoSync::ResumeResult run(const std::string& path, GfxRenderer& renderer) {
@@ -59,6 +77,9 @@ BookOrbitAutoSync::ResumeResult run(const std::string& path, GfxRenderer& render
     // No renderer: the Batch must not apply a remote under the open reader.
     ProgressSyncNetwork::Batch batch(path, nullptr);
     result = BookOrbitAutoSync::syncOnResume(path, renderer);
+    // A request that blocked (TLS read, the simulator's bridge) polled nothing meanwhile: a press
+    // made during it is seen here, before the reader could move under the reader's fingers.
+    if (!result.interrupted && ProgressSyncNetwork::inputInterrupted()) result.interrupted = true;
   }
   ProgressSyncNetwork::setInterruptObserver(nullptr);
   LOG_INF("BOResume", "Compare done: %s%s", result.interrupted ? "stopped by input" : "finished",

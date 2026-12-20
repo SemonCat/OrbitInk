@@ -52,7 +52,8 @@ CI（`.github/workflows/orbitink.yml`）以 `submodules: recursive` 取出，兩
 ### X4C 專屬程式路徑（皆以 `ORBITINK_TARGET_X4C` 編譯期隔離）
 
 - `HalGPIO::deviceIsX3()` 在 X4C 是 `constexpr false`：X3 的 BQ27220 電量計讀寫、
-  低電量保護、容量載入器、計時器喚醒全部被編譯器移除；X3 的 C3 eFuse 修補
+  低電量保護、容量載入器全部被編譯器移除。計時器喚醒（閱讀進度同步模式的重試與定期同步）在 X4C 另外啟用，
+  只在即時讀兩次 CW2017 電壓都通過時才設定（`lib/hal/TimerWakePolicy.h`，見 `docs/reading-sync-modes.md`）；X3 的 C3 eFuse 修補
   （`skip_efuse_blk_check.c`）不連結；C3 的 GPIO13 斷電路徑不編譯。
 - USB 是否接上：由 CW2017 / GPIO21 推斷（唯讀）。USB 供電冷開機**不會**立刻回到睡眠，
   以免燒錄後或重新插線後陷入開機迴圈（同 CrossPoint 2.0.0）。

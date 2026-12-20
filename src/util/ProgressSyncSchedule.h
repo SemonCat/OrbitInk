@@ -182,13 +182,17 @@ constexpr uint8_t reconcileAttempts(uint8_t storedAttempts, uint8_t retainedRetr
   return storedAttempts > used ? storedAttempts : used;
 }
 
-// A timer wake that cannot read its stores. A cadence timer is re-armed as before; a Smart retry
-// advances to the next delay and ends after the last, so a broken card cannot keep a chain alive.
+// A timer wake that does no work: its stores cannot be read, or the battery is low or cannot be
+// trusted (checked before the card, so only RTC memory is known). A cadence timer is re-armed as
+// before; a Smart retry counts as used, advances to the next delay and ends after the last, so
+// neither a broken card nor a blind gauge keeps a chain alive. No timer was armed (an empty or
+// consumed RTC copy): nothing to continue. The board's battery gate still decides the arm.
 struct Fallback {
   uint64_t delayMicros = 0;
   uint8_t retry = 0;
 };
-constexpr Fallback storeFailureFallback(uint64_t retainedDelayMicros, uint8_t retainedRetry) {
+constexpr Fallback skippedWakeFallback(uint64_t retainedDelayMicros, uint8_t retainedRetry) {
+  if (retainedDelayMicros == 0) return {0, 0};
   if (retainedRetry == 0) return {retainedDelayMicros, 0};
   if (retainedRetry >= MAX_RETRY_ATTEMPTS) return {0, 0};
   return {retryDelayMicros(retainedRetry), static_cast<uint8_t>(retainedRetry + 1)};
@@ -200,15 +204,38 @@ constexpr uint64_t LONG_SLEEP_MICROS = 15ULL * MICROS_PER_MINUTE;
 // Smart and Aggressive compare once with BookOrbit after the first page of a power-button resume
 // into the same EPUB, when the sleep is known to have lasted 15 minutes or more. Unknown sleep time
 // (cold boot, RTC memory lost, silent restart) is never treated as long.
+// `sameBook`: the book being resumed has the identity the user's sleep left (RTC_SLEEP_BOOK).
 constexpr bool resumeCompareDue(uint8_t mode, bool powerButtonWake, bool sleptKnown, uint64_t sleptMicros,
-                                bool resumingReader, bool epub) {
+                                bool resumingReader, bool epub, bool sameBook) {
   return (mode == Smart || mode == Aggressive) && powerButtonWake && sleptKnown &&
-         sleptMicros >= LONG_SLEEP_MICROS && resumingReader && epub;
+         sleptMicros >= LONG_SLEEP_MICROS && resumingReader && epub && sameBook;
 }
 
-// RTC words (HalPowerManager::retainedWord) this schedule owns.
+// The identity check itself: a book was recorded at the sleep and it is this one.
+constexpr bool sameSleepBook(const uint64_t retained, const uint64_t current) {
+  return retained != 0 && current != 0 && retained == current;
+}
+
+// RTC words (HalPowerManager::retainedWord) this schedule owns. All read 0 after any reset that
+// is not a deep-sleep wake.
 constexpr uint8_t RTC_SLEEP_ANCHOR = 0;  // RTC clock at the user's sleep + 1; 0 = none
 constexpr uint8_t RTC_RETRY = 1;         // armedRetry() of the last sleep
+constexpr uint8_t RTC_SLEEP_BOOK = 2;    // bookIdentity() of the book the user slept in; 0 = none
+
+// Which book the user slept in, without keeping its path: FNV-1a 64 over the path and the file's
+// size. Never 0 (0 means "none"); a missing file has no identity. A card swapped, a state.json
+// naming another book, or another file at the same path no longer matches.
+inline uint64_t bookIdentity(const char* path, const uint64_t size) {
+  uint64_t h = 1469598103934665603ULL;
+  const auto mix = [&h](const uint8_t b) {
+    h ^= b;
+    h *= 1099511628211ULL;
+  };
+  for (const char* p = path; p && *p; ++p) mix(static_cast<uint8_t>(*p));
+  mix(0);
+  for (int i = 0; i < 8; ++i) mix(static_cast<uint8_t>(size >> (8 * i)));
+  return h == 0 ? 1 : h;
+}
 
 // Sleep length from the anchor the user's sleep left. False without an anchor or when the RTC
 // clock went backwards (it restarts at power-on): never an invented duration.

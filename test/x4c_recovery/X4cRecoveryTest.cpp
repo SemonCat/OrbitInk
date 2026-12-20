@@ -510,7 +510,11 @@ TEST(X4cRecoveryWiring, IdleSleepIsFedFromTheLoopAndSleepsWithoutWrites) {
   const auto halBody = braced(hal, hal.find("void HalPowerManager::startDeepSleep("));
   EXPECT_NE(halBody.find("Storage.prepareForDeepSleep();"), std::string::npos);
   EXPECT_NE(halBody.find("esp_sleep_disable_wakeup_source(ESP_SLEEP_WAKEUP_TIMER);"), std::string::npos);
-  EXPECT_NE(halBody.find("gpio.deviceIsX3() && retryDelayMicros != 0"), std::string::npos);
+  // Recovery passes 0, and a zero request arms nothing on any board (timer_wake::armedDelay) and,
+  // by short circuit, reads no gauge for the X4C timer gate.
+  EXPECT_NE(halBody.find("timer_wake::supported(target) && retryDelayMicros != 0"), std::string::npos);
+  EXPECT_NE(halBody.find("target == timer_wake::Target::X4C && retryDelayMicros != 0 && unattendedBatteryCheck()"),
+            std::string::npos);
   EXPECT_NE(halBody.find("freeink::PowerManager::deepSleepUntilPowerButton();"), std::string::npos);
 }
 

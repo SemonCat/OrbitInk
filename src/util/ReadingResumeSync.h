@@ -61,8 +61,13 @@ void noteInput();
 bool armed();
 // Reader loop: true when the compare should run now (also checks network, battery and Bluetooth).
 bool due(const std::string& path, bool readerReady);
+// ProgressSyncSchedule::bookIdentity() of this file on the card (its size read from SD); 0 when it
+// cannot be opened. Stored in RTC memory at the user's sleep and compared at the next wake.
+uint64_t bookIdentity(const std::string& path);
 // Runs it once (disarming first) under the caller's render lock. A press that stops it and was a
-// page turn is handed back to the reader as one (MappedInputManager::injectRemotePageTurn).
+// page turn is handed back to the reader as one (MappedInputManager::injectRemotePageTurn). The
+// input is polled once more after the last request, so a press made while a request blocked (no
+// poll ran) also counts: the result is then `interrupted` and the reader adopts nothing.
 BookOrbitAutoSync::ResumeResult run(const std::string& path, GfxRenderer& renderer);
 
 }  // namespace ReadingResumeSync

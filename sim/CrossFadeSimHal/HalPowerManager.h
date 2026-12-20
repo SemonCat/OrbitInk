@@ -115,7 +115,7 @@ class HalPowerManager {
   // Mirrors lib/hal/HalPowerManager.h: RTC words (environment, like the two above) and the RTC
   // clock, which here is the host's monotonic clock plus every slept delay the accelerated timer
   // skipped (and CROSSFADE_SIM_BUTTON_SLEEP_US per button sleep). A fresh launch reads no words.
-  static constexpr uint8_t RETAINED_WORDS = 2;
+  static constexpr uint8_t RETAINED_WORDS = 3;
   static uint64_t retainedWord(uint8_t slot);
   static void setRetainedWord(uint8_t slot, uint64_t value);
   static uint64_t rtcClockMicros();
