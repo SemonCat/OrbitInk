@@ -57,9 +57,11 @@ class EmbeddedEpdFont {
 #endif
   static constexpr uint16_t MIN_SLOTS = 8;
   static constexpr uint16_t MAX_SLOTS = 255;
-  // External assets with a reader-size budget (>= READER_CACHE_BYTES): at least this many metric
-  // slots, rounded down to a multiple of the bitmap cells (so slot s keeps cell s % cells and the
-  // last cells - 1 glyphs drawn keep their bitmaps). About 6 KB at 28 pt on the X3 (184 slots).
+  // External assets with a reader-size budget (>= READER_CACHE_BYTES): the metric slot target. The
+  // slots are cells x ceil(target / cells), then reduced by whole groups of cells until they fit
+  // MAX_SLOTS, so they stay a multiple of the bitmap cells (slot s keeps cell s % cells and the last
+  // cells - 1 glyphs drawn keep their bitmaps) and can end below the target. X3 28 pt: 46 cells,
+  // 230 slots (about 7.6 KB plus the index); X4C 20 pt: 88 cells, 176 slots.
   static constexpr uint16_t EXTERNAL_READER_METRIC_SLOTS = 192;
 
   EmbeddedEpdFont();
