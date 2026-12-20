@@ -42,7 +42,7 @@ OrbitInk 衍生自 [CrossFade](https://github.com/Chuckthe5th/crossfade) 與
 1.4.0 的兩款穩定版映像（在 Latest 發布頁下載）與 build 4002 至 4501 的 X3／X4C 每夜版均內嵌完整的 OrbitInk Kai，
 與 1.4.0 穩定版完全相同的字型資料。這些內嵌映像在空白 SD 卡上也能直接顯示繁中介面與中文書。
 
-build 4501 之後的每夜版只內嵌 OrbitInk Kai 的介面字集：從同一份字型取出介面固定文字用到的 894 個字形，
+build 4501 之後的每夜版只內嵌 OrbitInk Kai 的介面字集：從同一份字型取出介面固定文字用到的 896 個字形，
 約 58 KB（完整字型約 1.09 MB），字形與完整字型逐點相同。閱讀中文書需要完整字型
 `OrbitInkKai-a6dffac61a87.oief`，放在 SD 卡的 `/fonts/OrbitInkKai/`，或由
 [orbitink-fonts-base-v1](https://github.com/SemonCat/OrbitInk/releases/tag/orbitink-fonts-base-v1) 發布頁下載，

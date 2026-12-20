@@ -8,7 +8,7 @@ reads Chinese EPUBs: no fonts folder, network, copy or download is needed.
 Each board can additionally download a higher-quality font once, see [zh-tw-hq-font.md](zh-tw-hq-font.md);
 the embedded font stays the offline fallback.
 
-Nightlies after build 4501 embed only the **UI subset** of OrbitInk Kai (894 glyphs, 57,680 bytes
+Nightlies after build 4501 embed only the **UI subset** of OrbitInk Kai (896 glyphs, 57,836 bytes
 instead of 1,092,536): enough for every fixed zh-TW UI string, not for book text. See
 [Nightly after 4501: the UI subset](#nightly-after-4501-the-ui-subset).
 
@@ -81,9 +81,9 @@ Nightly images after build 4501 link a subset of the asset above, pinned in
 
 | | |
 |---|---|
-| Asset | `OrbitInkKai-3ec56d9077ee.oief`, 57,680 bytes (5.3% of 1,092,536) |
-| SHA-256 | `3ec56d9077eebf687c5bdb05591f0b21ba3be39fbb02a483fa4fd06eadb3041a` |
-| Glyphs | 894 of 16,313 (the limit is fewer than 3,000) |
+| Asset | `OrbitInkKai-9d4dde5cc4ce.oief`, 57,836 bytes (5.3% of 1,092,536) |
+| SHA-256 | `9d4dde5cc4ce4d69dbf66b71a1c3dd5f73d6b246ddda0c6ec48d85b93ad2d741` |
+| Glyphs | 896 of 16,313 (the limit is fewer than 3,000) |
 | Cut from | `OrbitInkKai-a6dffac61a87.oief` above, after its whole-source and asset digests verify |
 
 It is the same font, not a new rendering: same family name (`OrbitInkKai`), master size, line
@@ -114,8 +114,8 @@ Reproduce, generate or check it (all directories outside the checkout):
 ```sh
 python3 scripts/orbitink_kai.py fetch --out-dir <dir>
 python3 scripts/orbitink_kai.py subset --base <dir>/OrbitInkKai-a6dffac61a87.oief --out-dir <dir2>
-#   prints <dir2>/OrbitInkKai-3ec56d9077ee.oief; refuses unless it is exactly the pinned subset
-python3 scripts/orbitink_kai.py check-subset --asset <dir2>/OrbitInkKai-3ec56d9077ee.oief \
+#   prints <dir2>/OrbitInkKai-9d4dde5cc4ce.oief; refuses unless it is exactly the pinned subset
+python3 scripts/orbitink_kai.py check-subset --asset <dir2>/OrbitInkKai-9d4dde5cc4ce.oief \
     --base <dir>/OrbitInkKai-a6dffac61a87.oief   # pin, checkout coverage and a byte-exact rebuild
 python3 scripts/orbitink_kai.py check-firmware --nightly --firmware firmware.bin
 ```
@@ -134,7 +134,7 @@ Rewording with characters already in the set needs no refresh. CI never refreshe
 
 Then build a Nightly image as CI does: with `platformio.local.ini` naming the board's Nightly
 channel (`x3_ota_channel = orbitink-x3-nightly`, `x4c_ota_channel = orbitink-x4c-nightly`), run
-`python3 scripts/release_x3_zh_tw.py --cold --nightly-kai <dir2>/OrbitInkKai-3ec56d9077ee.oief` or
+`python3 scripts/release_x3_zh_tw.py --cold --nightly-kai <dir2>/OrbitInkKai-9d4dde5cc4ce.oief` or
 `python3 scripts/release_x4c_zh_tw.py --nightly-kai <same path>`. Each corresponding-source archive
 records this input under `embedded_font` in `SOURCE-PROVENANCE.json` (the subset pin and the full
 asset with its public source) and contains this page, `scripts/orbitink_kai.py`,

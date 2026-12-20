@@ -448,3 +448,35 @@ TEST_F(EmbeddedFontSd, PinnedAssetMatchesGlyphForGlyphAtEverySize) {
   }
   EXPECT_EQ(sd.failedReads(), 0u);
 }
+
+// The pinned Nightly UI subset (ORBITINK_EMBEDDED_FONT_SUBSET) with the pinned full asset: the subset
+// is recognised as one, accelerates the SD copy (same name, metrics and probability table), and each
+// of its glyphs draws exactly as the full font draws it.
+TEST_F(EmbeddedFontSd, PinnedUiSubsetAcceleratesThePinnedFullAsset) {
+  const char* fullPath = std::getenv("ORBITINK_EMBEDDED_FONT_ASSET");
+  const char* subsetPath = std::getenv("ORBITINK_EMBEDDED_FONT_SUBSET");
+  if (fullPath == nullptr || *fullPath == '\0' || subsetPath == nullptr || *subsetPath == '\0') {
+    GTEST_SKIP() << "set ORBITINK_EMBEDDED_FONT_ASSET and ORBITINK_EMBEDDED_FONT_SUBSET";
+  }
+  std::vector<uint8_t> full, subsetBytes;
+  ASSERT_TRUE(readFile(fullPath, full));
+  ASSERT_TRUE(readFile(subsetPath, subsetBytes));
+  Asset mem, subset;
+  ASSERT_EQ(mem.parse(full.data(), full.size()), Asset::Error::None);
+  ASSERT_EQ(subset.parse(subsetBytes.data(), subsetBytes.size()), Asset::Error::None);
+  ASSERT_TRUE(isUiSubset(subset));
+  ASSERT_FALSE(isUiSubset(mem));
+  HalStorage::registerTestFile(SD_PATH, full);
+  SdAsset sd;
+  ASSERT_EQ(sd.open(SD_PATH, static_cast<uint32_t>(full.size()), mem.contentHash(), &subset), SdAsset::Status::Ok);
+  EXPECT_EQ(sd.asset().probs(), subset.probs());
+  const auto cps = codepoints(subset);
+  const uint32_t reads = sd.reads();
+  for (const uint8_t pt : POINT_SIZES) {
+    EmbeddedEpdFont want, got;
+    ASSERT_TRUE(want.load(mem, pt, EmbeddedEpdFont::UI_CACHE_BYTES));
+    ASSERT_TRUE(got.load(sd.asset(), pt, EmbeddedEpdFont::UI_CACHE_BYTES));
+    expectSameGlyphs(want, got, cps);
+  }
+  EXPECT_EQ(sd.reads(), reads) << "every UI glyph comes from the image, none from the card";
+}
