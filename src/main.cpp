@@ -645,7 +645,8 @@ static void synchronizeProgressHeadlessly() {
   powerManager.begin();
   // X3 low battery (TDA, SYSDWN, FD, low voltage) or an untrusted gauge, or an X4C whose fresh
   // read-only CW2017 voltage check failed: no SD, receipt, diagnostics or radio. Only RTC memory is
-  // consulted: a cadence keeps its retained delay, which startDeepSleep()'s timer gate keeps (X3)
+  // consulted: a cadence keeps its retained delay (the unmoved cadence if the Aggressive quiet hours
+  // moved it, ProgressSyncSchedule::blindRearmDelay), which startDeepSleep()'s timer gate keeps (X3)
   // only for a bounded run of unreadable wakes after a healthy one, or re-checks (X4C); a Smart
   // retry counts this skipped wake against its three and moves on, or ends.
   LowBatteryGuard::checkAtBoot();
@@ -653,7 +654,9 @@ static void synchronizeProgressHeadlessly() {
   if (!LowBatteryGuard::unattendedAllowed()) {
     LOG_INF("MAIN", "Timer wake skipped: low battery or unreadable gauge");
     const auto skipped = ProgressSyncSchedule::skippedWakeFallback(
-        HalPowerManager::retainedTimerDelayMicros(), HalPowerManager::retainedWord(ProgressSyncSchedule::RTC_RETRY));
+        ProgressSyncSchedule::blindRearmDelay(HalPowerManager::retainedTimerDelayMicros(),
+                                              HalPowerManager::retainedWord(ProgressSyncSchedule::RTC_QUIET)),
+        HalPowerManager::retainedWord(ProgressSyncSchedule::RTC_RETRY));
     HalPowerManager::setRetainedWord(ProgressSyncSchedule::RTC_RETRY, skipped.word);
     powerManager.startDeepSleep(gpio, skipped.delayMicros);
     return;
@@ -672,7 +675,7 @@ static void synchronizeProgressHeadlessly() {
     // armed) or without a trusted clock, nothing is synced or counted; only the next timer is armed.
     // Saver, Smart and Aggressive with the switch off always Run, without reading the clock.
     const auto quiet = SyncQuietHours::checkTimerWake();
-    if (quiet == ProgressSyncSchedule::QuietWake::Run) {
+    if (quiet.wake == ProgressSyncSchedule::QuietWake::Run) {
       // The reading sync mode decides: Aggressive syncs on its cadence, Smart only retries a pending
       // upload (bounded), and a timer that outlived its reason (Saver, nothing pending) syncs nothing.
       const std::string path = ProgressSyncRetry::timerWakeTarget();
@@ -690,13 +693,16 @@ static void synchronizeProgressHeadlessly() {
     }
   } else {
     // A card or store that cannot be read on this one wake must not end the overnight cadence:
-    // keep the interval the previous sleep armed. Settings, and therefore Off, are only reachable
-    // through the stores, which is why there is nothing else to consult here. A Smart retry instead
-    // moves on to its next delay and ends after the last one (ProgressSyncSchedule).
+    // keep the interval the previous sleep armed (the unmoved cadence if the Aggressive quiet hours
+    // moved or shortened it: ProgressSyncSchedule::blindRearmDelay). Settings, and therefore Off, are
+    // only reachable through the stores, which is why there is nothing else to consult here. A Smart
+    // retry instead moves on to its next delay and ends after the last one (ProgressSyncSchedule).
     ProgressSyncReceipt::noteStoreFailure();
     nextSyncDelayMicros = HalPowerManager::retainedTimerDelayMicros();
     const auto fallback = ProgressSyncSchedule::skippedWakeFallback(
-        nextSyncDelayMicros, HalPowerManager::retainedWord(ProgressSyncSchedule::RTC_RETRY));
+        ProgressSyncSchedule::blindRearmDelay(nextSyncDelayMicros,
+                                              HalPowerManager::retainedWord(ProgressSyncSchedule::RTC_QUIET)),
+        HalPowerManager::retainedWord(ProgressSyncSchedule::RTC_RETRY));
     HalPowerManager::setRetainedWord(ProgressSyncSchedule::RTC_RETRY, fallback.word);
     nextSyncDelayMicros = fallback.delayMicros;
   }

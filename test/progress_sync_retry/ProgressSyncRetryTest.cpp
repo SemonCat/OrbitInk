@@ -701,9 +701,13 @@ TEST(ProgressSyncRetry, LowBatteryTimerWakeReturnsBeforeStorageReceiptAndRadio) 
   }
   // The branch is: deep sleep with the retained delay (gated), then return -- nothing else runs.
   // Reading sync modes: the delay comes from RTC memory only, through skippedWakeFallback(), which
-  // keeps a cadence's retained delay and counts a Smart retry against its three (or ends it).
+  // keeps a cadence's retained delay and counts a Smart retry against its three (or ends it). The
+  // retained delay passes blindRearmDelay(), also RTC memory only: the Aggressive quiet hours'
+  // unmoved cadence when they moved that timer, otherwise the retained delay itself.
   const auto fallback = paths.early.find(
-      "ProgressSyncSchedule::skippedWakeFallback(\n        HalPowerManager::retainedTimerDelayMicros(),");
+      "ProgressSyncSchedule::skippedWakeFallback(\n        ProgressSyncSchedule::blindRearmDelay("
+      "HalPowerManager::retainedTimerDelayMicros(),\n"
+      "                                              HalPowerManager::retainedWord(ProgressSyncSchedule::RTC_QUIET)),");
   const auto slot = paths.early.find("HalPowerManager::setRetainedWord(ProgressSyncSchedule::RTC_RETRY, skipped.word);");
   const auto sleep = paths.early.find("powerManager.startDeepSleep(gpio, skipped.delayMicros);");
   ASSERT_NE(fallback, std::string::npos);

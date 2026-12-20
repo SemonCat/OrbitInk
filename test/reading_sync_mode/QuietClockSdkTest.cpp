@@ -118,25 +118,25 @@ TEST_F(QuietClockSdk, ARunningClockGivesTheLocalTimeTheStatusBarShows) {
 
 TEST_F(QuietClockSdk, TheTimerWakeReadsTheChipOnBothBoundarySeconds) {
   setTime(2026, 12, 20, 17, 59, 59);  // 01:59:59 local
-  EXPECT_EQ(SyncQuietHours::checkTimerWake(), QuietWake::Run);
+  EXPECT_EQ(SyncQuietHours::checkTimerWake().wake, QuietWake::Run);
   setTime(2026, 12, 20, 18, 0, 0);  // 02:00:00
-  EXPECT_EQ(SyncQuietHours::checkTimerWake(), QuietWake::InsideHours);
+  EXPECT_EQ(SyncQuietHours::checkTimerWake().wake, QuietWake::InsideHours);
   setTime(2026, 12, 20, 23, 59, 59);  // 07:59:59
-  EXPECT_EQ(SyncQuietHours::checkTimerWake(), QuietWake::InsideHours);
+  EXPECT_EQ(SyncQuietHours::checkTimerWake().wake, QuietWake::InsideHours);
   setTime(2026, 12, 21, 0, 0, 0);  // 08:00:00, across the UTC date change
-  EXPECT_EQ(SyncQuietHours::checkTimerWake(), QuietWake::Run);
+  EXPECT_EQ(SyncQuietHours::checkTimerWake().wake, QuietWake::Run);
   EXPECT_EQ(WiFi.statusCalls, 0) << "never a time-sync connection";
 }
 
 TEST_F(QuietClockSdk, AStoppedOscillatorANeverSetDateOrAMissingChipIsNoClock) {
   setTime(2026, 12, 20, 19, 0, 0, /*stopped=*/true);
-  EXPECT_EQ(SyncQuietHours::checkTimerWake(), QuietWake::NoClock) << "oscillator-stop flag";
+  EXPECT_EQ(SyncQuietHours::checkTimerWake().wake, QuietWake::NoClock) << "oscillator-stop flag";
   EXPECT_EQ(ProgressSyncReceipt::noted, ProgressSyncReceipt::Quiet::NoClock);
   setTime(2000, 1, 1, 3, 0, 0);
-  EXPECT_EQ(SyncQuietHours::checkTimerWake(), QuietWake::NoClock) << "a chip that was never set";
+  EXPECT_EQ(SyncQuietHours::checkTimerWake().wake, QuietWake::NoClock) << "a chip that was never set";
   setTime(2026, 12, 20, 19, 0, 0);
   Wire.device = 0x00;  // nothing answers at the RTC's address
-  EXPECT_EQ(SyncQuietHours::checkTimerWake(), QuietWake::NoClock);
+  EXPECT_EQ(SyncQuietHours::checkTimerWake().wake, QuietWake::NoClock);
   EXPECT_FALSE(halClock.isAvailable());
   EXPECT_EQ(WiFi.statusCalls, 0);
 }
@@ -147,7 +147,7 @@ TEST_F(QuietClockSdk, OtherModesNeverTouchTheBus) {
     SETTINGS.readingSyncMode = mode;
     SETTINGS.aggressiveQuietHours = quiet;
     Wire.transactions = 0;
-    EXPECT_EQ(SyncQuietHours::checkTimerWake(), QuietWake::Run);
+    EXPECT_EQ(SyncQuietHours::checkTimerWake().wake, QuietWake::Run);
     EXPECT_EQ(SyncQuietHours::sleepDelayMicros(3600ULL * 1000000ULL), 3600ULL * 1000000ULL);
     EXPECT_EQ(Wire.transactions, 0) << int(mode) << "/" << int(quiet);
   }

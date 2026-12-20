@@ -3,6 +3,8 @@
 // hours, following the order synchronizeProgressHeadlessly() uses (QuietHoursTest pins that order).
 #include <gtest/gtest.h>
 
+#include <vector>
+
 #include "BookOrbitCredentialStore.h"
 #include "CrossPointSettings.h"
 #include "CrossPointState.h"
@@ -72,7 +74,8 @@ class QuietFlow : public ::testing::Test {
   TimerWake timerWake(bool fail = false) {
     halClock.begun = false;  // a deep-sleep reset: nothing begun yet on this path
     TimerWake w;
-    w.quiet = SyncQuietHours::checkTimerWake();
+    const auto check = SyncQuietHours::checkTimerWake();
+    w.quiet = check.wake;
     if (w.quiet == QuietWake::Run) {
       w.synced = ProgressSyncRetry::timerWakeTarget();
       if (!w.synced.empty()) {
@@ -81,11 +84,19 @@ class QuietFlow : public ::testing::Test {
       }
       w.next = SyncQuietHours::sleepDelayMicros(ProgressSyncRetry::sleepDelayMicros());
     } else {
-      w.next = SyncQuietHours::skippedWakeDelayMicros(w.quiet, ProgressSyncRetry::sleepDelayMicros());
+      w.next = SyncQuietHours::skippedWakeDelayMicros(check, ProgressSyncRetry::sleepDelayMicros());
     }
     return w;
   }
   void failUpload() { ProgressSyncRetry::record(Provider::BookOrbit, BOOK, Outcome::Retry, Upload{true, EVENT}); }
+  // A timer wake that cannot read its card, or trust its gauge: RTC memory only, as main.cpp does.
+  uint64_t blindWake(uint64_t armed) {
+    const auto f = skippedWakeFallback(blindRearmDelay(armed, HalPowerManager::words[RTC_QUIET]),
+                                       HalPowerManager::words[RTC_RETRY]);
+    HalPowerManager::words[RTC_RETRY] = f.word;
+    return f.delayMicros;
+  }
+  uint8_t earlyRearms() const { return decodeQuiet(HalPowerManager::words[RTC_QUIET]).earlyRearms; }
 };
 
 TEST_F(QuietFlow, APendingUploadWaitsForEightOClockAndIsSentOnceThenTheCadenceResumes) {
@@ -214,6 +225,126 @@ TEST_F(QuietFlow, NothingToSyncStaysNothingInsideTheWindow) {
   const auto wake = timerWake();
   EXPECT_EQ(wake.quiet, QuietWake::InsideHours);
   EXPECT_EQ(wake.next, 0u) << "a skipped wake never invents a timer";
+}
+
+// --- One clock sample per wake ---------------------------------------------------------------------
+
+TEST_F(QuietFlow, TheSkipDelayIsComputedFromTheSampleThatClassifiedTheWake) {
+  // UTC+9 (offset 84): a second read that fails used to put "now" at 09:00 and wrap.
+  SETTINGS.clockUtcOffsetQ = 84;
+  halClock.seconds = DAY0 + 22 * 3600 + 59 * 60 + 59;  // 07:59:59 at UTC+9
+  halClock.failFromRead = 2;
+  auto wake = timerWake();
+  EXPECT_EQ(wake.quiet, QuietWake::InsideHours);
+  EXPECT_EQ(halClock.reads, 1) << "one read per wake";
+  EXPECT_EQ(wake.next, SEC + SEC / 16 + MIN) << "one second to 08:00 plus the margin";
+  // A read that would have crossed into 08:00:01.
+  SetUp();
+  localTime(7, 59, 59);
+  halClock.stepPerRead = 2;
+  wake = timerWake();
+  EXPECT_EQ(wake.quiet, QuietWake::InsideHours);
+  EXPECT_EQ(halClock.reads, 1);
+  EXPECT_EQ(wake.next, SEC + SEC / 16 + MIN);
+  EXPECT_LT(wake.next, 2 * HOUR) << "never billions of seconds";
+}
+
+// --- Blind wakes and the retained cadence ----------------------------------------------------------
+
+TEST_F(QuietFlow, ACardFailureAfterADeferralRepeatsTheCadenceNotTheDeferral) {
+  SETTINGS.periodicSyncInterval = Minutes30;
+  localTime(1, 40);
+  const uint64_t armed = sleep();
+  ASSERT_EQ(armed, 6 * HOUR + 20 * MIN) << "02:10 -> 08:00";
+  advance(armed);
+  // 08:00: the card cannot be read on this wake and the next two.
+  uint64_t next = blindWake(armed);
+  EXPECT_EQ(next, 30 * MIN);
+  next = blindWake(next);
+  EXPECT_EQ(next, 30 * MIN);
+  EXPECT_EQ(HalPowerManager::words[RTC_QUIET], encodeQuiet(30 * MIN, 0)) << "the record is kept";
+}
+
+TEST_F(QuietFlow, ACardFailureAfterAShortDriftReArmRepeatsTheDailyCadence) {
+  SETTINGS.periodicSyncInterval = Hours24;
+  localTime(3, 0);
+  const uint64_t armed = sleep();
+  ASSERT_EQ(armed, 29 * HOUR) << "tomorrow 03:00 -> 08:00";
+  advance(armed * 95 / 100);  // a 5 % fast timer: 06:33 tomorrow
+  const auto early = timerWake();
+  ASSERT_EQ(early.quiet, QuietWake::InsideHours);
+  ASSERT_LT(early.next, 2 * HOUR);
+  advance(early.next);
+  // From here the card stays unreadable: once a day, never every 30 minutes.
+  uint64_t next = blindWake(early.next);
+  EXPECT_EQ(next, 24 * HOUR);
+  for (int i = 0; i < 3; ++i) EXPECT_EQ(next = blindWake(next), 24 * HOUR);
+}
+
+TEST_F(QuietFlow, AClockStuckInsideTheWindowBacksOffToTheCadenceWithoutRadio) {
+  localTime(7, 59, 30);
+  halClock.begun = true;
+  ProgressSyncRetry::sleepDelayMicros();
+  SyncQuietHours::sleepDelayMicros(HOUR);  // the last sleep: switch on, hourly
+  failUpload();
+  std::vector<uint64_t> delays;
+  for (int i = 0; i < 5; ++i) {
+    const auto wake = timerWake();  // the RTC does not advance
+    EXPECT_EQ(wake.quiet, QuietWake::InsideHours) << i;
+    EXPECT_TRUE(wake.synced.empty()) << "no radio on any of them";
+    delays.push_back(wake.next);
+  }
+  const uint64_t drift = 30 * SEC + 30 * SEC / 16 + MIN;
+  EXPECT_EQ(delays, (std::vector<uint64_t>{drift, drift, HOUR, HOUR, HOUR}));
+  EXPECT_TRUE(APP_STATE.progressSyncRetry.uploadPending());
+  EXPECT_EQ(APP_STATE.progressSyncRetry.uploadAttempts, 0);
+  // The clock recovers: the next wake outside the window syncs and the count starts over.
+  localTime(9, 0);
+  const auto recovered = timerWake();
+  EXPECT_EQ(recovered.quiet, QuietWake::Run);
+  EXPECT_EQ(recovered.synced, BOOK);
+  EXPECT_EQ(earlyRearms(), 0);
+}
+
+TEST_F(QuietFlow, AnInteractiveSleepOrAnUnknownClockResetsTheEarlyReArmCount) {
+  localTime(7, 59, 30);
+  EXPECT_EQ(sleep(), HOUR);
+  timerWake();
+  timerWake();
+  EXPECT_EQ(earlyRearms(), 2);
+  EXPECT_EQ(sleep(), HOUR) << "the user's sleep";
+  EXPECT_EQ(earlyRearms(), 0);
+  EXPECT_EQ(timerWake().next, 30 * SEC + 30 * SEC / 16 + MIN) << "a fresh drift re-arm";
+  halClock.valid = false;
+  EXPECT_EQ(timerWake().quiet, QuietWake::NoClock);
+  EXPECT_EQ(earlyRearms(), 0);
+}
+
+TEST_F(QuietFlow, ModeOrSwitchChangesClearTheRecordAndBlindWakesBehaveAsBefore) {
+  localTime(1, 20);
+  const uint64_t moved = sleep();
+  ASSERT_EQ(moved, 6 * HOUR + 40 * MIN);
+  ASSERT_TRUE(decodeQuiet(HalPowerManager::words[RTC_QUIET]).valid);
+  // Switched off, then the user's sleep: no record; a blind wake re-arms exactly what was armed.
+  SETTINGS.aggressiveQuietHours = 0;
+  EXPECT_EQ(sleep(), HOUR);
+  EXPECT_EQ(HalPowerManager::words[RTC_QUIET], 0u);
+  EXPECT_EQ(blindWake(HOUR), HOUR);
+  // Smart (switch kept on): the record is cleared and the retry chain counts blind wakes as before.
+  SETTINGS.aggressiveQuietHours = 1;
+  SETTINGS.readingSyncMode = Smart;
+  failUpload();
+  const uint64_t retry = sleep();
+  EXPECT_EQ(retry, 30 * MIN);
+  EXPECT_EQ(HalPowerManager::words[RTC_QUIET], 0u);
+  EXPECT_EQ(blindWake(retry), 120 * MIN);
+  EXPECT_EQ(blindWake(120 * MIN), 360 * MIN);
+  EXPECT_EQ(blindWake(360 * MIN), 0u) << "three used, then nothing";
+  // Saver arms nothing; a blind wake with nothing armed arms nothing.
+  SETTINGS.readingSyncMode = Saver;
+  EXPECT_EQ(sleep(), 0u);
+  EXPECT_EQ(HalPowerManager::words[RTC_QUIET], 0u);
+  EXPECT_EQ(blindWake(0), 0u);
 }
 
 }  // namespace

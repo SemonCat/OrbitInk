@@ -96,9 +96,11 @@ inline const char* outcomeName(int8_t outcome) {
   }
 }
 
-// Fixed key order, space separated, newline terminated; ` quiet=` ends the line only when set.
+// Fixed key order, space separated, newline terminated; ` quiet=` ends the line only when set, and
+// `moved` only when a timer was still requested (a battery gate that dropped it leaves next=0s).
 // Returns the line length, or 0 if it did not fit.
 inline size_t format(const Record& r, char* out, size_t size) {
+  const Quiet quiet = r.quiet == Quiet::Moved && r.nextDelayMicros == 0 ? Quiet::None : r.quiet;
   char time[16] = "-";
   if (r.hasTime) snprintf(time, sizeof(time), "%" PRIu32 "m", r.epochMinutes);
   const char* wifi = r.wifi == Wifi::Connected ? "ok" : r.wifi == Wifi::Failed ? "fail" : "-";
@@ -111,7 +113,7 @@ inline size_t format(const Record& r, char* out, size_t size) {
                          static_cast<unsigned>(r.gateRejections), r.gateMinFree, r.gateMinLargest, r.freeHeap,
                          r.largestBlock, r.minFreeHeap, r.nextDelayMicros / 1000000ULL,
                          r.usb < 0 ? "-" : (r.usb ? "1" : "0"), r.cycle, r.prevArmedMicros / 1000000ULL,
-                         r.quiet == Quiet::None ? "" : " quiet=", quietName(r.quiet));
+                         quiet == Quiet::None ? "" : " quiet=", quietName(quiet));
   return n > 0 && static_cast<size_t>(n) < size ? static_cast<size_t>(n) : 0;
 }
 

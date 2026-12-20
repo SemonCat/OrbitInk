@@ -64,8 +64,9 @@ class HalPowerManager {
   // memory. Back at 0 means RTC power or state was lost (power cut, brownout, panic, restart).
   static uint32_t retainedSleepCycles();
   // Small words the firmware keeps across deep sleep in the same RTC memory (0 after any other
-  // reset). ProgressSyncSchedule owns the slots: the user's sleep anchor and the armed retry.
-  static constexpr uint8_t RETAINED_WORDS = 3;
+  // reset). ProgressSyncSchedule owns the slots: the user's sleep anchor, the armed retry, the
+  // sleep's book and the Aggressive quiet hours' cadence record.
+  static constexpr uint8_t RETAINED_WORDS = 4;
   static uint64_t retainedWord(uint8_t slot);
   static void setRetainedWord(uint8_t slot, uint64_t value);
   // The RTC counter in microseconds. It keeps counting through deep sleep (and timer wakes) and

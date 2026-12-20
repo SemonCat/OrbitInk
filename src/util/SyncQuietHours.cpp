@@ -1,6 +1,7 @@
 #include "SyncQuietHours.h"
 
 #include <HalClock.h>
+#include <HalPowerManager.h>
 #include <Logging.h>
 
 #include "CrossPointSettings.h"
@@ -21,7 +22,17 @@ ProgressSyncSchedule::LocalClock readClock() {
   return clock;
 }
 
+namespace {
+void remember(const uint64_t cadenceMicros, const uint8_t earlyRearms) {
+  HalPowerManager::setRetainedWord(ProgressSyncSchedule::RTC_QUIET,
+                                   active() && cadenceMicros != 0
+                                       ? ProgressSyncSchedule::encodeQuiet(cadenceMicros, earlyRearms)
+                                       : 0);
+}
+}  // namespace
+
 uint64_t sleepDelayMicros(const uint64_t delayMicros) {
+  remember(delayMicros, 0);
   if (!active() || delayMicros == 0) return delayMicros;
   const uint64_t delay = ProgressSyncSchedule::quietSleepDelayMicros(
       SETTINGS.readingSyncMode, SETTINGS.aggressiveQuietHours, delayMicros, readClock());
@@ -33,26 +44,35 @@ uint64_t sleepDelayMicros(const uint64_t delayMicros) {
   return delay;
 }
 
-ProgressSyncSchedule::QuietWake checkTimerWake() {
+TimerCheck checkTimerWake() {
   using ProgressSyncSchedule::QuietWake;
-  if (!active()) return QuietWake::Run;
+  TimerCheck check;
+  if (!active()) return check;
   halClock.begin();
-  const auto wake =
-      ProgressSyncSchedule::quietTimerWake(SETTINGS.readingSyncMode, SETTINGS.aggressiveQuietHours, readClock());
-  if (wake == QuietWake::InsideHours) {
+  check.clock = readClock();
+  check.earlyRearms =
+      ProgressSyncSchedule::decodeQuiet(HalPowerManager::retainedWord(ProgressSyncSchedule::RTC_QUIET)).earlyRearms;
+  check.wake = ProgressSyncSchedule::quietTimerWake(SETTINGS.readingSyncMode, SETTINGS.aggressiveQuietHours,
+                                                    check.clock);
+  if (check.wake == QuietWake::InsideHours) {
     LOG_INF("Quiet", "Timer wake inside 02:00-08:00: no sync");
     ProgressSyncReceipt::noteQuiet(ProgressSyncReceipt::Quiet::Night);
-  } else if (wake == QuietWake::NoClock) {
+  } else if (check.wake == QuietWake::NoClock) {
     LOG_INF("Quiet", "Timer wake without a trusted clock: no sync");
     ProgressSyncReceipt::noteQuiet(ProgressSyncReceipt::Quiet::NoClock);
   }
-  return wake;
+  return check;
 }
 
-uint64_t skippedWakeDelayMicros(const ProgressSyncSchedule::QuietWake wake, const uint64_t delayMicros) {
+uint64_t skippedWakeDelayMicros(const TimerCheck& check, const uint64_t delayMicros) {
+  using ProgressSyncSchedule::QuietWake;
+  // Consecutive in-window wakes are counted (an untrusted or outside sample resets the count).
+  remember(delayMicros,
+           check.wake == QuietWake::InsideHours ? ProgressSyncSchedule::nextEarlyRearms(check.earlyRearms) : 0);
   if (delayMicros == 0) return 0;
-  return ProgressSyncSchedule::quietSkippedWakeDelayMicros(wake, SETTINGS.readingSyncMode,
-                                                           SETTINGS.aggressiveQuietHours, delayMicros, readClock());
+  return ProgressSyncSchedule::quietSkippedWakeDelayMicros(check.wake, SETTINGS.readingSyncMode,
+                                                           SETTINGS.aggressiveQuietHours, delayMicros, check.clock,
+                                                           check.earlyRearms);
 }
 
 }  // namespace SyncQuietHours

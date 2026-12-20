@@ -7,6 +7,8 @@ struct HostClock {
   uint64_t seconds = 0;
   int begins = 0;
   mutable int reads = 0;
+  int failFromRead = 0;          // 1-based: this read and later ones fail (0: never)
+  mutable uint64_t stepPerRead = 0;  // seconds the clock moves between reads
   bool begun = false;
   void begin() {
     ++begins;
@@ -15,8 +17,8 @@ struct HostClock {
   bool isAvailable() const { return begun && available; }
   bool getEpochSeconds(uint64_t& out) const {
     ++reads;
-    if (!begun || !available || !valid) return false;
-    out = seconds;
+    if (!begun || !available || !valid || (failFromRead != 0 && reads >= failFromRead)) return false;
+    out = seconds + stepPerRead * static_cast<uint64_t>(reads - 1);
     return true;
   }
 };
