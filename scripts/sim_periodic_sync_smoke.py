@@ -608,7 +608,7 @@ def scenario_resume_quick(s: Scenario):
 
 
 def scenario_resume_low_heap(s: Scenario):
-    """R10: Smart, 20 min asleep, 50 KB free with the reader open: the compare refuses before the radio
+    """R10: Smart, 20 min asleep, a fixture heap of 50,000 bytes: the compare refuses before the radio
     (no request) and leaves a resume receipt with the heap it saw; the sleep sync before it uploaded."""
     # Static figures for the whole run: enough for the sleep sync's per-request TLS gate
     # (35,000 / 20,000), too little to start Wi-Fi under the open reader.

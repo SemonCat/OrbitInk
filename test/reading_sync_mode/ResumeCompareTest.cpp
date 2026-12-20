@@ -138,7 +138,7 @@ TEST_F(ResumeCompare, TooLittleHeapWithTheReaderOpenDoesNoNetworkAndLeavesARecei
 TEST_F(ResumeCompare, TheHeapGateIsTheTlsGatePlusAWifiAllowance) {
   static_assert(ReadingResumeSync::MIN_FREE_HEAP_BEFORE_WIFI > 35000, "above the TLS gate");
   static_assert(ReadingResumeSync::MIN_LARGEST_BLOCK_BEFORE_WIFI > 20000, "above the TLS block gate");
-  EXPECT_FALSE(ReadingResumeSync::heapAllowsCompare(52000, 40000)) << "~50 KB free: a reading session on X3";
+  EXPECT_FALSE(ReadingResumeSync::heapAllowsCompare(52000, 40000)) << "52,000 free, 40,000 largest: below the 75,000 gate";
   EXPECT_TRUE(ReadingResumeSync::heapAllowsCompare(140000, 60000));
 }
 

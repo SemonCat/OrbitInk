@@ -79,8 +79,10 @@ uint64_t bookIdentity(const std::string& path);
 // Runs it once (disarming first) under the caller's render lock: releases transient font caches,
 // refuses without network below heapAllowsCompare() (result.refused), otherwise compares. A press that stops it and was a
 // page turn is handed back to the reader as one (MappedInputManager::injectRemotePageTurn). The
-// input is polled once more after the last request, so a press made while a request blocked (no
-// poll ran) also counts: the result is then `interrupted` and the reader adopts nothing.
+// input is polled once more after the last request and again after the radio is down, so a press
+// still observable then also counts: the result is `interrupted` and the reader adopts nothing. Only
+// observed input aborts: a short tap that begins and ends inside an unpolled step (TCP connect, TLS
+// handshake, request write) is not seen, and a staged remote may then still be adopted.
 BookOrbitAutoSync::ResumeResult run(const std::string& path, GfxRenderer& renderer);
 
 }  // namespace ReadingResumeSync

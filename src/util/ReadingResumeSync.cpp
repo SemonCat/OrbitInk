@@ -87,7 +87,10 @@ BookOrbitAutoSync::ResumeResult run(const std::string& path, GfxRenderer& render
     result.refused = true;
     return result;
   }
-  LOG_INF("BOResume", "Comparing with BookOrbit after the resume");
+  // The pre-radio figures, for calibrating the gate on a device (the receipt samples heap at its
+  // commit, after the radio is down; see docs/reading-sync-modes.md).
+  LOG_INF("BOResume", "Comparing with BookOrbit after the resume: %u bytes free, %u largest before Wi-Fi",
+          static_cast<unsigned>(freeHeap), static_cast<unsigned>(largestBlock));
   ProgressSyncNetwork::setInterruptObserver(handBackPageTurn);
   {
     // Normal CPU speed for TLS: the reader's idle loop may have dropped to the low-power clock.
@@ -95,12 +98,15 @@ BookOrbitAutoSync::ResumeResult run(const std::string& path, GfxRenderer& render
     // No renderer: the Batch must not apply a remote under the open reader.
     ProgressSyncNetwork::Batch batch(path, nullptr);
     result = BookOrbitAutoSync::syncOnResume(path, renderer);
-    // A request that blocked (TLS read, the simulator's bridge) polled nothing meanwhile: a press
-    // made during it is seen here, before the reader could move under the reader's fingers.
+    // Input is polled only where the code can poll: the Wi-Fi association wait, before each request
+    // and while a response is read. The TCP connect, the TLS handshake and the request write poll
+    // nothing (SDK SecureHttpClient/SecureClient), and InputManager keeps no latch, so a press is
+    // seen here only if the button is still down (or its edge is still pending) now. A tap that
+    // begins and ends inside such a step leaves no trace and cannot be detected.
     if (!result.interrupted && ProgressSyncNetwork::inputInterrupted()) result.interrupted = true;
   }
-  // The Batch has stopped the radio. A press made during that teardown is seen here, still with the
-  // observer set (a page turn is handed back once), and still before the reader adopts anything.
+  // The Batch has stopped the radio. A press still observable now (held, or its edge pending) is seen
+  // here, still with the observer set (a page turn is handed back once), before the reader adopts.
   if (!result.interrupted && ProgressSyncNetwork::inputInterrupted()) result.interrupted = true;
   ProgressSyncNetwork::setInterruptObserver(nullptr);
   ProgressSyncReceipt::commit(0);
