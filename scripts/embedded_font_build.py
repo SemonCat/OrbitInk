@@ -21,11 +21,15 @@ Guards: the asset must be a readable "OIEF" file outside the project whose name 
 SCons does not track .incbin inputs); a release build (scripts/release_*.py sets
 CROSSFADE_RELEASE_ROOT) refuses the variable, with one deliberate exception: the paired Nightly
 path (`release_*_zh_tw.py --nightly-kai`, see scripts/orbitink_kai.py) also sets
-ORBITINK_NIGHTLY_KAI_SHA256 to the pinned digest below, and then only that exact asset, outside the
-release root too, is accepted. Any other asset or a missing marker still fails the release build.
+ORBITINK_NIGHTLY_KAI_SHA256 to the digest of the pinned UI subset (asset_sha256 of
+scripts/orbitink_kai_ui.json in the project), and then only that exact asset, outside the release
+root too, is accepted. Any other asset (the full OrbitInk Kai included), a missing or unreadable pin
+or a missing marker still fails the release build.
 """
 import hashlib
+import json
 import os
+import re
 import sys
 from pathlib import Path
 
@@ -33,9 +37,9 @@ Import("env")  # noqa: F821  (PlatformIO SCons global)
 
 VARIABLE = "ORBITINK_EMBEDDED_ZH_TW_FONT_ASSET"
 ENVS = {"x3_zh_tw_custom", "x4c_zh_tw_custom", "simulator_x3_zh_tw"}
-# Same value as scripts/orbitink_kai.py ASSET_SHA256 (enforced by scripts/test_orbitink_kai.py).
 NIGHTLY_MARKER = "ORBITINK_NIGHTLY_KAI_SHA256"
-NIGHTLY_KAI_SHA256 = "a6dffac61a870c51dfb406906c16edd065da2e543a826bba7aff87213e140ea9"
+# Same file as scripts/orbitink_kai.py UI_PIN_PATH (enforced by scripts/test_orbitink_kai.py).
+NIGHTLY_PIN = "scripts/orbitink_kai_ui.json"
 RELEASE_ENVS = {"x3_zh_tw_custom", "x4c_zh_tw_custom"}
 
 
@@ -44,11 +48,23 @@ def fail(message: str) -> None:
     env.Exit(1)  # noqa: F821
 
 
+def nightly_sha256() -> str:
+    """The pinned Nightly UI subset digest of this project, or "" (then no release build embeds)."""
+    try:
+        pin = json.loads((Path(env["PROJECT_DIR"]) / NIGHTLY_PIN).read_text(encoding="utf-8"))  # noqa: F821
+        digest = pin["asset_sha256"]
+    except (OSError, ValueError, KeyError, TypeError):
+        return ""
+    return digest if isinstance(digest, str) and re.fullmatch(r"[0-9a-f]{64}", digest) else ""
+
+
 asset = os.environ.get(VARIABLE, "").strip()
 pioenv = env["PIOENV"]  # noqa: F821
 release_root = os.environ.get("CROSSFADE_RELEASE_ROOT")
 if asset:
-    if release_root and (os.environ.get(NIGHTLY_MARKER) != NIGHTLY_KAI_SHA256 or pioenv not in RELEASE_ENVS):
+    NIGHTLY_KAI_SHA256 = nightly_sha256() if release_root else ""
+    if release_root and (not NIGHTLY_KAI_SHA256 or os.environ.get(NIGHTLY_MARKER) != NIGHTLY_KAI_SHA256
+                         or pioenv not in RELEASE_ENVS):
         fail(f"{VARIABLE} is set during a release build; embedded-font images are local test images only")
     if pioenv not in ENVS:
         print(f"embedded_font_build: {VARIABLE} ignored for env {pioenv} (only {', '.join(sorted(ENVS))})")
@@ -68,7 +84,7 @@ if asset:
         if release_root:
             root = Path(release_root).resolve()
             if digest != NIGHTLY_KAI_SHA256:
-                fail(f"a release build embeds only the pinned Nightly asset sha256 {NIGHTLY_KAI_SHA256}")
+                fail(f"a release build embeds only the pinned Nightly UI subset sha256 {NIGHTLY_KAI_SHA256}")
             if root == path or root in path.parents:
                 fail("the asset must live outside the release checkout")
         if '"' in str(path) or "\\" in str(path):

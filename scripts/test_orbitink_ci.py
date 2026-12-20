@@ -36,7 +36,8 @@ KAI_LICENSE = (Path(__file__).resolve().parent.parent / ci.kai.LICENSE_PATH).rea
 
 
 def setUpModule():
-    # Every Nightly carries OrbitInk Kai: a small synthetic asset stands in for the pinned 1 MB one.
+    # Every Nightly carries the OrbitInk Kai UI subset: small synthetic assets stand in for the pinned
+    # full asset and its pinned UI subset.
     pin = kai_fixtures.synthetic_pin()
     pin.start()
     LUCIDE["_pin"] = pin
@@ -65,11 +66,11 @@ def board_firmware(board, build=BUILD, channel="nightly", head=fixtures.HEAD, em
         image = bytearray(fake_firmware(build=build).replace(b"bookorbit-x3", ci.CHANNELS[channel].encode()))
     marker = f"CrossFade-HEAD:{head}\0".encode()
     image[30000:30000 + len(marker)] = marker
-    return kai_fixtures.with_asset(bytes(image)) if embedded else bytes(image)
+    return kai_fixtures.with_ui_asset(bytes(image)) if embedded else bytes(image)
 
 
 def kai_source_members():
-    """Corresponding-source members of a Kai Nightly: OFL text, reproduction script and notes."""
+    """Corresponding-source members of a Kai Nightly: OFL text, reproduction script, subset pin and notes."""
     return {ci.kai.SOURCE_LICENSE: KAI_LICENSE,
             **{name: f"fixture {name}\n".encode() for name in ci.KAI_SOURCE_MEMBERS}}
 
@@ -84,8 +85,8 @@ def stage_board(directory, board, firmware, head=fixtures.HEAD, source_members=N
     generated = {"build-inputs/project/platformio.ini": b"effective config\n",
                  "project/src/main.cpp": b"application source fixture\n"}
     inputs = {"schema": 1, "files": {name: fixtures.a.sha(data) for name, data in generated.items()}}
-    offsets = ci.kai.locate(firmware)
-    font = {"embedded_font": ci.kai.provenance(offsets[0])} if len(offsets) == 1 else {}
+    offsets = ci.kai.locate_ui(firmware)
+    font = {"embedded_font": ci.kai.nightly_provenance(offsets[0])} if len(offsets) == 1 else {}
     record = {"commit": head, "artifact": "guarded.tar.gz", "sdk_key": f"{board}-sdk",
               "tar_sha256": fixtures.a.sha((directory / "guarded.tar.gz").read_bytes()),
               "firmware_sha256": fixtures.a.sha(firmware), "source_inputs": inputs,
@@ -337,7 +338,7 @@ class ChannelCi(unittest.TestCase):
             tar = Path(temporary) / "guarded.tar.gz"
             tar.write_bytes(b"guarded fixture")
             firmware = board_firmware("x3", build=2)
-            record = {"artifact": str(tar), "embedded_font": ci.kai.provenance(60000)}
+            record = {"artifact": str(tar), "embedded_font": ci.kai.nightly_provenance(60000)}
             with patch.object(ci.subprocess, "check_output", return_value=fixtures.HEAD), \
                     patch.object(ci, "release_notes", return_value=NOTES) as notes, \
                     patch.object(ci.assembler, "load_firmware", return_value=(firmware, record)), \
@@ -364,9 +365,14 @@ class ChannelCi(unittest.TestCase):
             directory = Path(temporary) / "ci"
             tar = Path(temporary) / "guarded.tar.gz"
             tar.write_bytes(b"guarded fixture")
-            font = {"embedded_font": ci.kai.provenance(60000)}
+            font = {"embedded_font": ci.kai.nightly_provenance(60000)}
+            full = kai_fixtures.with_asset(board_firmware("x3", build=2), 120000)
             cases = {
                 "plain nightly image": ("nightly", board_firmware("x3", build=2, embedded=False), font),
+                "nightly image with the full asset as well": ("nightly", full, font),
+                "nightly image with only the full asset": (
+                    "nightly", kai_fixtures.with_asset(board_firmware("x3", build=2, embedded=False)),
+                    {"embedded_font": ci.kai.provenance(60000)}),
                 "record without the font": ("nightly", board_firmware("x3", build=2), {}),
                 "stable channel": ("stable", board_firmware("x3", build=2, channel="stable"), font),
             }
@@ -555,7 +561,10 @@ class PairedNightly(unittest.TestCase):
         cases = {
             "plain X4C image": staged("plain", board_firmware("x4c", embedded=False)),
             "corrupt asset in the image": staged("corrupt", bytes(corrupt)),
-            "asset twice in the image": staged("twice", kai_fixtures.with_asset(firmware, 120000)),
+            "asset twice in the image": staged("twice", kai_fixtures.with_ui_asset(firmware, 120000)),
+            "full asset linked as well": staged("full-too", kai_fixtures.with_asset(firmware, 120000)),
+            "full asset instead of the subset": staged("full-only", kai_fixtures.with_asset(
+                board_firmware("x4c", embedded=False))),
             "staged OFL missing": staged("ofl-missing"),
             "staged OFL tampered": staged("ofl-tampered"),
             "source archive without the OFL": staged("src-ofl", source_members={ci.kai.SOURCE_LICENSE: None}),
@@ -565,9 +574,16 @@ class PairedNightly(unittest.TestCase):
                 "project/docs/zh-tw-embedded-font.md": None}),
             "source archive without the extraction script": staged("src-script", source_members={
                 "project/scripts/orbitink_kai.py": None}),
+            "source archive without the subset pin": staged("src-pin", source_members={
+                f"project/{ci.kai.UI_PIN_PATH}": None}),
+            "source provenance naming the full asset": staged("prov-full", provenance={
+                "embedded_font": ci.kai.provenance(60000)}),
             "source provenance without the font": staged("prov-none", provenance={"embedded_font": None}),
             "source provenance of another input": staged("prov-other", provenance={"embedded_font": {
-                **ci.kai.provenance(60000), "source_url": "https://github.com/SemonCat/OrbitInk/releases/latest"}}),
+                **ci.kai.nightly_provenance(60000), "base": {**ci.kai.nightly_provenance()["base"],
+                "source_url": "https://github.com/SemonCat/OrbitInk/releases/latest"}}}),
+            "source provenance of another subset": staged("prov-subset", provenance={"embedded_font": {
+                **ci.kai.nightly_provenance(60000), "asset_sha256": ci.kai.ASSET_SHA256}}),
             "source provenance for another image": staged("prov-image", provenance={"firmware_sha256": "0" * 64}),
             "release record without the font": staged("record"),
             "release record at another offset": staged("record-offset"),
@@ -679,7 +695,8 @@ class PairedNightly(unittest.TestCase):
         for board in ("x3", "x4c"):
             assets = github.releases[ci.BOARDS[board]["tag"].format(BUILD)]["assets"]
             self.assertEqual(assets["OrbitInkKai-OFL.txt"], KAI_LICENSE)
-            self.assertEqual(ci.kai.require_embedded(assets["firmware.bin"]), 60000)
+            self.assertEqual(ci.kai.require_nightly_embedded(assets["firmware.bin"]), 60000)
+            self.assertEqual(ci.kai.locate(assets["firmware.bin"]), [])  # never the full asset
 
     def test_publish_stages_both_immutable_releases_before_moving_all_pointers(self):
         self.package()

@@ -221,23 +221,33 @@ There is no X3-only nightly path: `package` and `publish` require
 
 ### OrbitInk Kai in every nightly
 
-Nightlies after build 4002 embed OrbitInk Kai on both boards, the asset of the
-reviewed 1.4.0 stable images (build 4002 and earlier nightlies are plain). Each
-build job runs `python scripts/orbitink_kai.py fetch --out-dir
+Nightlies after build 4002 embed OrbitInk Kai on both boards (build 4002 and
+earlier nightlies are plain): up to build 4501 the full asset of the reviewed
+1.4.0 stable images, after 4501 only its UI subset pinned in
+`scripts/orbitink_kai_ui.json` (see
+[zh-tw-embedded-font.md](../zh-tw-embedded-font.md#nightly-after-4501-the-ui-subset)).
+Each build job runs `python scripts/orbitink_kai.py fetch --out-dir
 "$RUNNER_TEMP/orbitink-kai"`: it downloads the immutable
 `orbitink-b3501/OrbitInk-1.4.0-x3.bin`, verifies its size and SHA-256, cuts the
 pinned 1,092,536-byte asset out, verifies its SHA-256 and writes it outside the
-checkout. `check_zh_tw_embedded_glyphs.py --asset` then fails the job if any
-CJK zh-TW UI string has a code point the asset lacks. The release scripts then take `--nightly-kai <asset>`, which refuses
-any other bytes, a path in the checkout or a non-nightly channel before the
-build, and an image without exactly one copy of the asset after it. Without the
-option they still refuse the font variable and any image that contains it.
+checkout. `orbitink_kai.py subset --base <asset> --out-dir
+"$RUNNER_TEMP/orbitink-kai-ui"` then derives the UI code points from the
+checkout, cuts them out and fails the job unless the set and the digest are
+exactly the pinned ones (a translation change needs `subset --refresh`,
+committed; CI never refreshes). `check_zh_tw_embedded_glyphs.py --asset` then
+fails the job if any CJK zh-TW UI string has a code point the subset lacks.
+The release scripts then take `--nightly-kai <subset>`, which refuses any other
+bytes (the full asset included), a stale pin, a path in the checkout or a
+non-nightly channel before the build, and an image without exactly one copy of
+the subset, or with the full asset, after it. Without the option they still
+refuse the font variable and any image that contains either asset.
 `stage`/`stage-x4c` and `package` (before the key is written) also require the
-private build record to name the pin at the image's offset. `package` and
-`publish` (before any GitHub call) check, on the public release files alone,
-that the image contains the asset exactly once, that `SOURCE-PROVENANCE.json`
-is for that image and names the pin at that offset, that the source archive
-carries the extraction script and notes, and that `OrbitInkKai-OFL.txt`
+private build record to name the subset pin at the image's offset. `package`
+and `publish` (before any GitHub call) check, on the public release files
+alone, that the image contains the subset exactly once and no full asset, that
+`SOURCE-PROVENANCE.json` is for that image and names the subset pin at that
+offset, that the source archive carries the extraction script, the subset pin
+and notes, and that `OrbitInkKai-OFL.txt`
 (staged, in the ZIP and in the source archive) is the reviewed text; `publish`
 never reads `record.json`. The release body is the notes bullets followed
 by a fixed font attribution that points to each board's build release

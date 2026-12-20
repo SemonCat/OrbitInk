@@ -39,8 +39,14 @@ OrbitInk 衍生自 [CrossFade](https://github.com/Chuckthe5th/crossfade) 與
 
 ## 繁體中文字型
 
-1.4.0 的兩款穩定版映像（在 Latest 發布頁下載）與 build 4002 之後的 X3／X4C 每夜版均內嵌 OrbitInk Kai，
-每夜版使用與 1.4.0 穩定版完全相同的字型資料。內嵌映像在空白 SD 卡上也能直接顯示繁中介面與中文書。
+1.4.0 的兩款穩定版映像（在 Latest 發布頁下載）與 build 4002 至 4501 的 X3／X4C 每夜版均內嵌完整的 OrbitInk Kai，
+與 1.4.0 穩定版完全相同的字型資料。這些內嵌映像在空白 SD 卡上也能直接顯示繁中介面與中文書。
+
+build 4501 之後的每夜版只內嵌 OrbitInk Kai 的介面字集：從同一份字型取出介面固定文字用到的 894 個字形，
+約 58 KB（完整字型約 1.09 MB），字形與完整字型逐點相同。閱讀中文書需要完整字型
+`OrbitInkKai-a6dffac61a87.oief`，放在 SD 卡的 `/fonts/OrbitInkKai/`，或由
+[orbitink-fonts-base-v1](https://github.com/SemonCat/OrbitInk/releases/tag/orbitink-fonts-base-v1) 發布頁下載，
+詳見[高畫質字型說明](docs/zh-tw-hq-font.md)（英文）。
 
 - X3 預設使用 28 pt 的 1 位元字形，文字反鋸齒關閉。
 - X4C 預設使用 20 pt 的四階灰階字形，文字反鋸齒開啟，行距 1.35 倍。
@@ -55,7 +61,8 @@ OrbitInk 衍生自 [CrossFade](https://github.com/Chuckthe5th/crossfade) 與
 1.4.0 穩定版的 `OrbitInk-1.4.0-x3.bin`（與 Latest 上的 X3 `firmware.bin` 相同）和 `OrbitInk-1.4.0-x4c.bin`
 是維護者另行建置並逐一審查的內嵌映像，發布頁另附
 `OrbitInkKai-OFL.txt` 與字型說明。4002 之後的每夜版由 CI 從這個公開的 X3 1.4.0 映像取出同一份字型資料，
-先核對整個檔案與字型的 SHA-256，並確認繁中介面字串的每個字都有字形才建置；簽章前與發佈前也會再確認映像內確實含有這份字型。
+先核對整個檔案與字型的 SHA-256；4501 之後再依 `scripts/orbitink_kai_ui.json` 釘選的字集切出介面字集並核對其 SHA-256，
+確認繁中介面字串的每個字都有字形才建置；簽章前與發佈前也會再確認映像內只含一份介面字集、不含完整字型。
 每夜版發布頁同樣附 `OrbitInkKai-OFL.txt`，`orbitink.zip`／`orbitink-x4c.zip` 與 `corresponding-source.tar.gz`
 也附授權、字型來源紀錄和重現步驟；字型資料本身不放進原始碼。
 
@@ -110,7 +117,8 @@ X3 與 X4C 現在共用同一個 Latest 版本，各自讀取自己的更新清�
 每夜版的兩種機型則使用同一個 build 編號。
 
 X3 與 X4C 都可以選每夜版（實驗性）。每夜版由 main 的每次程式變更自動產生，兩種機型同時發佈，可能不穩定。
-build 4002 之後的每夜版與 1.4.0 穩定版一樣內嵌 OrbitInk Kai，從穩定版切換過去不需要先準備 SD 字型。
+build 4002 至 4501 的每夜版與 1.4.0 穩定版一樣內嵌完整的 OrbitInk Kai。4501 之後的每夜版只內嵌介面字集，
+閱讀中文書所需的完整字型見上方〈繁體中文字型〉。
 
 1. 先備份 SD 卡並充飽電。
 2. 到「設定 → 系統 → 更新頻道」選「每夜版（實驗性）」。
@@ -178,7 +186,10 @@ pio run -e x4c_zh_tw_custom
 - 已經 clone 過的話，執行 `git submodule update --init --recursive` 取得兩個釘選的 SDK。
 - 自行建置的映像沒有簽章，只能用 SD 卡或網頁上傳安裝。
 - 上面的指令建置不含 OrbitInk Kai 的一般映像。要重現每夜版的內嵌字型，用 `python3 scripts/orbitink_kai.py fetch`
-  從釘選的公開 1.4.0 映像取出字型資料，步驟見[內嵌字型說明](docs/zh-tw-embedded-font.md#nightly-the-pinned-public-input)。
+  從釘選的公開 1.4.0 映像取出字型資料，再用 `python3 scripts/orbitink_kai.py subset` 切出釘選的介面字集，
+  步驟見[內嵌字型說明](docs/zh-tw-embedded-font.md#nightly-after-4501-the-ui-subset)。
+- 修改繁中翻譯或介面固定字串而用到新字時，執行 `python3 scripts/orbitink_kai.py subset --base <完整字型> --out-dir <目錄> --refresh`
+  更新 `scripts/orbitink_kai_ui.json` 並一起提交，否則每夜版建置會停止。
 - 不要對 X4C 使用 `-t upload` 或其他 USB 燒錄目標，建置腳本會拒絕。
 - 主機模擬器可用 `pio run -e simulator_x3_zh_tw` 建置，需要 SDL2。
 

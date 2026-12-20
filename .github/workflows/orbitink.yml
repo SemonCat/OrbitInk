@@ -61,11 +61,14 @@ jobs:
       - name: Seed pinned platform and dependencies (no signing key)
         run: pio pkg install -e x3_zh_tw_custom
       # OrbitInk Kai: extracted from the pinned public 1.4.0 image (whole-file and asset digests
-      # checked), kept outside the checkout, linked only through the explicit Nightly opt-in.
+      # checked), cut to the UI subset pinned in scripts/orbitink_kai_ui.json (exact digest; a
+      # translation change without `subset --refresh` stops here), kept outside the checkout and
+      # linked only through the explicit Nightly opt-in. The full asset is never linked.
       - id: kai
-        name: Fetch pinned OrbitInk Kai input and check zh-TW UI glyph coverage
+        name: Fetch pinned OrbitInk Kai input, cut the pinned UI subset and check zh-TW UI glyph coverage
         run: |
-          asset="$(python scripts/orbitink_kai.py fetch --out-dir "$RUNNER_TEMP/orbitink-kai")"
+          base="$(python scripts/orbitink_kai.py fetch --out-dir "$RUNNER_TEMP/orbitink-kai")"
+          asset="$(python scripts/orbitink_kai.py subset --base "$base" --out-dir "$RUNNER_TEMP/orbitink-kai-ui")"
           python scripts/check_zh_tw_embedded_glyphs.py --asset "$asset"
           echo "asset=$asset" >> "$GITHUB_OUTPUT"
       - name: Guarded Linux build and matching source capture
@@ -111,9 +114,10 @@ jobs:
       - name: Seed pinned platform and dependencies (no signing key)
         run: pio pkg install -e x4c_zh_tw_custom
       - id: kai
-        name: Fetch pinned OrbitInk Kai input and check zh-TW UI glyph coverage
+        name: Fetch pinned OrbitInk Kai input, cut the pinned UI subset and check zh-TW UI glyph coverage
         run: |
-          asset="$(python scripts/orbitink_kai.py fetch --out-dir "$RUNNER_TEMP/orbitink-kai")"
+          base="$(python scripts/orbitink_kai.py fetch --out-dir "$RUNNER_TEMP/orbitink-kai")"
+          asset="$(python scripts/orbitink_kai.py subset --base "$base" --out-dir "$RUNNER_TEMP/orbitink-kai-ui")"
           python scripts/check_zh_tw_embedded_glyphs.py --asset "$asset"
           echo "asset=$asset" >> "$GITHUB_OUTPUT"
       - name: Guarded X4C build and matching source capture

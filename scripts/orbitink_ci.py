@@ -61,8 +61,10 @@ KAI_NOTICE = (
     "（重現步驟在其中的 `project/docs/zh-tw-embedded-font.md`）"
     "附在各機型同一 build 的發布頁：X3 為 `orbitink-b<build>`，X4C 為 `orbitink-x4c-b<build>`；"
     "`nightly` 與 `x4c-nightly` 頻道發布頁只放更新清單。\n")
-# Corresponding-source members that make the Nightly font input reproducible from the pin.
-KAI_SOURCE_MEMBERS = ("project/scripts/orbitink_kai.py", "project/docs/zh-tw-embedded-font.md")
+# Corresponding-source members that make the Nightly font input (the UI subset of the pinned full
+# asset) reproducible from the pins.
+KAI_SOURCE_MEMBERS = ("project/scripts/orbitink_kai.py", f"project/{kai.UI_PIN_PATH}",
+                      "project/docs/zh-tw-embedded-font.md")
 X4C_REPORT = ROOT / "dist/x4c/last-release.json"
 # X4C firmware 1.4.0 compiled .../releases/download/x4c-nightly/manifest.json; newer firmware reads
 # nightly/manifest-x4c.json. Both carry the same signed bytes. X3 is updated last, so a failure
@@ -133,7 +135,8 @@ def require_nightly(args):
 
 def kai_source(data, what, firmware, offset):
     """The corresponding source (bytes) is for this image, names the pinned font input at the
-    image's offset and carries the reviewed licence, the extraction script and the notes."""
+    image's offset and carries the reviewed licence, the extraction script, the subset pin and the
+    notes."""
     try:
         with tarfile.open(fileobj=io.BytesIO(data), mode="r:gz") as archive:
             provenance = json.load(archive.extractfile("SOURCE-PROVENANCE.json"))
@@ -145,14 +148,14 @@ def kai_source(data, what, firmware, offset):
         raise ValueError(f"{what} corresponding source omits {missing}")
     if not isinstance(provenance, dict) or provenance.get("firmware_sha256") != hashlib.sha256(firmware).hexdigest():
         raise ValueError(f"{what} corresponding source is for another firmware image")
-    kai.require_provenance(provenance, f"{what} SOURCE-PROVENANCE.json", offset)
+    kai.require_nightly_provenance(provenance, f"{what} SOURCE-PROVENANCE.json", offset)
     kai.require_license(license_text, f"{what} corresponding source {kai.SOURCE_LICENSE}")
 
 
 def kai_public(board, directory, firmware):
     """OrbitInk Kai checks on the public release assets only (image, OFL text, source archive);
     shared by signing and publication. Returns the image offset and the ZIP companions."""
-    offset = kai.require_embedded(firmware, f"{board} Nightly image")
+    offset = kai.require_nightly_embedded(firmware, f"{board} Nightly image")
     staged = directory / kai.LICENSE_NAME
     license_text = staged.read_bytes() if staged.is_file() else None
     kai.require_license(license_text, f"{board} staged {kai.LICENSE_NAME}")
@@ -209,8 +212,8 @@ def stage(args):
     if ident["channel"] != CHANNELS[args.channel] or ident["build"] != args.build:
         raise ValueError("guarded image does not match allocated channel/build")
     # Nothing is staged for an image without the pinned font (an ordinary build fails here).
-    offset = kai.require_embedded(firmware, "guarded X3 Nightly image")
-    kai.require_provenance(record, "X3 release record", offset)
+    offset = kai.require_nightly_embedded(firmware, "guarded X3 Nightly image")
+    kai.require_nightly_provenance(record, "X3 release record", offset)
     license_text = kai.license_bytes(ROOT)
     args.directory.mkdir(parents=True, exist_ok=False)
     source.prepare(ROOT, record_path, head, args.directory / "corresponding-source.tar.gz")
@@ -234,8 +237,8 @@ def stage_x4c(args):
     ident = manifest.read_identity(firmware)
     if (ident["target"], ident["channel"], ident["build"]) != ("x4c-zh-TW", X4C_CHANNELS[args.channel], args.build):
         raise ValueError("guarded X4C image does not match allocated channel/build")
-    offset = kai.require_embedded(firmware, "guarded X4C Nightly image")
-    kai.require_provenance(report, "X4C release report", offset)
+    offset = kai.require_nightly_embedded(firmware, "guarded X4C Nightly image")
+    kai.require_nightly_provenance(report, "X4C release report", offset)
     license_text = kai.license_bytes(ROOT)
     directory = args.x4c_directory
     directory.mkdir(parents=True, exist_ok=False)
@@ -309,7 +312,7 @@ def staged_firmware(board, directory, head, channel, build):
         raise ValueError("X4C record SDK pointer differs from the committed gitlink")
     offset, kai_companions = kai_public(board, directory, firmware)
     # Before signing only: the private build record must name the pin at exactly this offset.
-    kai.require_provenance(record, f"{board} release record", offset)
+    kai.require_nightly_provenance(record, f"{board} release record", offset)
     companions = {**lucide_files(board, directory, head), **kai_companions}
     return firmware, ident, signing_record, companions
 

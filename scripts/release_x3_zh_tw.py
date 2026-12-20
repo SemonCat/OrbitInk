@@ -2,8 +2,8 @@
 """Build a guarded X3 zh-TW release using a verified incremental SDK cache.
 
 Use --cold to reconstruct the private SDK. No global packages are modified.
---nightly-kai ASSET (paired Nightly CI only) links the pinned OrbitInk Kai asset into the app build
-(scripts/orbitink_kai.py); without it the image must not contain the asset.
+--nightly-kai ASSET (paired Nightly CI only) links the pinned OrbitInk Kai UI subset into the app build
+(scripts/orbitink_kai.py), never the full asset; without it the image must contain neither.
 See docs/contributing/x3-release.md for cache provenance and verification.
 """
 
@@ -573,7 +573,7 @@ def kai_gate(check, *args):
 
 
 def build_release(root, cold=False, kai=None):
-    """kai: path of the pinned OrbitInk Kai asset (paired Nightly only, scripts/orbitink_kai.py)."""
+    """kai: path of the pinned OrbitInk Kai UI subset (paired Nightly only, scripts/orbitink_kai.py)."""
     started = time.monotonic()
     snapshot = release_snapshot(root)
     version = read_crosspoint_version(root)
@@ -581,8 +581,9 @@ def build_release(root, cold=False, kai=None):
         raise ReleaseError("Product version must be plain X.Y.Z")
     validate_x3_zh_tw_build_flag(root)
     if kai is not None:
-        # Before any build: the exact pinned bytes, outside the checkout, for the Nightly channel.
-        kai = kai_gate(orbitink_kai.verify_asset_file, Path(kai), root)[0]
+        # Before any build: the exact pinned UI subset bytes, outside the checkout, with a pin that
+        # is current for this checkout's zh-TW strings, for the Nightly channel.
+        kai = kai_gate(orbitink_kai.verify_nightly_asset, Path(kai), root)[0]
         kai_gate(orbitink_kai.require_nightly_config, root, "x3")
     pio = find_pio()
     config = effective_config(root, pio)
@@ -652,8 +653,8 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--cold", action="store_true", help="Rebuild the private SDK from seed inputs")
     parser.add_argument("--nightly-kai", type=Path, metavar="ASSET",
-                        help="paired Nightly only: embed the pinned OrbitInk Kai asset "
-                             "(from scripts/orbitink_kai.py fetch; never for stable or ordinary builds)")
+                        help="paired Nightly only: embed the pinned OrbitInk Kai UI subset "
+                             "(from scripts/orbitink_kai.py subset; never for stable or ordinary builds)")
     args = parser.parse_args()
     state = REPO_ROOT / ".release-sdk"
     state.mkdir(exist_ok=True)
