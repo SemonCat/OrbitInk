@@ -313,6 +313,10 @@ class CrossPointSettings : public PersistableStore<CrossPointSettings> {
   // hour), key "aggressiveSyncInterval". Kept in the other modes so switching back restores it.
   // toJson() also writes the older "periodicSyncInterval" key for a downgrade (Off for Saver).
   uint8_t periodicSyncInterval = 2;
+  // Aggressive only: no timer-driven sync 02:00-08:00 of the status bar clock's local time
+  // (SyncQuietHours.h), key "aggressiveQuietHours". Off by default; a missing or malformed value
+  // reads as off. Kept in the other modes, where it does nothing.
+  uint8_t aggressiveQuietHours = 0;
   // BookOrbit sync, "When positions differ": what a newer BookOrbit position further ahead / further
   // behind this device's place does (PositionDifferencePolicy::Action: 0 Jump to BookOrbit, 1 Ask
   // each time, 2 Stay here). Missing or invalid values, including settings files from before these

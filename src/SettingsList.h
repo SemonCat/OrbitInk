@@ -363,6 +363,10 @@ void forEachBaseSetting(Fn&& fn) {
       [] { return ProgressSyncSchedule::cadenceChoice(SETTINGS.periodicSyncInterval); },
       [](uint8_t choice) { SETTINGS.periodicSyncInterval = ProgressSyncSchedule::cadenceFromChoice(choice); },
       "aggressiveSyncInterval", StrId::STR_CAT_SYSTEM));
+  // Aggressive quiet hours: a plain toggle (missing or malformed reads as off). Shown, like the
+  // cadence, only while the mode is Aggressive; kept in the other modes.
+  fn(SettingInfo::Toggle(StrId::STR_SYNC_QUIET_HOURS, &CrossPointSettings::aggressiveQuietHours,
+                         "aggressiveQuietHours", StrId::STR_CAT_SYSTEM));
   fn(SettingInfo::Toggle(StrId::STR_SHOW_HIDDEN_FILES, &CrossPointSettings::showHiddenFiles, "showHiddenFiles",
                          StrId::STR_CAT_SYSTEM));
   fn(SettingInfo::Enum(StrId::STR_FILE_BROWSER_VIEW, &CrossPointSettings::fileBrowserView,

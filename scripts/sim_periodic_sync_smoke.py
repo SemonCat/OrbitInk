@@ -11,7 +11,8 @@ the FIXTURE bridge.
 S1-S10 are the periodic cadence, so they run in the Aggressive reading sync mode (S4 in Saver);
 M* check the settings migration, T* the Smart mode's bounded retry, R* the long-sleep resume compare
 (R7: a press during a slow GET, R8: another book named after the sleep, R9: Quick Resume,
-R10: too little heap with the reader open).
+R10: too little heap with the reader open) and Q* the Aggressive quiet hours (02:00-08:00 local) under
+a fixed simulated wall clock (CROSSFADE_SIM_UTC_NOW, UTC+8).
 On a zh-TW UI-subset build an empty card would stop the reader at the basic Chinese font prompt:
 with --base-font (or ORBITINK_KAI_REFERENCE) each card gets the verified font, otherwise the fixture
 records the prompt as declined, which reads on with the built-in font. Every scenario requires the
@@ -65,6 +66,14 @@ BASE_FONT = "OrbitInkKai-a6dffac61a87.oief"
 READING = "1500:DOWN;2500:DOWN;3500:DOWN;4500:DOWN;6000:SLEEP"
 LAST_READING_INPUT_S = 4.5
 SLEEP_S = 6.0
+# Aggressive quiet hours: UTC+8 (clockUtcOffsetQ 80) and the UTC second that reads as `hh:mm` local
+# on 2026-12-20 at the first clock read of a scenario (CROSSFADE_SIM_UTC_NOW).
+UTC8 = 80
+DAY_2026_12_20_UTC = 1797724800
+
+
+def local_utc8(hh, mm):
+    return DAY_2026_12_20_UTC + (hh - 8) * 3600 + mm * 60
 
 
 class Scenario:
@@ -462,6 +471,7 @@ def resume(s: Scenario, mode, slept_min, after_wake, between=None, faults=None):
     if faults:
         s.faults(faults)
     s.extra_env = {
+        **s.extra_env,  # a scenario's own fixture (Q6: the wall clock)
         "CROSSPOINT_SIM_INPUT_SCRIPT": READING + ";9000:ENTER;30000:QUIT",
         "CROSSPOINT_SIM_INPUT_SCRIPT_AFTER_WAKE": after_wake,
         "CROSSFADE_SIM_BUTTON_SLEEP_US": str(slept_min * MINUTE_US),
@@ -633,6 +643,107 @@ def scenario_resume_low_heap(s: Scenario):
            and resume[0].get("heap", "").startswith("50000/30000/"), f"resume receipt {resume}")
 
 
+# ---- Aggressive quiet hours (02:00-08:00 local) ---------------------------------------------------
+def quiet(s: Scenario, hh, mm, enabled=1, mode=AGGRESSIVE, extra=None):
+    s.settings(readingSyncMode=mode, aggressiveQuietHours=enabled, clockUtcOffsetQ=UTC8)
+    s.extra_env = {"CROSSFADE_SIM_UTC_NOW": str(local_utc8(hh, mm)), **(extra or {})}
+
+
+def scenario_quiet_moved(s: Scenario):
+    """Q1: sleep at 01:20 with a failed upload: the 02:20 wake moves to 08:00, uploads once, then hourly."""
+    quiet(s, 1, 20)
+    s.faults({"offline_requests": 1})  # the sleep sync fails: the position stays pending overnight
+    s.run(divisor=24_000, max_wakes=2).common()
+    r, tr = s.receipts(), s.traces()
+    s.need(s.triggers() == ["boot", "sleep", "timer", "timer"], f"triggers {s.triggers()}")
+    first = int(tr[0]["armed_us"]) if tr else 0
+    # 08:00 minus the sleep's local time (01:20 plus the seconds the boot and reading took).
+    s.need(23_940 * 1_000_000 <= first <= 24_000 * 1_000_000, f"the 02:20 wake must move to 08:00: armed {first}")
+    s.need([int(t["armed_us"]) for t in tr[1:2]] == [HOUR_US], f"then the hourly cadence: {tr}")
+    if len(r) == 4:
+        s.need(r[1].get("bo") == "retry" and r[1].get("quiet") == "moved", f"sleep receipt {r[1]}")
+        s.need(r[2].get("bo") == "ok" and "quiet" not in r[2] and r[2].get("next") == "3600s", f"08:00 wake {r[2]}")
+        s.need(r[3].get("bo") == "ok" and r[3].get("next") == "3600s", f"09:00 wake {r[3]}")
+    puts = [q for q in s.requests() if q["method"] == "PUT"]
+    s.need(len(puts) == 1, f"the pending position is uploaded exactly once, at 08:00: {len(puts)} PUTs")
+    s.uploaded()
+
+
+def scenario_quiet_inside(s: Scenario):
+    """Q2: a timer armed with the switch off lands at 02:21 after it was turned on: no traffic until 08:22."""
+    quiet(s, 1, 21, enabled=0)
+    s.start(divisor=2400, max_wakes=2)
+    path = s.sd / "crossfade-settings.json"
+    if s.wait_for(lambda: len(s.traces()) >= 1, "the first armed sleep"):
+        data = json.loads(path.read_text())
+        data["aggressiveQuietHours"] = 1
+        path.write_text(json.dumps(data))
+    s.wait()
+    s.common()
+    s.uploaded()
+    r, tr = s.receipts(), s.traces()
+    s.need(s.triggers() == ["boot", "sleep", "timer", "timer"], f"triggers {s.triggers()}")
+    s.need(tr[:1] and int(tr[0]["armed_us"]) == HOUR_US, f"switch off at the sleep: one hour, unmoved: {tr}")
+    skip = r[2] if len(r) > 2 else {}
+    s.need(skip.get("quiet") == "night" and skip.get("bo") == "-" and skip.get("wifi") == "-/0ms",
+           f"the 02:21 wake syncs nothing: {skip}")
+    second = int(tr[1]["armed_us"]) if len(tr) > 1 else 0
+    # The rest of the window (08:00 - 02:21 = 20,340 s, minus the boot and reading seconds) plus 1/16
+    # of it and one minute for a fast RTC timer: never the plain hour.
+    s.need(21_640 * 1_000_000 <= second <= 21_672 * 1_000_000, f"the skipped wake re-arms for 08:00: {second}")
+    if len(r) == 4:
+        s.need(r[3].get("bo") == "ok" and "quiet" not in r[3], f"08:00 wake {r[3]}")
+    after_sleep = [q for q in s.requests() if tr and q["t"] > float(tr[0]["t"])]
+    s.need(len([q for q in after_sleep if q["method"] == "GET"]) == 1,
+           f"one GET, from the 08:00 wake only: {[(q['method'], q['path']) for q in after_sleep]}")
+
+
+def scenario_quiet_no_clock(s: Scenario):
+    """Q3: the switch on and the RTC unset on every timer wake: no traffic, the hourly cadence goes on."""
+    quiet(s, 12, 0, extra={"CROSSFADE_SIM_RTC_LOST_AT_TIMER": "1"})
+    s.run(max_wakes=2).common()
+    s.uploaded()
+    r, tr = s.receipts(), s.traces()
+    s.need(s.triggers() == ["boot", "sleep", "timer", "timer"], f"triggers {s.triggers()}")
+    s.need([int(t["armed_us"]) for t in tr[:3]] == [HOUR_US] * 3, f"one safe check per hour, no faster: {tr}")
+    for rec in r[2:]:
+        s.need(rec.get("quiet") == "clock" and rec.get("bo") == "-" and rec.get("wifi") == "-/0ms",
+               f"no network without a trusted clock: {rec}")
+    s.need(not s.requests_after(float(tr[0]["t"])) if tr else False,
+           "no request, and no time-sync Wi-Fi, after the sleep")
+
+
+def scenario_quiet_off_at_night(s: Scenario):
+    """Q4: Aggressive with the switch off is unchanged at night: the 02:30 wake syncs on the hour."""
+    quiet(s, 1, 30, enabled=0)
+    s.run(max_wakes=2).common()
+    r, tr = s.receipts(), s.traces()
+    s.need([int(t["armed_us"]) for t in tr[:2]] == [HOUR_US] * 2, f"trace {tr}")
+    s.need(all(rec.get("bo") == "ok" and "quiet" not in rec for rec in r[2:]) and len(r) == 4, f"receipts {r}")
+
+
+def scenario_quiet_smart(s: Scenario):
+    """Q5: Smart ignores the switch: a failed 01:50 upload still retries at 02:20 and uploads then."""
+    quiet(s, 1, 50, mode=SMART)
+    s.faults({"offline_requests": 1})
+    s.run(max_wakes=3).common()
+    r, tr = s.receipts(), s.traces()
+    s.need([t["action"] for t in tr] == ["timer", "unarmed"] and int(tr[0]["armed_us"]) == RETRY_US[0],
+           f"the 30 min retry, unmoved: {tr}")
+    s.need(len(r) == 3 and r[2].get("bo") == "ok" and all("quiet" not in rec for rec in r), f"receipts {r}")
+    s.uploaded()
+
+
+def scenario_quiet_resume(s: Scenario):
+    """Q6: the switch on, 03:00: a 20 min power-button resume still compares (one GET)."""
+    quiet(s, 3, 0)
+    after = resume(s, AGGRESSIVE, 20, "6000:QUIT")
+    s.uploaded()
+    s.need([q["method"] for q in after] == ["GET"], f"woken requests {after}")
+    sleep = s.receipts()[1] if len(s.receipts()) > 1 else {}
+    s.need(sleep.get("quiet") == "moved", f"the 04:00 timer of that sleep moves to 08:00: {sleep}")
+
+
 SCENARIOS = {
     "S1": scenario_cadence, "S2": scenario_retry, "S3": scenario_low_memory, "S4": scenario_off,
     "S5": scenario_no_wifi, "S6": scenario_24h, "S7": scenario_corrupt_state, "S8": scenario_corrupt_wifi, "S9": scenario_legacy_only, "S10": scenario_corrupt_legacy,
@@ -643,6 +754,8 @@ SCENARIOS = {
     "R4": scenario_resume_input, "R5": scenario_resume_remote, "R6": scenario_resume_pending,
     "R7": scenario_resume_press_during_get, "R8": scenario_resume_other_book, "R9": scenario_resume_quick,
     "R10": scenario_resume_low_heap,
+    "Q1": scenario_quiet_moved, "Q2": scenario_quiet_inside, "Q3": scenario_quiet_no_clock,
+    "Q4": scenario_quiet_off_at_night, "Q5": scenario_quiet_smart, "Q6": scenario_quiet_resume,
 }
 
 

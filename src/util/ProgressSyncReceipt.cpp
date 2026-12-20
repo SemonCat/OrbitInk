@@ -48,6 +48,8 @@ void noteWifi(const bool connected, const uint32_t elapsedMs) {
 
 void noteStoreFailure() { current.storeFailed = true; }
 
+void noteQuiet(const Quiet quiet) { current.quiet = quiet; }
+
 void commit(const uint64_t nextDelayMicros) {
   const auto& gate = KOSyncRequest::heapGateStats;
   current.gateChecks = gate.checks;

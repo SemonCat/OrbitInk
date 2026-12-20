@@ -108,6 +108,8 @@ a button, exactly as before.
 | `CROSSFADE_SIM_TIMER_HEAP_SCHEDULE=free:largest,-,...` | Sets the simulator's existing `CROSSPOINT_SIM_FREE_HEAP`/`MAX_ALLOC_HEAP` for each relaunch in turn (`-` = unset). |
 | `CROSSFADE_SIM_TIMER_TRACE=/abs/path` | One line per sleep: wall time, the exact `uint64` delay armed, and what the adapter did. |
 | `CROSSFADE_SIM_BUTTON_SLEEP_US=N` | Each button sleep lasts N microseconds for the RTC clock (`HalPowerManager::rtcClockMicros()`), without waiting: "the reader slept 20 minutes" for the reading-sync resume compare. |
+| `CROSSFADE_SIM_UTC_NOW=S` | A deterministic wall clock for `HalClock::getEpochSeconds()`/`getEpochMinutes()` (`HalClockCompat.cpp`): UTC second S at the first read of the run, then following the RTC clock above, so accelerated timer sleeps and button sleeps advance it exactly. The anchor travels across relaunches in `CROSSFADE_SIM_UTC_ANCHOR_US`. Used by the quiet-hours scenarios (Q*). |
+| `CROSSFADE_SIM_RTC_LOST_AT_TIMER=1` | Every timer relaunch starts with `CROSSFADE_SIM_RTC_UNSET=1`: the RTC lost its time during the sleep, while the interactive part before it kept a valid clock. |
 
 RTC slow memory (the retained armed delay, the sleep-cycle counter and `retainedWord()`) is modeled
 by environment variables the relaunch inherits, so a fresh launch is a power-on. The RTC clock is

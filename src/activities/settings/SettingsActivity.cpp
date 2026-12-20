@@ -79,9 +79,9 @@ void SettingsActivity::rebuildSettingsLists() {
       }
       controlsSettings.push_back(setting);
     } else if (setting.category == StrId::STR_CAT_SYSTEM) {
-      // The periodic cadence applies only to the Aggressive reading sync mode; hidden otherwise
-      // (the web page hides its row the same way), its value kept for switching back.
-      if (setting.nameId == StrId::STR_PERIODIC_SYNC_INTERVAL &&
+      // The periodic cadence and its quiet hours apply only to the Aggressive reading sync mode;
+      // hidden otherwise (the web page hides their rows the same way), values kept for switching back.
+      if ((setting.nameId == StrId::STR_PERIODIC_SYNC_INTERVAL || setting.nameId == StrId::STR_SYNC_QUIET_HOURS) &&
           SETTINGS.readingSyncMode != ProgressSyncSchedule::Aggressive) {
         continue;
       }

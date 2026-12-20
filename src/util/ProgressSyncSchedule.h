@@ -116,6 +116,15 @@ constexpr StoredSync migrate(const StoredNumber mode, const StoredNumber cadence
   return out;
 }
 
+// "aggressiveQuietHours": on only for the number 1. Missing (a file from before the switch),
+// a string, a boolean, a negative or any other number reads as off.
+constexpr uint8_t storedQuietHours(const StoredNumber quiet) {
+  return quiet.present && quiet.numeric && quiet.raw == 1 ? 1 : 0;
+}
+constexpr bool quietHoursNeedResave(const StoredNumber quiet) {
+  return quiet.present && !(quiet.numeric && quiet.raw <= 1);
+}
+
 // What "periodicSyncInterval" holds for an older firmware after a downgrade: Off for Saver,
 // otherwise the cadence (an older firmware has no Smart; its own default was periodic).
 constexpr uint8_t legacyInterval(uint8_t mode, uint8_t cadence) {
@@ -236,6 +245,155 @@ constexpr Fallback skippedWakeFallback(const uint64_t retainedDelayMicros, const
   return {retryDelayMicros(used), encodeRetry(r.tag, used, true)};
 }
 
+// --- Aggressive quiet hours (02:00-08:00 device-local, opt-in) ---------------------------------
+// "aggressiveQuietHours": no timer wake starts a BookOrbit sync in [02:00, 08:00) of the time the
+// status bar clock shows (the RTC's UTC plus clockUtcOffsetQ, quarter hours included); one that
+// started before 02:00 is not interrupted. Only the Aggressive mode with the switch on: Saver,
+// Smart and Aggressive with it off never get here.
+// Open, close, sleep, manual sync and the resume compare are not timers and are never held back.
+//   At a sleep   the next timer lands where it always would, unless that is inside the window:
+//                then it lands at 08:00 instead (later, never earlier). One wake, then the cadence.
+//   At a wake    checked again before any retry bookkeeping or radio. Inside the window (the RTC
+//                timer ran early, or the clock was unknown when it was armed) or with no usable
+//                clock: nothing is synced or counted and the next timer is armed (see below).
+constexpr uint32_t SECONDS_PER_DAY = 24U * 60U * 60U;
+constexpr uint32_t QUIET_START_SECOND = 2U * 60U * 60U;  // 02:00:00, inside the window
+constexpr uint32_t QUIET_END_SECOND = 8U * 60U * 60U;    // 08:00:00, outside it
+constexpr uint64_t MICROS_PER_SECOND = 1000000ULL;
+constexpr uint8_t MAX_CLOCK_OFFSET_Q = 104;  // UTC+14:00, the clamp HalClock::formatTime() applies
+
+constexpr bool quietHoursApply(const uint8_t mode, const uint8_t quietHours) {
+  return mode == Aggressive && quietHours == 1;
+}
+
+// What the device knows of the time: `trusted` only for a present RTC that reports a running
+// oscillator and a valid 2024-2099 date (HalClock::getEpochSeconds()).
+struct LocalClock {
+  bool trusted = false;
+  uint64_t utcSeconds = 0;
+  uint8_t offsetQ = 48;  // CrossPointSettings::clockUtcOffsetQ: quarter hours, 48 = UTC+0
+};
+
+constexpr int32_t clockOffsetSeconds(const uint8_t offsetQ) {
+  return (static_cast<int32_t>(offsetQ > MAX_CLOCK_OFFSET_Q ? MAX_CLOCK_OFFSET_Q : offsetQ) - 48) * 15 * 60;
+}
+
+// Seconds since local midnight, the same arithmetic as the status bar clock.
+constexpr uint32_t localSecondOfDay(const uint64_t utcSeconds, const uint8_t offsetQ) {
+  const int64_t day = SECONDS_PER_DAY;
+  const int64_t local = static_cast<int64_t>(utcSeconds % SECONDS_PER_DAY) + clockOffsetSeconds(offsetQ);
+  return static_cast<uint32_t>(((local % day) + day) % day);
+}
+
+constexpr bool inQuietWindow(const uint32_t secondOfDay) {
+  return secondOfDay >= QUIET_START_SECOND && secondOfDay < QUIET_END_SECOND;
+}
+
+// The timer a sleep arms. `delayMicros` is what the mode would arm (ProgressSyncSchedule /
+// ProgressSyncRetry::sleepDelayMicros()). Without a trusted clock nothing is moved: the wake
+// itself then refuses the network and re-arms the same cadence, which is the next safe check.
+constexpr uint64_t quietSleepDelayMicros(const uint8_t mode, const uint8_t quietHours, const uint64_t delayMicros,
+                                         const LocalClock clock) {
+  if (!quietHoursApply(mode, quietHours) || delayMicros == 0 || !clock.trusted) return delayMicros;
+  constexpr uint64_t dayMicros = static_cast<uint64_t>(SECONDS_PER_DAY) * MICROS_PER_SECOND;
+  const uint64_t now = static_cast<uint64_t>(localSecondOfDay(clock.utcSeconds, clock.offsetQ)) * MICROS_PER_SECOND;
+  const uint64_t wake = (now + delayMicros % dayMicros) % dayMicros;
+  constexpr uint64_t start = static_cast<uint64_t>(QUIET_START_SECOND) * MICROS_PER_SECOND;
+  constexpr uint64_t end = static_cast<uint64_t>(QUIET_END_SECOND) * MICROS_PER_SECOND;
+  return wake >= start && wake < end ? delayMicros + (end - wake) : delayMicros;
+}
+
+enum class QuietWake : uint8_t {
+  Run,         // not applicable, or outside the window with a trusted clock: as before
+  InsideHours, // trusted clock inside [02:00, 08:00)
+  NoClock,     // the switch is on but the time cannot be trusted
+};
+
+constexpr QuietWake quietTimerWake(const uint8_t mode, const uint8_t quietHours, const LocalClock clock) {
+  if (!quietHoursApply(mode, quietHours)) return QuietWake::Run;
+  if (!clock.trusted) return QuietWake::NoClock;
+  return inQuietWindow(localSecondOfDay(clock.utcSeconds, clock.offsetQ)) ? QuietWake::InsideHours : QuietWake::Run;
+}
+
+// The deep-sleep timer runs on the ESP32's RTC slow clock, which can run fast. A wake it brings in
+// early re-arms for the rest of the window plus 1/16 of it and one minute, so a timer up to about
+// 10 % fast reaches 08:00 within two more wakes. On an accurate timer that costs at most
+// 6 h / 16 + 1 min (23.5 min) after 08:00, and only after such a wake. 0 outside the window.
+constexpr uint64_t QUIET_DRIFT_FLOOR_MICROS = 60ULL * MICROS_PER_SECOND;
+constexpr uint64_t quietEndWithDriftMicros(const uint32_t secondOfDay) {
+  if (!inQuietWindow(secondOfDay)) return 0;
+  const uint64_t rest = static_cast<uint64_t>(QUIET_END_SECOND - secondOfDay) * MICROS_PER_SECOND;
+  return rest + rest / 16 + QUIET_DRIFT_FLOOR_MICROS;
+}
+
+// In-window wakes in a row that may re-arm for 08:00 with the drift margin. Past that (a timer far
+// faster than expected, or an RTC stuck inside the window) a skipped wake backs off to the cadence,
+// still without radio, until a wake outside the window or an interactive sleep resets the count.
+constexpr uint8_t QUIET_MAX_EARLY_REARMS = 2;
+
+// The timer a skipped wake arms, from the one clock sample its classification used. `delayMicros`
+// is what the mode would arm now (0 stays 0: nothing left to sync). No clock: that same cadence,
+// unmoved. Inside the window: 08:00 with the drift margin above, or the plain cadence if that already
+// lands after 08:00 and sooner; after QUIET_MAX_EARLY_REARMS such wakes in a row, the cadence. A
+// sample that does not support InsideHours (untrusted, or outside the window) never reaches the
+// subtraction: it gets the ordinary sleep delay, which is never shorter than the cadence and at
+// most the cadence plus six hours.
+constexpr uint64_t quietSkippedWakeDelayMicros(const QuietWake wake, const uint8_t mode, const uint8_t quietHours,
+                                               const uint64_t delayMicros, const LocalClock clock,
+                                               const uint8_t earlyRearms) {
+  if (delayMicros == 0 || wake == QuietWake::NoClock) return delayMicros;
+  const uint64_t normal = quietSleepDelayMicros(mode, quietHours, delayMicros, clock);
+  if (wake != QuietWake::InsideHours || !clock.trusted) return normal;
+  const uint32_t now = localSecondOfDay(clock.utcSeconds, clock.offsetQ);
+  if (!inQuietWindow(now) || earlyRearms >= QUIET_MAX_EARLY_REARMS) return normal;
+  const uint64_t rest = static_cast<uint64_t>(QUIET_END_SECOND - now) * MICROS_PER_SECOND;
+  const uint64_t end = quietEndWithDriftMicros(now);
+  // `normal == rest`: the cadence would land inside and was moved to exactly 08:00; use the margin.
+  return normal > rest && normal < end ? normal : end;
+}
+
+// What RTC memory keeps for the quiet hours (RTC_QUIET), written by every sleep that has its
+// settings: 0 unless they apply and a timer is requested; otherwise {the unmoved cadence, the
+// in-window early re-arms in a row}. Seconds in the high half (a cadence is at most 24 h).
+struct QuietRecord {
+  bool valid = false;
+  uint64_t cadenceMicros = 0;
+  uint8_t earlyRearms = 0;
+};
+constexpr uint64_t QUIET_RECORD_VALID = 1ULL << 15;
+constexpr uint64_t encodeQuiet(const uint64_t cadenceMicros, const uint8_t earlyRearms) {
+  const uint64_t seconds = cadenceMicros / MICROS_PER_SECOND;
+  if (seconds == 0 || seconds > 0xFFFFFFFFULL) return 0;
+  return (seconds << 32) | QUIET_RECORD_VALID | earlyRearms;
+}
+constexpr QuietRecord decodeQuiet(const uint64_t word) {
+  QuietRecord r;
+  if ((word & QUIET_RECORD_VALID) == 0 || (word >> 32) == 0 || (word & 0x7F00ULL) != 0 ||
+      (word & 0xFFFF0000ULL) != 0) {
+    return r;
+  }
+  r.valid = true;
+  r.cadenceMicros = (word >> 32) * MICROS_PER_SECOND;
+  r.earlyRearms = static_cast<uint8_t>(word & 0xFF);
+  return r;
+}
+constexpr uint8_t nextEarlyRearms(const uint8_t earlyRearms) {
+  return earlyRearms == 0xFF ? earlyRearms : static_cast<uint8_t>(earlyRearms + 1);
+}
+
+// A wake that cannot read its card or trust its gauge knows only RTC memory: it re-arms what the
+// last sleep armed (0 stays 0), except that after the quiet hours moved or shortened that timer it
+// re-arms their unmoved cadence, so neither a deferral to 08:00 nor a drift re-arm is repeated blind.
+constexpr uint64_t blindRearmDelay(const uint64_t retainedDelayMicros, const uint64_t quietWord) {
+  if (retainedDelayMicros == 0) return 0;
+  const QuietRecord r = decodeQuiet(quietWord);
+  return r.valid ? r.cadenceMicros : retainedDelayMicros;
+}
+
+static_assert(localSecondOfDay(0, 48) == 0 && localSecondOfDay(0, 80) == 8U * 3600U &&
+                  localSecondOfDay(0, 0) == 12U * 3600U && localSecondOfDay(0, 255) == 14U * 3600U,
+              "the clock's offset arithmetic, clamped like HalClock::formatTime()");
+
 // --- Resume compare -----------------------------------------------------------------------------
 constexpr uint64_t LONG_SLEEP_MICROS = 15ULL * MICROS_PER_MINUTE;
 
@@ -259,6 +417,7 @@ constexpr bool sameSleepBook(const uint64_t retained, const uint64_t current) {
 constexpr uint8_t RTC_SLEEP_ANCHOR = 0;  // RTC clock at the user's sleep + 1; 0 = none
 constexpr uint8_t RTC_RETRY = 1;         // encodeRetry() of the pending Smart chain; 0 = none
 constexpr uint8_t RTC_SLEEP_BOOK = 2;    // bookIdentity() of the book the user slept in; 0 = none
+constexpr uint8_t RTC_QUIET = 3;         // encodeQuiet() of the Aggressive quiet hours; 0 = none
 
 // Which book the user slept in, without keeping its path: FNV-1a 64 over the path and the file's
 // size. Never 0 (0 means "none"); a missing file has no identity. A card swapped, a state.json
