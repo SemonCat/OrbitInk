@@ -9,6 +9,9 @@
 #include <HalDisplay.h>
 #include <HalGPIO.h>
 #include <HalPowerManager.h>
+#if defined(ORBITINK_TARGET_X4C) && ORBITINK_TARGET_X4C
+#include <X4cTimerWake.h>
+#endif
 #include <HalStorage.h>
 #include <HalSystem.h>
 #include <HalTiltSensor.h>
@@ -430,7 +433,6 @@ void enterDeepSleep(bool fromTimeout = false) {
       batteryAllowsCadenceAfterSync(true) ? ProgressSyncRetry::sleepDelayMicros() : 0;
   // A timer is new unattended work: on the X4C a fresh read-only gauge check decides it too.
   if (nextSyncDelayMicros != 0 && !LowBatteryGuard::backgroundAllowed()) nextSyncDelayMicros = 0;
-  if (nextSyncDelayMicros == 0) HalPowerManager::setRetainedWord(ProgressSyncSchedule::RTC_RETRY, 0);
   // The user's sleep starts here: timer wakes and rejected button presses keep this anchor and the
   // book's identity, so the next interactive wake knows how long the reader slept, and in which
   // book (ReadingResumeSync). Not from the reader, or no EPUB: neither is kept.
@@ -450,7 +452,6 @@ static void returnToSleep(const ProgressSyncReceipt::Trigger trigger) {
   ProgressSyncReceipt::begin(trigger);
   uint64_t nextSyncDelayMicros = ProgressSyncRetry::sleepDelayMicros();
   if (nextSyncDelayMicros != 0 && !LowBatteryGuard::backgroundAllowed()) nextSyncDelayMicros = 0;
-  if (nextSyncDelayMicros == 0) HalPowerManager::setRetainedWord(ProgressSyncSchedule::RTC_RETRY, 0);
   ProgressSyncReceipt::commit(nextSyncDelayMicros);
   BatteryDiagnostics::beforeSleep();
   powerManager.startDeepSleep(gpio, nextSyncDelayMicros);
@@ -648,9 +649,8 @@ static void synchronizeProgressHeadlessly() {
   if (!LowBatteryGuard::unattendedAllowed()) {
     LOG_INF("MAIN", "Timer wake skipped: low battery or unreadable gauge");
     const auto skipped = ProgressSyncSchedule::skippedWakeFallback(
-        HalPowerManager::retainedTimerDelayMicros(),
-        static_cast<uint8_t>(HalPowerManager::retainedWord(ProgressSyncSchedule::RTC_RETRY)));
-    HalPowerManager::setRetainedWord(ProgressSyncSchedule::RTC_RETRY, skipped.retry);
+        HalPowerManager::retainedTimerDelayMicros(), HalPowerManager::retainedWord(ProgressSyncSchedule::RTC_RETRY));
+    HalPowerManager::setRetainedWord(ProgressSyncSchedule::RTC_RETRY, skipped.word);
     powerManager.startDeepSleep(gpio, skipped.delayMicros);
     return;
   }
@@ -662,12 +662,10 @@ static void synchronizeProgressHeadlessly() {
   // credentials" and silently stop the schedule.
   const bool storesReady = storageReady && APP_STATE.loadFromFile() && loadedOrAbsent(SETTINGS) &&
                            loadedOrAbsent(WIFI_STORE) && loadedOrAbsent(BOOKORBIT_STORE);
-  const uint8_t retainedRetry =
-      static_cast<uint8_t>(HalPowerManager::retainedWord(ProgressSyncSchedule::RTC_RETRY));
   if (storesReady) {
     // The reading sync mode decides: Aggressive syncs on its cadence, Smart only retries a pending
     // upload (bounded), and a timer that outlived its reason (Saver, nothing pending) syncs nothing.
-    const std::string path = ProgressSyncRetry::timerWakeTarget(retainedRetry);
+    const std::string path = ProgressSyncRetry::timerWakeTarget();
     if (!path.empty()) {
       // Optional RTC access preserves the shared success timestamp; it does not
       // gate scheduling or require a valid wall clock.
@@ -683,8 +681,9 @@ static void synchronizeProgressHeadlessly() {
     // moves on to its next delay and ends after the last one (ProgressSyncSchedule).
     ProgressSyncReceipt::noteStoreFailure();
     nextSyncDelayMicros = HalPowerManager::retainedTimerDelayMicros();
-    const auto fallback = ProgressSyncSchedule::skippedWakeFallback(nextSyncDelayMicros, retainedRetry);
-    HalPowerManager::setRetainedWord(ProgressSyncSchedule::RTC_RETRY, fallback.retry);
+    const auto fallback = ProgressSyncSchedule::skippedWakeFallback(
+        nextSyncDelayMicros, HalPowerManager::retainedWord(ProgressSyncSchedule::RTC_RETRY));
+    HalPowerManager::setRetainedWord(ProgressSyncSchedule::RTC_RETRY, fallback.word);
     nextSyncDelayMicros = fallback.delayMicros;
   }
   // Also covers a wake with no eligible providers.
@@ -693,7 +692,6 @@ static void synchronizeProgressHeadlessly() {
   // No render task on this path: the re-check reads without RenderLock.
   if (!batteryAllowsCadenceAfterSync(false)) nextSyncDelayMicros = 0;
   if (nextSyncDelayMicros != 0 && !LowBatteryGuard::backgroundAllowed()) nextSyncDelayMicros = 0;
-  if (nextSyncDelayMicros == 0) HalPowerManager::setRetainedWord(ProgressSyncSchedule::RTC_RETRY, 0);
   if (storageReady) ProgressSyncReceipt::commit(nextSyncDelayMicros);
   BatteryDiagnostics::beforeSleep();
   powerManager.startDeepSleep(gpio, nextSyncDelayMicros);
@@ -704,6 +702,12 @@ void setup() {
   // HalSystem::recordBootIdentity()/isRebootFromPanic().
   HalSystem::recordBootIdentity();
 
+#if defined(ORBITINK_TARGET_X4C) && ORBITINK_TARGET_X4C
+  // X4C timer wake: the panel rail, panel RESET and SD enable keep the level the sleep held them
+  // at with no gap before holdPowerRails() releases the latch hold, so the panel stays in the deep
+  // sleep the user's sleep put it in (no display init on this path). Raw reset cause only, no I/O.
+  if (x4c_timer_wake::isTimerWakeReset()) x4c_timer_wake::keepSleepPinsForTimerWake();
+#endif
   BoardConfig::holdPowerRails();
 
   if (gpio.getWakeupReason() == HalGPIO::WakeupReason::Timer) {
@@ -839,8 +843,9 @@ void setup() {
   const uint64_t sleepBook = HalPowerManager::retainedWord(ProgressSyncSchedule::RTC_SLEEP_BOOK);
   HalPowerManager::setRetainedWord(ProgressSyncSchedule::RTC_SLEEP_ANCHOR, 0);
   HalPowerManager::setRetainedWord(ProgressSyncSchedule::RTC_SLEEP_BOOK, 0);
-  // Any timer the last sleep armed is consumed by this wake; its retry index must not survive.
-  HalPowerManager::setRetainedWord(ProgressSyncSchedule::RTC_RETRY, 0);
+  // Retries RTC memory saw (skipped timer wakes, the last one included) join the card's count for
+  // the same chain; the record stays until the next sleep rewrites it, so nothing restarts a chain.
+  ProgressSyncRetry::absorbRetainedAttempts();
   if (sleptKnown) LOG_INF("MAIN", "Slept %llu s", static_cast<unsigned long long>(sleptMicros / 1000000ULL));
   // One line per interactive boot: with the line written by the sleep before it, this shows
   // whether the device actually came back from that deep sleep (see ProgressSyncReceipt.h).

@@ -1890,3 +1890,113 @@ TEST_F(SyncRepair, StagedIndexedXPathKeepsItsWireFormForSameEventComparisons) {
   EXPECT_FALSE(APP_STATE.deferredProgress.samePositionAs(plain));  // wire identity, not normalized
   EXPECT_TRUE(APP_STATE.deferredProgress.covers(a));
 }
+
+// --- Reading sync modes, review 3a21740 #4: an applied pull is the server's record ---------------
+namespace {
+BookOrbitSyncState::Record storedRecord() {
+  BookOrbitSyncState::Record r;
+  EXPECT_TRUE(BookOrbitSyncStateStore::load("/cache", std::string(32, 'c'), KOReaderDocumentId::identity, r));
+  return r;
+}
+bool outstandingNow() {
+  BookOrbitSyncState::Record r;
+  const bool has = BookOrbitSyncStateStore::load("/cache", std::string(32, 'c'), KOReaderDocumentId::identity, r);
+  auto local = BookOrbitSyncStateStore::readLocal("/cache");
+  return BookOrbitSyncState::uploadOutstanding(has ? &r : nullptr, std::string(32, 'c'),
+                                               KOReaderDocumentId::identity, local, /*foreign=*/false);
+}
+}  // namespace
+
+TEST_F(SyncRepair, AnAppliedPullIsTheServersRecordNotAnUploadStillOwed) {
+  GfxRenderer renderer;
+  // The device's own event before the pull: never synced, so an upload is owed.
+  EpubReaderUtils::haveProgress = true;
+  EpubReaderUtils::spine = 2;
+  EpubReaderUtils::timestamp = remote().timestamp - 600;
+  EpubReaderUtils::owner = BookOrbitSyncState::ownerFromHex(std::string(32, 'c'));
+  EXPECT_TRUE(outstandingNow());
+  // A newer remote (staged by an open, close, sleep, resume compare or timer wake) is applied --
+  // by the reader's adoption, an automatic apply or a normal open: all go through applyForBook().
+  const auto candidate = remote(true);
+  ASSERT_TRUE(ProgressSyncDeferred::stage(candidate));
+  ASSERT_TRUE(ProgressSyncDeferred::applyForBook("/book.epub", renderer));
+  ASSERT_EQ(EpubReaderUtils::timestamp, candidate.timestamp);
+  EXPECT_FALSE(outstandingNow()) << "no Smart retry for a position that came from BookOrbit";
+  const auto record = storedRecord();
+  EXPECT_EQ(record.equivalentXpath, candidate.xpath);
+  EXPECT_EQ(record.equivalentTimestamp, candidate.timestamp);
+  // A later offline sync of the same event writes Pending/Offline: still nothing owed.
+  BookOrbitSyncState::Record offline;
+  offline.owner = std::string(32, 'c');
+  offline.document = KOReaderDocumentId::identity;
+  offline.state = BookOrbitSyncState::State::Pending;
+  offline.reason = BookOrbitSyncState::Reason::Offline;
+  offline.local = BookOrbitSyncStateStore::readLocal("/cache");
+  ASSERT_TRUE(BookOrbitSyncStateStore::save("/cache", offline));
+  EXPECT_FALSE(outstandingNow());
+  // A real page turn afterwards is a new event: its upload is owed and retried as usual.
+  EpubReaderUtils::page += 1;
+  EpubReaderUtils::timestamp += 30;
+  EXPECT_TRUE(outstandingNow());
+}
+
+TEST_F(SyncRepair, AnAppliedWebResetIsNotRememberedAsTheServersRecord) {
+  GfxRenderer renderer;
+  auto reset = remote(true);
+  reset.bookOrbitReset = true;
+  ASSERT_TRUE(ProgressSyncDeferred::stage(reset));
+  ASSERT_TRUE(ProgressSyncDeferred::applyForBook("/book.epub", renderer));
+  BookOrbitSyncState::Record r;
+  if (BookOrbitSyncStateStore::load("/cache", std::string(32, 'c'), KOReaderDocumentId::identity, r)) {
+    EXPECT_TRUE(r.equivalentXpath.empty()) << "the reset's acknowledgement handshake still runs";
+  }
+}
+
+TEST_F(SyncRepair, AnotherAccountsPullIsNeverRecordedForThisAccount) {
+  GfxRenderer renderer;
+  auto mine = remote(true);
+  ASSERT_TRUE(ProgressSyncDeferred::stage(mine));
+  g_testBookOrbitOwner = std::string(32, 'd');  // the account changed before the apply
+  EXPECT_FALSE(ProgressSyncDeferred::applyForBook("/book.epub", renderer)) << "kept, never applied";
+  BookOrbitSyncState::Record r;
+  EXPECT_FALSE(BookOrbitSyncStateStore::load("/cache", std::string(32, 'd'), KOReaderDocumentId::identity, r));
+}
+
+// --- Review 3a21740 #8: a closed book's retry leaves the open book's Quick Resume alone -----------
+TEST_F(SyncRepair, StagingAnotherBooksRemoteKeepsTheOpenBooksQuickResumeFrame) {
+  const std::string frame = "/.crosspoint/sleep_frame.bin";
+  APP_STATE.openEpubPath = "/open.epub";
+  APP_STATE.quickResumeSkipRenderEligible = true;
+  HalStorage::registerTestFile(frame, {1, 2, 3});
+  ASSERT_TRUE(ProgressSyncDeferred::stage(remote()));  // "/book.epub": the closed book's retry
+  EXPECT_TRUE(APP_STATE.quickResumeSkipRenderEligible);
+  EXPECT_TRUE(HalStorage::hasTestFile(frame));
+  // The open book's own newer remote still drops the stale frame and the skip-render flag.
+  auto open = remote();
+  open.path = "/open.epub";
+  open.timestamp += 60;
+  ASSERT_TRUE(ProgressSyncDeferred::stage(open));
+  EXPECT_FALSE(APP_STATE.quickResumeSkipRenderEligible);
+  EXPECT_FALSE(HalStorage::hasTestFile(frame));
+}
+
+TEST_F(SyncRepair, AHeadlessRetryNeverEvictsTheOpenBooksStagedRemote) {
+  auto open = remote();
+  open.path = "/open.epub";
+  APP_STATE.openEpubPath = "/open.epub";
+  ASSERT_TRUE(ProgressSyncDeferred::stage(open));
+  auto closed = remote();
+  closed.timestamp += 600;  // newer, but for the closed book
+  EXPECT_TRUE(ProgressSyncDeferred::wouldEvictOpenBook(closed));
+  auto same = open;
+  same.timestamp += 60;
+  EXPECT_FALSE(ProgressSyncDeferred::wouldEvictOpenBook(same)) << "the open book's own newer remote replaces it";
+  APP_STATE.openEpubPath = "/book.epub";
+  EXPECT_FALSE(ProgressSyncDeferred::wouldEvictOpenBook(closed)) << "nothing of the open book is staged";
+  // The headless transaction (no renderer) checks it before staging.
+  std::ifstream file(std::string(REPO_ROOT) + "/src/util/BookOrbitAutoSync.cpp");
+  const std::string src((std::istreambuf_iterator<char>(file)), {});
+  const auto guard = src.find("renderer == nullptr && ProgressSyncDeferred::wouldEvictOpenBook(remoteCandidate)");
+  ASSERT_NE(guard, std::string::npos);
+  EXPECT_LT(guard, src.find("!evicts && ProgressSyncDeferred::stage(remoteCandidate)"));
+}

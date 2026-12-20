@@ -18,6 +18,11 @@ namespace ProgressSyncDeferred {
 // the candidate is durable (or an equal/newer candidate for the same book is already durable).
 bool stage(const DeferredProgress& candidate);
 
+// Staging `candidate` would replace the open book's staged remote with another book's (the single
+// slot). A timer retry of a closed book must not: the open book's newer position would be lost
+// until its next sync. Open, close, sleep and manual syncs may (the reader is switching books).
+bool wouldEvictOpenBook(const DeferredProgress& candidate);
+
 // Return the durable remote candidate for this book, if any. Callers feed its origin timestamp
 // and position identity into ProgressPullPolicy; percentage is never used as freshness.
 bool pendingForBook(const std::string& path, DeferredProgress& out);

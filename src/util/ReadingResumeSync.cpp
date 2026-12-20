@@ -1,6 +1,8 @@
 #include "ReadingResumeSync.h"
 
 #include <Arduino.h>
+#include <FontCacheManager.h>
+#include <GfxRenderer.h>
 #include <HalPowerManager.h>
 #include <HalStorage.h>
 #include <Logging.h>
@@ -9,6 +11,7 @@
 #include "LowBatteryGuard.h"
 #include "MappedInputManager.h"
 #include "ProgressSyncNetwork.h"
+#include "ProgressSyncReceipt.h"
 #include "ProgressSyncSchedule.h"
 #include "activities/Activity.h"
 #include "activities/reader/ReaderUtils.h"
@@ -68,9 +71,24 @@ uint64_t bookIdentity(const std::string& path) {
 
 BookOrbitAutoSync::ResumeResult run(const std::string& path, GfxRenderer& renderer) {
   gate.cancel();
+  BookOrbitAutoSync::ResumeResult result;
+  // One receipt line per compare, started or refused (ProgressSyncReceipt.h): no path, no account.
+  ProgressSyncReceipt::begin(ProgressSyncReceipt::Trigger::Resume);
+  // The reader stays alive (book, section, framebuffer): release what can be released, then decide
+  // on the heap that is left, before the radio. Each request still has its own TLS gate.
+  if (auto* fcm = renderer.getFontCacheManager()) fcm->forceReleaseTransientCaches();
+  const uint32_t freeHeap = ESP.getFreeHeap();
+  const uint32_t largestBlock = ESP.getMaxAllocHeap();
+  if (!heapAllowsCompare(freeHeap, largestBlock)) {
+    LOG_INF("BOResume", "Compare not started: %u bytes free, %u largest (need %u, %u) with the reader open",
+            static_cast<unsigned>(freeHeap), static_cast<unsigned>(largestBlock),
+            static_cast<unsigned>(MIN_FREE_HEAP_BEFORE_WIFI), static_cast<unsigned>(MIN_LARGEST_BLOCK_BEFORE_WIFI));
+    ProgressSyncReceipt::commit(0);
+    result.refused = true;
+    return result;
+  }
   LOG_INF("BOResume", "Comparing with BookOrbit after the resume");
   ProgressSyncNetwork::setInterruptObserver(handBackPageTurn);
-  BookOrbitAutoSync::ResumeResult result;
   {
     // Normal CPU speed for TLS: the reader's idle loop may have dropped to the low-power clock.
     HalPowerManager::Lock powerLock;
@@ -81,7 +99,11 @@ BookOrbitAutoSync::ResumeResult run(const std::string& path, GfxRenderer& render
     // made during it is seen here, before the reader could move under the reader's fingers.
     if (!result.interrupted && ProgressSyncNetwork::inputInterrupted()) result.interrupted = true;
   }
+  // The Batch has stopped the radio. A press made during that teardown is seen here, still with the
+  // observer set (a page turn is handed back once), and still before the reader adopts anything.
+  if (!result.interrupted && ProgressSyncNetwork::inputInterrupted()) result.interrupted = true;
   ProgressSyncNetwork::setInterruptObserver(nullptr);
+  ProgressSyncReceipt::commit(0);
   LOG_INF("BOResume", "Compare done: %s%s", result.interrupted ? "stopped by input" : "finished",
           result.remoteStaged ? ", BookOrbit position staged" : "");
   return result;

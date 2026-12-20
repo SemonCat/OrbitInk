@@ -704,7 +704,7 @@ TEST(ProgressSyncRetry, LowBatteryTimerWakeReturnsBeforeStorageReceiptAndRadio) 
   // keeps a cadence's retained delay and counts a Smart retry against its three (or ends it).
   const auto fallback = paths.early.find(
       "ProgressSyncSchedule::skippedWakeFallback(\n        HalPowerManager::retainedTimerDelayMicros(),");
-  const auto slot = paths.early.find("HalPowerManager::setRetainedWord(ProgressSyncSchedule::RTC_RETRY, skipped.retry);");
+  const auto slot = paths.early.find("HalPowerManager::setRetainedWord(ProgressSyncSchedule::RTC_RETRY, skipped.word);");
   const auto sleep = paths.early.find("powerManager.startDeepSleep(gpio, skipped.delayMicros);");
   ASSERT_NE(fallback, std::string::npos);
   ASSERT_NE(slot, std::string::npos);

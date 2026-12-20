@@ -18,6 +18,7 @@
 #include "HalStorage.h"
 #endif
 #include "TimerWakePolicy.h"
+#include "X4cTimerWake.h"
 #include "X3Battery.h"
 #include "X3BatteryGuard.h"
 
@@ -38,15 +39,8 @@ uint64_t HalPowerManager::rtcClockMicros() { return esp_rtc_get_time_us(); }
 
 bool HalPowerManager::unattendedBatteryCheck() {
 #if defined(ORBITINK_TARGET_X4C) && ORBITINK_TARGET_X4C
-  // Read-only: CW2017 VCELL only (timer_wake::x4cBatteryAllows), two fresh reads, nothing cached.
-  static const BatteryMonitor battery;
-  const uint16_t first = battery.readMillivolts();
-  delay(5);
-  const uint16_t second = battery.readMillivolts();
-  const bool allowed = timer_wake::x4cBatteryAllows(first, second);
-  LOG_INF("PWR", "X4C battery %u/%u mV: unattended work %s", static_cast<unsigned>(first),
-          static_cast<unsigned>(second), allowed ? "allowed" : "refused");
-  return allowed;
+  // Read-only, fresh, nothing cached: VCELL twice plus MODE/VERSION (lib/hal/X4cTimerWake.h).
+  return x4c_timer_wake::batteryAllows();
 #else
   return true;  // X3: X3BatteryGuard decides (LowBatteryGuard, gateTimer)
 #endif

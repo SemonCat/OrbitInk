@@ -18,7 +18,6 @@ struct Upload {
   // and nothing had to be uploaded (unchanged, a pull, a held conflict).
   bool pending = false;
   uint64_t event = 0;     // the local event's origin timestamp (its identity with the book path)
-  bool timer = false;     // an unattended timer retry: a failure counts as an attempt
 };
 
 struct State {
@@ -57,7 +56,8 @@ struct State {
   // its count, so neither a user's sleep nor a timer can extend one chain past MAX attempts.
   // Another book's transaction never touches it (one pending book at a time: a newer failure
   // replaces it; the older book's position stays on the device and is uploaded when next synced).
-  void observeUpload(const std::string& book, Outcome outcome, const Upload& upload, uint8_t maxAttempts) {
+  // Attempts are counted when a timer wake starts its retry (consumeAttempt()), never here.
+  void observeUpload(const std::string& book, Outcome outcome, const Upload& upload) {
     if (book.empty()) return;
     if (outcome != Outcome::Retry || !upload.pending || upload.event == 0) {
       if (book == uploadPath) clearUpload();
@@ -68,15 +68,26 @@ struct State {
       uploadEvent = upload.event;
       uploadAttempts = 0;
     }
-    if (upload.timer && uploadAttempts < maxAttempts) ++uploadAttempts;
   }
 
+  // A timer wake begins a retry of the pending upload: that wake is one of the chain's attempts,
+  // whatever happens next (it may fail, find nothing to do, or be cut short).
+  void consumeAttempt(uint8_t maxAttempts) {
+    if (uploadPending() && uploadAttempts < maxAttempts) ++uploadAttempts;
+  }
+
+  // Diagnostic provider bits only follow the open book. The pending upload does not: it names
+  // its own book and is judged on that (pruneUpload), so opening a TXT, or no book, keeps it.
   void prune(const std::string& currentBook, uint8_t enabledProviders) {
     providers &= enabledProviders & 3;
     if (path.empty() || path != currentBook) providers = 0;
     if (providers == 0) path.clear();
-    // Without saved Wi-Fi or an account nothing can upload: no chain survives that.
-    if ((enabledProviders & static_cast<uint8_t>(Provider::BookOrbit)) == 0) clearUpload();
+  }
+
+  // `possible`: saved Wi-Fi, a BookOrbit account, and the pending book is an EPUB still on the
+  // card. Otherwise nothing could ever upload it: the chain ends (the position stays local).
+  void pruneUpload(bool possible) {
+    if (!possible) clearUpload();
   }
 };
 
@@ -103,11 +114,14 @@ Outcome classify(typename Client::Error error, int httpCode) {
 void record(Provider provider, const std::string& path, Outcome outcome, const Upload& upload = {});
 void confirm(Provider provider, const std::string& path);
 // The timer for the coming sleep (0: none), from the reading sync mode and the pending upload.
-// Also stores the retry index in RTC memory for a wake that cannot read the card.
+// Also stores what RTC memory must know of a Smart chain (ProgressSyncSchedule::encodeRetry) for a
+// wake that cannot read the card.
 uint64_t sleepDelayMicros();
-// The book a timer wake synchronizes, empty for none (see ProgressSyncSchedule::timerWork).
-// `retainedRetry` is the RTC retry index the previous sleep left.
-std::string timerWakeTarget(uint8_t retainedRetry);
-// True while a timer wake retries a pending upload (its failure counts as an attempt).
-bool timerRetryActive();
+// The book a timer wake synchronizes, empty for none (see ProgressSyncSchedule::timerWork). A retry
+// of a pending upload counts its attempt here, durably on the card and in RTC memory, before any
+// network.
+std::string timerWakeTarget();
+// Interactive boot: fold the attempts RTC memory saw (skipped timer wakes) into the card's count
+// for the same chain, so a press of the power button never restarts a chain.
+void absorbRetainedAttempts();
 }  // namespace ProgressSyncRetry

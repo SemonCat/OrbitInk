@@ -10,7 +10,8 @@ the FIXTURE bridge.
 
 S1-S10 are the periodic cadence, so they run in the Aggressive reading sync mode (S4 in Saver);
 M* check the settings migration, T* the Smart mode's bounded retry, R* the long-sleep resume compare
-(R7: a press during a slow GET, R8: another book named after the sleep, R9: Quick Resume).
+(R7: a press during a slow GET, R8: another book named after the sleep, R9: Quick Resume,
+R10: too little heap with the reader open).
 On a zh-TW UI-subset build an empty card would stop the reader at the basic Chinese font prompt:
 with --base-font (or ORBITINK_KAI_REFERENCE) each card gets the verified font, otherwise the fixture
 records the prompt as declined, which reads on with the built-in font. Every scenario requires the
@@ -606,6 +607,32 @@ def scenario_resume_quick(s: Scenario):
     s.need("[ERS] Page render" not in head, "the Quick Resume frame was re-rendered before the compare")
 
 
+def scenario_resume_low_heap(s: Scenario):
+    """R10: Smart, 20 min asleep, 50 KB free with the reader open: the compare refuses before the radio
+    (no request) and leaves a resume receipt with the heap it saw; the sleep sync before it uploaded."""
+    # Static figures for the whole run: enough for the sleep sync's per-request TLS gate
+    # (35,000 / 20,000), too little to start Wi-Fi under the open reader.
+    s.settings(readingSyncMode=SMART)
+    s.extra_env = {
+        "CROSSPOINT_SIM_FREE_HEAP": "50000", "CROSSPOINT_SIM_MAX_ALLOC_HEAP": "30000",
+        "CROSSPOINT_SIM_INPUT_SCRIPT": READING + ";9000:ENTER;30000:QUIT",
+        "CROSSPOINT_SIM_INPUT_SCRIPT_AFTER_WAKE": "6000:QUIT",
+        "CROSSFADE_SIM_BUTTON_SLEEP_US": str(20 * MINUTE_US),
+    }
+    s.start(divisor=None)
+    s.wait()
+    s.common()
+    s.uploaded()
+    tr = s.traces()
+    after = s.requests_after(float(tr[0]["t"])) if tr else []
+    s.need(after == [], f"woken requests {after}")
+    log = woken_log(s)
+    s.need("Compare not started: 50000 bytes free" in log, "no heap refusal logged")
+    resume = [r for r in s.receipts() if r.get("t") == "resume"]
+    s.need(len(resume) == 1 and resume[0].get("wifi") == "-/0ms" and resume[0].get("bo") == "-"
+           and resume[0].get("heap", "").startswith("50000/30000/"), f"resume receipt {resume}")
+
+
 SCENARIOS = {
     "S1": scenario_cadence, "S2": scenario_retry, "S3": scenario_low_memory, "S4": scenario_off,
     "S5": scenario_no_wifi, "S6": scenario_24h, "S7": scenario_corrupt_state, "S8": scenario_corrupt_wifi, "S9": scenario_legacy_only, "S10": scenario_corrupt_legacy,
@@ -615,6 +642,7 @@ SCENARIOS = {
     "R1": scenario_resume_long, "R2": scenario_resume_short, "R3": scenario_resume_saver,
     "R4": scenario_resume_input, "R5": scenario_resume_remote, "R6": scenario_resume_pending,
     "R7": scenario_resume_press_during_get, "R8": scenario_resume_other_book, "R9": scenario_resume_quick,
+    "R10": scenario_resume_low_heap,
 }
 
 

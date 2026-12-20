@@ -19,6 +19,18 @@ namespace ReadingResumeSync {
 constexpr uint32_t IDLE_MS = 1500;
 constexpr uint32_t DEADLINE_MS = 45000;
 
+// Heap the compare needs before it starts the radio, with the reader still open. The radio and
+// its buffers come out of the same heap the per-request TLS gate then checks (KOSyncRequest:
+// 35,000 bytes free, a 20,000-byte block), so this is that gate plus an allowance for starting
+// Wi-Fi: 40,000 bytes and a 32 KiB block. The allowance is a conservative estimate, not a device
+// measurement (docs/reading-sync-modes.md); below it the compare does no network at all and the
+// next close or sleep syncs as in every mode. The receipt line records the heap it saw.
+constexpr uint32_t MIN_FREE_HEAP_BEFORE_WIFI = 35000 + 40000;
+constexpr uint32_t MIN_LARGEST_BLOCK_BEFORE_WIFI = 32 * 1024;
+constexpr bool heapAllowsCompare(const uint32_t freeHeap, const uint32_t largestBlock) {
+  return freeHeap >= MIN_FREE_HEAP_BEFORE_WIFI && largestBlock >= MIN_LARGEST_BLOCK_BEFORE_WIFI;
+}
+
 // The state machine, host-testable (no I/O).
 class Gate {
   std::string path;
@@ -64,7 +76,8 @@ bool due(const std::string& path, bool readerReady);
 // ProgressSyncSchedule::bookIdentity() of this file on the card (its size read from SD); 0 when it
 // cannot be opened. Stored in RTC memory at the user's sleep and compared at the next wake.
 uint64_t bookIdentity(const std::string& path);
-// Runs it once (disarming first) under the caller's render lock. A press that stops it and was a
+// Runs it once (disarming first) under the caller's render lock: releases transient font caches,
+// refuses without network below heapAllowsCompare() (result.refused), otherwise compares. A press that stops it and was a
 // page turn is handed back to the reader as one (MappedInputManager::injectRemotePageTurn). The
 // input is polled once more after the last request, so a press made while a request blocked (no
 // poll ran) also counts: the result is then `interrupted` and the reader adopts nothing.

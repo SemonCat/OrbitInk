@@ -558,7 +558,11 @@ ProgressSyncRetry::Outcome synchronizeProgress(const std::string& epubPath, GfxR
   }
 
   if (action == SyncAction::PullRemote) {
-    const bool staged = ProgressSyncDeferred::stage(remoteCandidate);
+    // A headless retry of a closed book never evicts the open book's staged remote: not staged now,
+    // and nothing is owed (upload.pending is false), so the chain ends; the book's next sync pulls it.
+    const bool evicts = renderer == nullptr && ProgressSyncDeferred::wouldEvictOpenBook(remoteCandidate);
+    if (evicts) LOG_INF("BOAuto", "Sync: newer remote kept on the server; the open book's staged position stays");
+    const bool staged = !evicts && ProgressSyncDeferred::stage(remoteCandidate);
     if (staged) note.state(State::Pending, Reason::RemoteNewerStaged, &remote);
     drainStats(session, epubPath, after);
     disconnectWifi();

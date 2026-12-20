@@ -4,6 +4,7 @@
 #include <gtest/gtest.h>
 
 #include <fstream>
+#include <vector>
 #include <sstream>
 
 #include "BookOrbitSyncState.h"
@@ -166,11 +167,6 @@ TEST(ReadingSyncMode, SmartRetriesAFailedUploadAfter30MinutesThen2HoursThen6Hour
   EXPECT_EQ(sleepDelayMicros(Smart, Hours24, 2, Pending{true, 1}), 120 * MIN);
   EXPECT_EQ(sleepDelayMicros(Smart, Hours24, 2, Pending{true, 2}), 360 * MIN);
   EXPECT_EQ(sleepDelayMicros(Smart, Hours24, 2, Pending{true, 3}), 0u) << "exhausted";
-  EXPECT_EQ(armedRetry(Smart, 2, Pending{true, 0}), 1);
-  EXPECT_EQ(armedRetry(Smart, 2, Pending{true, 2}), 3);
-  EXPECT_EQ(armedRetry(Smart, 2, Pending{true, 3}), 0);
-  EXPECT_EQ(armedRetry(Aggressive, 2, Pending{true, 0}), 0) << "a cadence timer is not a retry";
-  EXPECT_EQ(armedRetry(Smart, 2, Pending{}), 0);
 }
 
 TEST(ReadingSyncMode, ATimerThatOutlivedItsReasonSyncsNothing) {
@@ -185,49 +181,66 @@ TEST(ReadingSyncMode, ATimerThatOutlivedItsReasonSyncsNothing) {
 
 TEST(ReadingSyncMode, ASkippedWakeNeitherEndsACadenceNorExtendsARetryChain) {
   // Skipped: the card cannot be read, or the gauge is low or untrusted (before the card).
+  const uint32_t tag = chainTag("/a.epub", 1800000000);
   const auto cadence = skippedWakeFallback(60 * MIN, 0);
-  EXPECT_EQ(cadence.delayMicros, 60 * MIN);
-  EXPECT_EQ(cadence.retry, 0);
-  // A Smart chain on a card that stays unreadable: at most the three retry wakes, then nothing.
-  uint8_t retry = 1;
+  EXPECT_EQ(cadence.delayMicros, 60 * MIN) << "a cadence keeps its retained delay";
+  EXPECT_EQ(cadence.word, 0u);
+  // A Smart chain on a card that stays unreadable: at most the three retry wakes, then nothing,
+  // and RTC memory ends at "all three used" -- never at an ambiguous 0.
+  uint64_t word = encodeRetry(tag, 0, /*retryArmed=*/true);
   uint64_t delay = 30 * MIN;
-  int wakes = 0;
-  while (delay != 0 && wakes < 10) {
-    ++wakes;
-    const auto next = skippedWakeFallback(delay, retry);
+  std::vector<uint64_t> delays;
+  while (delay != 0 && delays.size() < 10) {
+    const auto next = skippedWakeFallback(delay, word);
     delay = next.delayMicros;
-    retry = next.retry;
+    word = next.word;
+    delays.push_back(delay);
   }
-  EXPECT_EQ(wakes, 3);
-  EXPECT_EQ(skippedWakeFallback(30 * MIN, 1).delayMicros, 120 * MIN);
-  EXPECT_EQ(skippedWakeFallback(120 * MIN, 2).delayMicros, 360 * MIN);
-  EXPECT_EQ(skippedWakeFallback(360 * MIN, 3).delayMicros, 0u) << "the third skipped retry ends the chain";
+  EXPECT_EQ(delays, (std::vector<uint64_t>{120 * MIN, 360 * MIN, 0})) << "three wakes: 30 min, 2 h, 6 h";
+  const auto end = decodeRetry(word);
+  EXPECT_TRUE(end.valid);
+  EXPECT_EQ(end.used, MAX_RETRY_ATTEMPTS);
+  EXPECT_FALSE(end.retryArmed);
+  EXPECT_EQ(end.tag, tag);
   // An empty or consumed RTC copy (no timer was armed): never a retry out of nothing.
-  for (const uint8_t retry : {0, 1, 2, 3}) {
-    EXPECT_EQ(skippedWakeFallback(0, retry).delayMicros, 0u) << int(retry);
-    EXPECT_EQ(skippedWakeFallback(0, retry).retry, 0) << int(retry);
+  for (const uint64_t w : {uint64_t{0}, encodeRetry(tag, 1, true), encodeRetry(tag, 3, false)}) {
+    EXPECT_EQ(skippedWakeFallback(0, w).delayMicros, 0u);
+    EXPECT_EQ(skippedWakeFallback(0, w).word, w) << "what RTC memory knows is kept, not reset";
   }
-  // The retries those wakes used count once the card reads again.
-  EXPECT_EQ(reconcileAttempts(0, 3), 2);
-  EXPECT_EQ(reconcileAttempts(2, 1), 2);
-  EXPECT_EQ(reconcileAttempts(1, 0), 1);
+  // A stale or damaged word never starts a retry: a cadence timer stays a cadence.
+  EXPECT_EQ(skippedWakeFallback(60 * MIN, 0x1234).delayMicros, 60 * MIN);
+}
+
+TEST(ReadingSyncMode, RetainedAttemptsJoinTheSameChainOnlyAndNeverDecrease) {
+  const uint32_t tag = chainTag("/a.epub", 1800000000);
+  EXPECT_NE(tag, 0u);
+  EXPECT_NE(tag, chainTag("/a.epub", 1800000060)) << "read on: another chain";
+  EXPECT_NE(tag, chainTag("/b.epub", 1800000000)) << "another book: another chain";
+  EXPECT_EQ(reconcileAttempts(0, encodeRetry(tag, 3, false), tag), 3) << "the final skipped wake is not forgotten";
+  EXPECT_EQ(reconcileAttempts(2, encodeRetry(tag, 1, true), tag), 2) << "max, never back";
+  EXPECT_EQ(reconcileAttempts(1, 0, tag), 1);
+  EXPECT_EQ(reconcileAttempts(0, encodeRetry(chainTag("/b.epub", 1800000000), 3, false), tag), 0)
+      << "a record of another book or event (book or account changed) is ignored";
+  EXPECT_EQ(reconcileAttempts(0, encodeRetry(tag, 3, false) & ~RETRY_RECORD_VALID, tag), 0) << "not a record";
+  EXPECT_FALSE(decodeRetry(encodeRetry(tag, 2, true) | 0x07).valid) << "an impossible count is damage";
 }
 
 // --- The pending upload --------------------------------------------------------------------------
 
-TEST(ReadingSyncMode, OnlyAFailedPendingUploadStartsAChainAndTimerFailuresCountOnce) {
+TEST(ReadingSyncMode, OnlyAFailedPendingUploadStartsAChainAndEachTimerWakeCountsOnce) {
   ProgressSyncRetry::State state;
-  state.observeUpload("/a.epub", Outcome::Retry, Upload{false, 1800000000, false}, MAX_RETRY_ATTEMPTS);
+  state.observeUpload("/a.epub", Outcome::Retry, Upload{false, 1800000000});
   EXPECT_FALSE(state.uploadPending()) << "a read-only or pull failure has nothing to upload";
-  state.observeUpload("/a.epub", Outcome::Confirmed, Upload{true, 1800000000, false}, MAX_RETRY_ATTEMPTS);
+  state.observeUpload("/a.epub", Outcome::Confirmed, Upload{true, 1800000000});
   EXPECT_FALSE(state.uploadPending());
-  state.observeUpload("/a.epub", Outcome::Retry, Upload{true, 1800000000, false}, MAX_RETRY_ATTEMPTS);
+  state.observeUpload("/a.epub", Outcome::Retry, Upload{true, 1800000000});
   ASSERT_TRUE(state.uploadPending());
   EXPECT_EQ(state.uploadAttempts, 0) << "the sleep's own failure is not a retry";
-  state.observeUpload("/a.epub", Outcome::Retry, Upload{true, 1800000000, false}, MAX_RETRY_ATTEMPTS);
+  state.observeUpload("/a.epub", Outcome::Retry, Upload{true, 1800000000});
   EXPECT_EQ(state.uploadAttempts, 0) << "another user event for the same position does not restart";
   for (int i = 0; i < 5; ++i) {
-    state.observeUpload("/a.epub", Outcome::Retry, Upload{true, 1800000000, true}, MAX_RETRY_ATTEMPTS);
+    state.consumeAttempt(MAX_RETRY_ATTEMPTS);  // a timer wake starts its retry
+    state.observeUpload("/a.epub", Outcome::Retry, Upload{true, 1800000000});
   }
   EXPECT_EQ(state.uploadAttempts, MAX_RETRY_ATTEMPTS) << "capped: never an endless chain";
   EXPECT_EQ(state.uploadPath, "/a.epub");
@@ -236,36 +249,39 @@ TEST(ReadingSyncMode, OnlyAFailedPendingUploadStartsAChainAndTimerFailuresCountO
 
 TEST(ReadingSyncMode, AChainEndsOnSuccessSupersessionOrAPermanentFailure) {
   ProgressSyncRetry::State state;
-  const auto fail = [&](const char* book, uint64_t event, bool timer) {
-    state.observeUpload(book, Outcome::Retry, Upload{true, event, timer}, MAX_RETRY_ATTEMPTS);
+  const auto fail = [&](const char* book, uint64_t event) {
+    state.observeUpload(book, Outcome::Retry, Upload{true, event});
   };
-  fail("/a.epub", 1800000000, false);
-  fail("/a.epub", 1800000000, true);
+  fail("/a.epub", 1800000000);
+  state.consumeAttempt(MAX_RETRY_ATTEMPTS);
+  fail("/a.epub", 1800000000);
   EXPECT_EQ(state.uploadAttempts, 1);
   // Read on: a newer local event failing starts its own chain.
-  fail("/a.epub", 1800000600, false);
+  fail("/a.epub", 1800000600);
   EXPECT_EQ(state.uploadAttempts, 0);
   EXPECT_EQ(state.uploadEvent, 1800000600u);
   // Another book's success never cancels it.
-  state.observeUpload("/b.epub", Outcome::Confirmed, Upload{}, MAX_RETRY_ATTEMPTS);
+  state.observeUpload("/b.epub", Outcome::Confirmed, Upload{});
   EXPECT_TRUE(state.uploadPending());
   // A compare that found the server newer (nothing to upload) ends it.
-  state.observeUpload("/a.epub", Outcome::Retry, Upload{false, 1800000600, true}, MAX_RETRY_ATTEMPTS);
+  state.observeUpload("/a.epub", Outcome::Retry, Upload{false, 1800000600});
   EXPECT_FALSE(state.uploadPending());
-  fail("/a.epub", 1800000600, false);
-  state.observeUpload("/a.epub", Outcome::NoRetry, Upload{true, 1800000600, true}, MAX_RETRY_ATTEMPTS);
+  fail("/a.epub", 1800000600);
+  state.observeUpload("/a.epub", Outcome::NoRetry, Upload{true, 1800000600});
   EXPECT_FALSE(state.uploadPending()) << "auth/configuration errors never loop";
-  fail("/a.epub", 1800000600, false);
-  state.observeUpload("/a.epub", Outcome::Confirmed, Upload{}, MAX_RETRY_ATTEMPTS);
+  fail("/a.epub", 1800000600);
+  state.observeUpload("/a.epub", Outcome::Confirmed, Upload{});
   EXPECT_FALSE(state.uploadPending());
-  fail("/a.epub", 0, false);
+  fail("/a.epub", 0);
   EXPECT_FALSE(state.uploadPending()) << "an event without origin time is never pushed";
-  fail("/a.epub", 1800000600, false);
-  state.prune("/a.epub", 0);
+  fail("/a.epub", 1800000600);
+  state.pruneUpload(/*possible=*/false);
   EXPECT_FALSE(state.uploadPending()) << "no Wi-Fi or account left: no chain";
-  fail("/a.epub", 1800000600, false);
-  state.prune("/other.epub", 2);
-  EXPECT_TRUE(state.uploadPending()) << "the failed close of another book keeps its own target";
+  fail("/a.epub", 1800000600);
+  for (const char* open : {"/other.epub", "/notes.txt", ""}) {
+    state.prune(open, 0);
+    EXPECT_TRUE(state.uploadPending()) << "the open book (" << open << ") never decides another book's chain";
+  }
 }
 
 TEST(ReadingSyncMode, UploadOutstandingFollowsTheStoredRecordOfThisExactEvent) {
@@ -394,7 +410,7 @@ TEST(ReadingSyncMode, SleepAnchorIsSetByTheUsersSleepConsumedByInteractiveBootsA
   const auto headless = between(main, "static void synchronizeProgressHeadlessly()", "\n}\n");
   ASSERT_FALSE(headless.empty());
   EXPECT_EQ(headless.find("RTC_SLEEP_ANCHOR"), std::string::npos) << "timer wakes keep the user's anchor";
-  EXPECT_NE(headless.find("ProgressSyncRetry::timerWakeTarget(retainedRetry)"), std::string::npos);
+  EXPECT_NE(headless.find("ProgressSyncRetry::timerWakeTarget()"), std::string::npos);
   EXPECT_NE(headless.find("skippedWakeFallback("), std::string::npos);
   const auto returnToSleep = between(main, "static void returnToSleep(", "\n}\n");
   EXPECT_EQ(returnToSleep.find("RTC_SLEEP_ANCHOR"), std::string::npos) << "a rejected press keeps the anchor";
@@ -487,6 +503,37 @@ TEST(ReadingSyncMode, OnlyTheX3AndTheX4ClassicArmTimersNeverTheC3X4) {
 
 TEST(ReadingSyncMode, X4cUnattendedWorkNeedsTwoAgreeingPlausibleVoltagesAtOrAbove20Percent) {
   using namespace timer_wake;
+  // A running gauge: MODE normal and a running VERSION, read live (the SDK's own readiness rule).
+  const auto live = [](uint16_t a, uint16_t b) {
+    X4cGaugeReading r;
+    r.firstMv = a;
+    r.secondMv = b;
+    r.modeRead = r.versionRead = true;
+    r.mode = CW2017_MODE_NORMAL;
+    r.version = 0x0D;
+    return r;
+  };
+  EXPECT_TRUE(x4cBatteryAllows(live(3900, 3905)));
+  auto r = live(3900, 3905);
+  r.version = 0x0F;
+  EXPECT_TRUE(x4cBatteryAllows(r)) << "0x0F is the other running version";
+  for (const uint8_t mode : {0xC0, 0x30, 0xF0, 0x01}) {
+    r = live(3900, 3905);
+    r.mode = mode;
+    EXPECT_FALSE(x4cBatteryAllows(r)) << "MODE " << int(mode) << ": asleep or restarting, VCELL may be stale";
+  }
+  for (const uint8_t version : {0xA0, 0x00, 0xFF, 0x0C}) {
+    r = live(3900, 3905);
+    r.version = version;
+    EXPECT_FALSE(x4cBatteryAllows(r)) << "VERSION " << int(version) << ": not running";
+  }
+  r = live(3900, 3905);
+  r.modeRead = false;
+  EXPECT_FALSE(x4cBatteryAllows(r)) << "an unread MODE fails closed";
+  r = live(3900, 3905);
+  r.versionRead = false;
+  EXPECT_FALSE(x4cBatteryAllows(r)) << "an unread VERSION fails closed";
+  EXPECT_FALSE(x4cBatteryAllows(X4cGaugeReading{})) << "nothing read";
   EXPECT_TRUE(x4cBatteryAllows(3900, 3905));
   EXPECT_TRUE(x4cBatteryAllows(X4C_UNATTENDED_MIN_MV, X4C_UNATTENDED_MIN_MV + 10));
   EXPECT_TRUE(x4cBatteryAllows(4350, 4350)) << "charging";
@@ -524,12 +571,13 @@ TEST(ReadingSyncMode, HalArmsOneTimerPerSleepWithEachBoardsGateAndNoX3CodeOnTheX
   const auto target = between(hal, "timer_wake::Target HalPowerManager::timerTarget(", "\n}\n");
   EXPECT_NE(target.find("return timer_wake::Target::X4C;"), std::string::npos);
   EXPECT_NE(target.find("gpio.deviceIsX3() ? timer_wake::Target::X3 : timer_wake::Target::Other"), std::string::npos);
-  // The X4C check reads VCELL only: never the SoC path that can rewrite the CW2017 profile.
+  // The X4C check is the read-only gauge look in X4cTimerWake.cpp (behaviour: X4cTimerWakeTest).
   const auto check = between(hal, "bool HalPowerManager::unattendedBatteryCheck()", "\n}\n");
-  EXPECT_NE(check.find("battery.readMillivolts()"), std::string::npos);
+  EXPECT_NE(check.find("return x4c_timer_wake::batteryAllows();"), std::string::npos);
+  const auto x4cSrc = source("/lib/hal/X4cTimerWake.cpp");
   for (const char* never : {"readPercentageChecked", "readPercentage(", "readStatus", "loadDesignCapacity",
-                            "X3Battery::", "X3BatteryGuard::", "BQ27220", "static uint16_t", "static bool"}) {
-    EXPECT_EQ(check.find(never), std::string::npos) << never << ": nothing written, nothing cached";
+                            "X3Battery::", "X3BatteryGuard::", "BQ27220", "writeReg", "static uint16_t", "static bool"}) {
+    EXPECT_EQ(x4cSrc.find(never), std::string::npos) << never << ": nothing written, nothing cached";
   }
   // The SDK's S3 sleep path keeps an armed timer: ext1 arm and esp_deep_sleep_start only.
   const auto sdk = source("/freeink-sdk-x4c/libs/hardware/PowerManager/src/PowerManager.cpp");
@@ -578,7 +626,7 @@ TEST(ReadingSyncMode, X4cTimerWakesCheckTheGaugeBeforeCardAndRadioAndNewWorkIsGa
   const auto early = between(headless, "if (!LowBatteryGuard::unattendedAllowed()) {", "return;");
   ASSERT_FALSE(early.empty());
   EXPECT_NE(early.find("ProgressSyncSchedule::skippedWakeFallback("), std::string::npos);
-  EXPECT_NE(early.find("setRetainedWord(ProgressSyncSchedule::RTC_RETRY, skipped.retry)"), std::string::npos);
+  EXPECT_NE(early.find("setRetainedWord(ProgressSyncSchedule::RTC_RETRY, skipped.word)"), std::string::npos);
   EXPECT_NE(early.find("powerManager.startDeepSleep(gpio, skipped.delayMicros);"), std::string::npos);
   for (const char* never : {"Storage.", "APP_STATE", "SETTINGS", "WiFi.", "ProgressSyncNetwork", "BookOrbitAutoSync",
                             "ProgressSyncRetry::", "halClock"}) {
@@ -618,14 +666,16 @@ TEST(ReadingSyncMode, SleepBookIsRecordedWithTheAnchorKeptByTimersAndCheckedBefo
   const auto setup = main.substr(main.find("void setup()"));
   const auto read = setup.find("HalPowerManager::retainedWord(ProgressSyncSchedule::RTC_SLEEP_BOOK)");
   const auto clear = setup.find("setRetainedWord(ProgressSyncSchedule::RTC_SLEEP_BOOK, 0)");
-  const auto retry = setup.find("setRetainedWord(ProgressSyncSchedule::RTC_RETRY, 0)");
+  const auto retry = setup.find("ProgressSyncRetry::absorbRetainedAttempts();");
   const auto same = setup.find("ProgressSyncSchedule::sameSleepBook(sleepBook, ReadingResumeSync::bookIdentity(path))");
   const auto arm = setup.find("ReadingResumeSync::arm(path)");
   for (const auto at : {read, clear, retry, same, arm}) ASSERT_NE(at, std::string::npos);
   EXPECT_LT(read, clear);
   EXPECT_LT(clear, same);
   EXPECT_LT(same, arm);
-  EXPECT_LT(setup.find("gpio.verifyPowerButtonWakeup("), retry) << "a rejected press keeps the retry index";
+  EXPECT_LT(setup.find("gpio.verifyPowerButtonWakeup("), retry) << "a rejected press keeps the retry record";
+  EXPECT_EQ(setup.find("setRetainedWord(ProgressSyncSchedule::RTC_RETRY, 0)"), std::string::npos)
+      << "an interactive boot folds skipped attempts in; it never forgets them";
   // No path reaches a log line or the network before the first page.
   const auto resume = source("/src/util/ReadingResumeSync.cpp");
   std::istringstream lines(resume);

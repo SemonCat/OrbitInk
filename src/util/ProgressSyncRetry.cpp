@@ -14,9 +14,6 @@
 
 namespace ProgressSyncRetry {
 namespace {
-// Set by timerWakeTarget() for the one transaction of a timer wake that retries an upload.
-bool timerRetry = false;
-
 bool sameState(const State& a, const State& b) {
   return a.providers == b.providers && a.path == b.path && a.uploadPath == b.uploadPath &&
          a.uploadEvent == b.uploadEvent && a.uploadAttempts == b.uploadAttempts;
@@ -32,14 +29,25 @@ uint8_t enabledFor(const std::string& book) {
                                                 FsHelpers::hasEpubExtension(book), BOOKORBIT_STORE.hasCredentials());
 }
 
+uint32_t pendingTag(const State& state) {
+  return ProgressSyncSchedule::chainTag(state.uploadPath.c_str(), state.uploadEvent);
+}
+
 // The pending upload, after dropping one that can no longer be made (no Wi-Fi or account, or its
-// book is gone from the card). Its local position is never touched here.
+// book is not an EPUB on the card) and counting the attempts RTC memory saw for the same chain.
+// The open book plays no part: opening a TXT, or nothing, keeps another book's chain. The local
+// position itself is never touched here.
 ProgressSyncSchedule::Pending pendingUpload() {
   auto& state = APP_STATE.progressSyncRetry;
   state.prune(APP_STATE.openEpubPath, enabledFor(APP_STATE.openEpubPath));
-  if (state.uploadPending() && (enabledFor(state.uploadPath) == 0 || !Storage.exists(state.uploadPath.c_str()))) {
-    LOG_INF("SyncRetry", "Pending upload dropped: its book or account is gone");
-    state.clearUpload();
+  if (state.uploadPending()) {
+    const bool possible = enabledFor(state.uploadPath) != 0 && Storage.exists(state.uploadPath.c_str());
+    if (!possible) LOG_INF("SyncRetry", "Pending upload dropped: its book or account is gone");
+    state.pruneUpload(possible);
+  }
+  if (state.uploadPending()) {
+    state.uploadAttempts = ProgressSyncSchedule::reconcileAttempts(
+        state.uploadAttempts, HalPowerManager::retainedWord(ProgressSyncSchedule::RTC_RETRY), pendingTag(state));
   }
   return {state.uploadPending(), state.uploadAttempts};
 }
@@ -50,11 +58,9 @@ void record(Provider provider, const std::string& path, Outcome outcome, const U
   const auto before = APP_STATE.progressSyncRetry;
   APP_STATE.progressSyncRetry.observe(provider, path, outcome);
   if (provider == Provider::BookOrbit) {
-    Upload counted = upload;
-    counted.timer = timerRetry && path == before.uploadPath;
-    APP_STATE.progressSyncRetry.observeUpload(path, outcome, counted, ProgressSyncSchedule::MAX_RETRY_ATTEMPTS);
+    APP_STATE.progressSyncRetry.observeUpload(path, outcome, upload);
     const auto& after = APP_STATE.progressSyncRetry;
-    if (after.uploadPath != before.uploadPath || after.uploadAttempts != before.uploadAttempts) {
+    if (after.uploadPath != before.uploadPath || after.uploadEvent != before.uploadEvent) {
       LOG_INF("SyncRetry", "Pending upload: %s, %u timer attempt(s)", after.uploadPending() ? "yes" : "no",
               static_cast<unsigned>(after.uploadAttempts));
     }
@@ -78,24 +84,36 @@ uint64_t sleepDelayMicros() {
   const std::string& target =
       pending.upload ? APP_STATE.progressSyncRetry.uploadPath : APP_STATE.openEpubPath;
   const uint8_t providers = enabledFor(target);
-  HalPowerManager::setRetainedWord(ProgressSyncSchedule::RTC_RETRY,
-                                   ProgressSyncSchedule::armedRetry(mode, providers, pending));
-  return ProgressSyncSchedule::sleepDelayMicros(mode, SETTINGS.periodicSyncInterval, providers, pending);
+  const uint64_t delay = ProgressSyncSchedule::sleepDelayMicros(mode, SETTINGS.periodicSyncInterval, providers, pending);
+  // A Smart chain is remembered in RTC memory even when no timer is armed for it (exhausted), so a
+  // later wake that cannot read the card, or a stale card copy, never starts it over.
+  const bool smartChain = mode == ProgressSyncSchedule::Smart && pending.upload;
+  HalPowerManager::setRetainedWord(
+      ProgressSyncSchedule::RTC_RETRY,
+      smartChain ? ProgressSyncSchedule::encodeRetry(pendingTag(APP_STATE.progressSyncRetry), pending.attempts,
+                                                     /*retryArmed=*/delay != 0)
+                 : 0);
+  return delay;
 }
 
-std::string timerWakeTarget(const uint8_t retainedRetry) {
+std::string timerWakeTarget() {
   using ProgressSyncSchedule::TimerWork;
   auto& state = APP_STATE.progressSyncRetry;
   const auto before = state;
-  auto pending = pendingUpload();
-  if (pending.upload) {
-    state.uploadAttempts = ProgressSyncSchedule::reconcileAttempts(state.uploadAttempts, retainedRetry);
-    pending.attempts = state.uploadAttempts;
-  }
-  persistIfChanged(before);
+  const auto pending = pendingUpload();
   const std::string target = pending.upload ? state.uploadPath : APP_STATE.openEpubPath;
   const auto work = ProgressSyncSchedule::timerWork(SETTINGS.readingSyncMode, enabledFor(target), pending);
-  timerRetry = work == TimerWork::PendingUpload;
+  if (work == TimerWork::PendingUpload) {
+    // This wake is an attempt, counted before any network: on the card, and in RTC memory in case
+    // the card write or the rest of the wake fails.
+    state.consumeAttempt(ProgressSyncSchedule::MAX_RETRY_ATTEMPTS);
+    if (SETTINGS.readingSyncMode == ProgressSyncSchedule::Smart) {
+      HalPowerManager::setRetainedWord(ProgressSyncSchedule::RTC_RETRY,
+                                       ProgressSyncSchedule::encodeRetry(pendingTag(state), state.uploadAttempts,
+                                                                         /*retryArmed=*/false));
+    }
+  }
+  persistIfChanged(before);
   if (work == TimerWork::None) {
     LOG_INF("SyncRetry", "Timer wake has nothing to do in this mode; back to sleep");
     return {};
@@ -103,5 +121,9 @@ std::string timerWakeTarget(const uint8_t retainedRetry) {
   return target;
 }
 
-bool timerRetryActive() { return timerRetry; }
+void absorbRetainedAttempts() {
+  const auto before = APP_STATE.progressSyncRetry;
+  pendingUpload();
+  persistIfChanged(before);
+}
 }  // namespace ProgressSyncRetry

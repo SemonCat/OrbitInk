@@ -158,14 +158,6 @@ constexpr uint64_t sleepDelayMicros(uint8_t mode, uint8_t cadence, uint8_t provi
   }
 }
 
-// The retry index this sleep's timer stands for (1..MAX_RETRY_ATTEMPTS), or 0 for a cadence or no
-// timer. Kept in RTC memory so a timer wake that cannot read the SD card still counts it.
-constexpr uint8_t armedRetry(uint8_t mode, uint8_t providers, const Pending pending) {
-  return mode == Smart && providers != 0 && pending.upload && pending.attempts < MAX_RETRY_ATTEMPTS
-             ? static_cast<uint8_t>(pending.attempts + 1)
-             : 0;
-}
-
 // What a timer wake does. A timer can outlive the reason it was armed (a settings change, an
 // upload that succeeded on another event): it then syncs nothing and goes back to sleep.
 enum class TimerWork : uint8_t { None, PendingUpload, Cadence };
@@ -176,26 +168,72 @@ constexpr TimerWork timerWork(uint8_t mode, uint8_t providers, const Pending pen
   return TimerWork::None;
 }
 
-// A readable timer wake after wakes that could not read the card: the retries they used count.
-constexpr uint8_t reconcileAttempts(uint8_t storedAttempts, uint8_t retainedRetry) {
-  const uint8_t used = retainedRetry == 0 ? 0 : static_cast<uint8_t>(retainedRetry - 1);
-  return storedAttempts > used ? storedAttempts : used;
+// --- What RTC memory knows of a Smart retry chain (RTC_RETRY) ---------------------------------
+// A wake that cannot read the card still has to count its attempt, and a later wake has to know
+// it, so RTC memory keeps the chain's attempts next to a tag of the chain (its book and local
+// event): {tag, used, retryArmed}. 0 means "nothing known". `used` is the number of timer attempts
+// made for that chain as RTC memory saw them; `retryArmed`: the timer the last sleep requested is a
+// Smart retry (not a cadence). Every sleep rewrites it; it is only ever folded in with max(), and a
+// tag that names another chain (book changed, read on, account changed) is ignored.
+struct RetryRecord {
+  bool valid = false;
+  uint32_t tag = 0;
+  uint8_t used = 0;
+  bool retryArmed = false;
+};
+constexpr uint64_t RETRY_RECORD_VALID = 1ULL << 15;
+constexpr uint64_t RETRY_RECORD_ARMED = 1ULL << 8;
+constexpr uint64_t encodeRetry(const uint32_t tag, const uint8_t used, const bool retryArmed) {
+  return (static_cast<uint64_t>(tag) << 32) | RETRY_RECORD_VALID | (retryArmed ? RETRY_RECORD_ARMED : 0) |
+         (used > MAX_RETRY_ATTEMPTS ? MAX_RETRY_ATTEMPTS : used);
+}
+constexpr RetryRecord decodeRetry(const uint64_t word) {
+  RetryRecord r;
+  r.valid = (word & RETRY_RECORD_VALID) != 0 && (word & 0xFF) <= MAX_RETRY_ATTEMPTS && (word >> 32) != 0;
+  if (!r.valid) return RetryRecord{};
+  r.tag = static_cast<uint32_t>(word >> 32);
+  r.used = static_cast<uint8_t>(word & 0xFF);
+  r.retryArmed = (word & RETRY_RECORD_ARMED) != 0;
+  return r;
+}
+
+// Tag of a chain: FNV-1a 32 over the pending book's path and its local event time. Never 0.
+inline uint32_t chainTag(const char* path, const uint64_t event) {
+  uint32_t h = 2166136261u;
+  const auto mix = [&h](const uint8_t b) {
+    h ^= b;
+    h *= 16777619u;
+  };
+  for (const char* p = path; p && *p; ++p) mix(static_cast<uint8_t>(*p));
+  mix(0);
+  for (int i = 0; i < 8; ++i) mix(static_cast<uint8_t>(event >> (8 * i)));
+  return h == 0 ? 1 : h;
+}
+
+// The card's attempt count with what RTC memory saw for the same chain (skipped wakes count).
+constexpr uint8_t reconcileAttempts(const uint8_t storedAttempts, const uint64_t word, const uint32_t tag) {
+  const RetryRecord r = decodeRetry(word);
+  if (!r.valid || r.tag != tag) return storedAttempts;
+  return storedAttempts > r.used ? storedAttempts : r.used;
 }
 
 // A timer wake that does no work: its stores cannot be read, or the battery is low or cannot be
 // trusted (checked before the card, so only RTC memory is known). A cadence timer is re-armed as
-// before; a Smart retry counts as used, advances to the next delay and ends after the last, so
-// neither a broken card nor a blind gauge keeps a chain alive. No timer was armed (an empty or
-// consumed RTC copy): nothing to continue. The board's battery gate still decides the arm.
+// before; a Smart retry counts this wake as used, advances to the next delay and, after the last,
+// keeps "all used" in RTC memory with no timer, so neither a broken card nor a blind gauge keeps a
+// chain alive or lets the next sleep start it over. No timer was armed (an empty or consumed RTC
+// copy): nothing to continue, and nothing is made up.
 struct Fallback {
   uint64_t delayMicros = 0;
-  uint8_t retry = 0;
+  uint64_t word = 0;
 };
-constexpr Fallback skippedWakeFallback(uint64_t retainedDelayMicros, uint8_t retainedRetry) {
-  if (retainedDelayMicros == 0) return {0, 0};
-  if (retainedRetry == 0) return {retainedDelayMicros, 0};
-  if (retainedRetry >= MAX_RETRY_ATTEMPTS) return {0, 0};
-  return {retryDelayMicros(retainedRetry), static_cast<uint8_t>(retainedRetry + 1)};
+constexpr Fallback skippedWakeFallback(const uint64_t retainedDelayMicros, const uint64_t word) {
+  if (retainedDelayMicros == 0) return {0, word};
+  const RetryRecord r = decodeRetry(word);
+  if (!r.valid || !r.retryArmed) return {retainedDelayMicros, word};
+  const uint8_t used = static_cast<uint8_t>(r.used + 1);
+  if (used >= MAX_RETRY_ATTEMPTS) return {0, encodeRetry(r.tag, MAX_RETRY_ATTEMPTS, false)};
+  return {retryDelayMicros(used), encodeRetry(r.tag, used, true)};
 }
 
 // --- Resume compare -----------------------------------------------------------------------------
@@ -219,7 +257,7 @@ constexpr bool sameSleepBook(const uint64_t retained, const uint64_t current) {
 // RTC words (HalPowerManager::retainedWord) this schedule owns. All read 0 after any reset that
 // is not a deep-sleep wake.
 constexpr uint8_t RTC_SLEEP_ANCHOR = 0;  // RTC clock at the user's sleep + 1; 0 = none
-constexpr uint8_t RTC_RETRY = 1;         // armedRetry() of the last sleep
+constexpr uint8_t RTC_RETRY = 1;         // encodeRetry() of the pending Smart chain; 0 = none
 constexpr uint8_t RTC_SLEEP_BOOK = 2;    // bookIdentity() of the book the user slept in; 0 = none
 
 // Which book the user slept in, without keeping its path: FNV-1a 64 over the path and the file's

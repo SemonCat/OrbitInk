@@ -40,6 +40,7 @@ void syncHeadlessly(const std::string& epubPath);
 struct ResumeResult {
   bool interrupted = false;   // a button press stopped it
   bool remoteStaged = false;  // a BookOrbit position for this book now awaits the reader
+  bool refused = false;       // not started: too little heap with the reader open (no network)
 };
 ResumeResult syncOnResume(const std::string& epubPath, GfxRenderer& renderer);
 
