@@ -34,6 +34,13 @@ bool takeFirstHome();
 // Home calls this on entry: consumes the mark and decides (ZhTwHqFont::shouldAutoStart). When true,
 // zhTwHqFontAutoDone is already saved, so neither a crash nor a skip brings the run back.
 bool beginAutoRun();
+// Home calls this first: the basic Chinese font (ZhTwBaseFont::PACKAGE) on a subset image whose
+// book text has no font (`fontAvailable` false). Consumes the mark only when it starts (then the HQ
+// run waits for a later cold boot); zhTwBaseFontAutoDone is saved first.
+bool beginBaseAutoRun(bool fontAvailable);
+
+// Reads `path` back and checks the exact length and SHA-256 of `spec` (no progress, no cancel).
+bool verifyFile(const char* path, const ZhTwHqFont::File& spec);
 
 ZhTwHqFont::Selection currentSelection();
 // Applies ZhTwHqFont::activation() to SETTINGS and saves. True when the reader font changed.

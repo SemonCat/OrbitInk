@@ -1,4 +1,4 @@
-add_executable(zh_tw_custom_profile_tests ZhTwCustomProfileTest.cpp ZhTwHqFontTest.cpp)
+add_executable(zh_tw_custom_profile_tests ZhTwCustomProfileTest.cpp ZhTwHqFontTest.cpp ZhTwBaseFontTest.cpp)
 target_include_directories(zh_tw_custom_profile_tests PRIVATE
   ${REPO_ROOT}/lib/CustomZhTwProfile
 )

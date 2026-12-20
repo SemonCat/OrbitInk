@@ -22,7 +22,12 @@ extern "C" const uint8_t orbitink_embedded_font_end[];
 
 namespace embedded_font {
 
-const Asset* linkedAsset() {
+namespace {
+const Asset* attached = nullptr;
+bool overridden = false;
+const Asset* overrideAsset = nullptr;
+
+const Asset* realLinkedAsset() {
 #if ORBITINK_EMBEDDED_ZH_TW_FONT
   static Asset asset;
   static bool parsed = false;
@@ -44,5 +49,36 @@ const Asset* linkedAsset() {
   return nullptr;
 #endif
 }
+}  // namespace
+
+const Asset* linkedAsset() { return overridden ? overrideAsset : realLinkedAsset(); }
+
+bool needsSdFont() {
+  const Asset* linked = linkedAsset();
+  return linked != nullptr && isUiSubset(*linked);
+}
+
+const Asset* attachedAsset() { return attached; }
+void attachAsset(const Asset* asset) { attached = asset != nullptr && asset->valid() ? asset : nullptr; }
+
+const Asset* readerAsset() {
+  const Asset* linked = linkedAsset();
+  if (linked == nullptr) return nullptr;
+  if (!isUiSubset(*linked)) return linked;
+  return attached;
+}
+
+const Asset* uiAsset() {
+  const Asset* linked = linkedAsset();
+  if (linked == nullptr) return nullptr;
+  return isUiSubset(*linked) && attached != nullptr ? attached : linked;
+}
+
+namespace test_hooks {
+void overrideLinkedAsset(const Asset* asset) {
+  overridden = asset != nullptr;
+  overrideAsset = asset;
+}
+}  // namespace test_hooks
 
 }  // namespace embedded_font

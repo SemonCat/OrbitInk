@@ -30,6 +30,13 @@ struct Package {
   const File* files;
   size_t count;
   const char* baseUrl = BASE_URL;  // release folder the files are fetched from
+  // Fixed font root for the family folder ("/fonts"); nullptr: the root the registry uses for the
+  // family, else its default write root.
+  const char* root = nullptr;
+  // A file in the family folder with a package name that fails the check is moved aside (to
+  // STAGING_DIR/<name>.bad) and fetched again, instead of stopping the run as a CONFLICT. Only for
+  // a content-addressed name no other file can legitimately carry (the base font).
+  bool replaceMismatch = false;
 };
 
 // X3: OrbitInk Kai HD, 2-bit v4 .cpfont files with the public charset. 14 pt serves the UI.

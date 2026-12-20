@@ -24,6 +24,7 @@
 #include "activities/settings/BookOrbitSetupGuideActivity.h"
 #include "activities/settings/BookOrbitSetupPolicy.h"
 #include "activities/settings/ZhTwHqFontActivity.h"
+#include "util/ZhTwBaseFontSetup.h"
 #include "components/CompactHeader.h"
 #include "components/HeaderDate.h"
 #include "components/UITheme.h"
@@ -63,6 +64,15 @@ void BookOrbitHomeActivity::onEnter() {
   }
   // zh-TW high-quality font: once, on the first normal Home after an install or upgrade
   // (zh_tw_hq_font::beginAutoRun, docs/zh-tw-hq-font.md). It returns here via onEnter().
+  // The basic Chinese font of a UI-subset image comes first (about 1 MB; book text needs it); the
+  // HQ run then waits for a later cold boot.
+  if (zh_tw_hq_font::beginBaseAutoRun(zh_tw_base_font::fontAvailable())) {
+    startActivityForResult(std::make_unique<ZhTwHqFontActivity>(renderer, mappedInput, ZhTwBaseFont::PACKAGE,
+                                                                ZhTwHqFontActivity::Mode::Auto,
+                                                                ZhTwHqFontActivity::Kind::Base),
+                           [this](const ActivityResult&) { onEnter(); });
+    return;
+  }
   if (zh_tw_hq_font::beginAutoRun()) {
     startActivityForResult(std::make_unique<ZhTwHqFontActivity>(renderer, mappedInput, *zh_tw_hq_font::boardPackage(),
                                                                 ZhTwHqFontActivity::Mode::Auto),

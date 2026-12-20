@@ -204,7 +204,9 @@ TEST(ZhTwHqFontPixel, TheX4cInstallsKaiPixelFromItsOwnUrlAndTheX3IsUnchanged) {
   EXPECT_EQ(one.find("ZhTwHqFont::BASE_URL"), std::string::npos) << "never a fixed v1 URL";
   // A foreign TTF in KaiPixel/ would take the family over on the X4C: it stops the run.
   const auto inspect = between(installer, "Result Installer::inspect(", "\n}\n");
-  EXPECT_NE(inspect.find("if (packageHasVector || CROSSPOINT_VECTOR_FONTS)"), std::string::npos);
+  // (Only packages of files the registry reads: the basic font's .oief competes with nothing.)
+  EXPECT_NE(inspect.find("if (packageHasRegistryFont && (packageHasVector || CROSSPOINT_VECTOR_FONTS))"),
+            std::string::npos);
   EXPECT_EQ(installer.find("Storage.remove(finalP"), std::string::npos) << "KaiVector is never deleted";
 }
 

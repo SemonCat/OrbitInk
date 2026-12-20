@@ -28,7 +28,33 @@ inline constexpr char LEGACY_SD_FAMILY[] = "GuanKiapTsingKhai";
 // Point sizes the embedded family offers (the zh-TW package's .cpfont sizes; 14 serves the UI).
 inline constexpr uint8_t POINT_SIZES[] = {14, 18, 20, 22, 24, 26, 28};
 
-// The parsed, validated asset; nullptr when none is linked or it failed validation (logged once).
+// The parsed, validated asset linked into the image; nullptr when none is linked or it failed
+// validation (logged once). Either the full font (legacy embedded builds) or the UI subset.
 const Asset* linkedAsset();
+
+// A linked asset with fewer glyphs than this is the UI subset (Nightly images): it renders every
+// fixed UI string, never book text. The full font has 16,313 glyphs.
+inline constexpr uint32_t UI_SUBSET_MAX_GLYPHS = 3000;
+inline bool isUiSubset(const Asset& asset) { return asset.glyphCount() < UI_SUBSET_MAX_GLYPHS; }
+
+// The image links the UI subset: book text needs the full font from the SD card (attachedAsset()).
+bool needsSdFont();
+
+// The full font on the SD card, accelerated by the linked subset (EmbeddedFontSdAsset.h), once
+// attached at boot; nullptr otherwise. Set by attachAsset(); never changes while fonts are loaded.
+const Asset* attachedAsset();
+void attachAsset(const Asset* asset);
+
+// Book text (the reader family): the linked asset when it is the full font, else the attached SD
+// font, else nullptr (a subset image without the SD font reads no book text with OrbitInk Kai).
+const Asset* readerAsset();
+// UI text (fallback roles, UI font): the attached SD font when there is one (book titles and
+// authors get every glyph), else the linked asset (the subset covers every fixed UI string).
+const Asset* uiAsset();
+
+namespace test_hooks {
+// Host tests only: stand in for the linked asset (nullptr restores the real one).
+void overrideLinkedAsset(const Asset* asset);
+}  // namespace test_hooks
 
 }  // namespace embedded_font

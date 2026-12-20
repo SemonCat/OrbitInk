@@ -68,14 +68,16 @@ bool EmbeddedEpdFont::load(const embedded_font::Asset& asset, const uint8_t poin
 
   glyphs_.reset(new (std::nothrow) EpdGlyph[slots_]);
   cps_.reset(new (std::nothrow) uint32_t[slots_]);
-  index_.reset(new (std::nothrow) int32_t[slots_]);
-  if (!glyphs_ || !cps_ || !index_) {
+  recs_.reset(new (std::nothrow) embedded_font::GlyphRecord[slots_]);
+  owners_.reset(new (std::nothrow) const embedded_font::Asset*[slots_]);
+  if (!glyphs_ || !cps_ || !recs_ || !owners_) {
     LOG_ERR("EMBF", "No memory for %u glyph slots", static_cast<unsigned>(slots_));
     return false;
   }
   for (uint16_t i = 0; i < slots_; ++i) {
     cps_[i] = NO_CODEPOINT;
-    index_[i] = -1;
+    recs_[i] = embedded_font::GlyphRecord{};
+    owners_[i] = nullptr;
     glyphs_[i] = EpdGlyph{};
   }
   for (uint8_t& h : hint_) h = 0;
@@ -100,6 +102,7 @@ void EmbeddedEpdFont::releaseCache() {
   arena_.reset();
   oversize_.reset();
   scratch_.reset();
+  code_.reset();
   tables_.reset();
   cellOwner_.reset();
   cells_ = 0;
@@ -112,15 +115,17 @@ void EmbeddedEpdFont::releaseAllCaches() {
 }
 
 bool EmbeddedEpdFont::ensureArena() {
-  if (arena_ && scratch_ && tables_) return true;
+  const bool needCode = asset_->external();
+  if (arena_ && scratch_ && tables_ && (code_ || !needCode)) return true;
   if (allocBlocked_) return false;
   if (!tables_) tables_.reset(new (std::nothrow) int32_t[2 * tableEntries_]);
+  if (needCode && !code_) code_.reset(new (std::nothrow) uint8_t[asset_->maxCodeBytes()]);
   if (!scratch_) {
     const size_t scratchBytes =
         embedded_font::rowStride(asset_->maxMasterWidth()) * static_cast<size_t>(asset_->maxMasterHeight());
     scratch_.reset(new (std::nothrow) uint8_t[scratchBytes]);
   }
-  if (tables_ && scratch_ && !arena_) {
+  if (tables_ && scratch_ && (code_ || !needCode) && !arena_) {
     // Full cache first, then halves: a fragmented heap still gets a working (smaller) cache.
     for (uint16_t cells = slots_; cells >= 1; cells = static_cast<uint16_t>(cells / 2)) {
       std::unique_ptr<uint16_t[]> owners(new (std::nothrow) uint16_t[cells]);
@@ -140,7 +145,7 @@ bool EmbeddedEpdFont::ensureArena() {
       }
     }
   }
-  if (arena_ && scratch_ && tables_) return true;
+  if (arena_ && scratch_ && tables_ && (code_ || !needCode)) return true;
   ++stats_.allocFailures;
   allocBlocked_ = true;
   if (!loggedAllocFailure_) {
@@ -161,10 +166,9 @@ const EpdGlyph* EmbeddedEpdFont::fault(const uint32_t cp) {
       return &glyphs_[i];
     }
   }
-  const int32_t index = asset_->glyphIndex(cp);
-  if (index < 0) return nullptr;
   embedded_font::GlyphRecord rec;
-  if (!asset_->record(static_cast<uint32_t>(index), rec)) return nullptr;
+  const embedded_font::Asset* owner = asset_->find(cp, rec);
+  if (owner == nullptr) return nullptr;
   const auto box = embedded_font::targetBox(rec, scale_, asset_->upem());
 
   ++stats_.metricMisses;
@@ -185,7 +189,8 @@ const EpdGlyph* EmbeddedEpdFont::fault(const uint32_t cp) {
   }
   glyphs_[slot] = g;
   cps_[slot] = cp;
-  index_[slot] = index;
+  recs_[slot] = rec;
+  owners_[slot] = owner;
   hint_[cp & 0xFF] = static_cast<uint8_t>(slot);
   return &glyphs_[slot];
 }
@@ -210,10 +215,13 @@ const uint8_t* EmbeddedEpdFont::bitmap(const EpdGlyph* glyph) {
     if (cellOwner_[cell] == slot) return dst;
     cellOwner_[cell] = NO_SLOT;  // being overwritten: owned by nobody until the decode succeeds
   }
-  embedded_font::GlyphRecord rec;
-  if (!asset_->record(static_cast<uint32_t>(index_[slot]), rec)) return nullptr;
-  if (!embedded_font::decodeGlyph(asset_->stream() + rec.streamBegin, rec.streamEnd - rec.streamBegin, rec.width,
-                                  rec.height, asset_->probs(), scratch_.get())) {
+  const embedded_font::GlyphRecord& rec = recs_[slot];
+  const embedded_font::Asset* owner = owners_[slot];
+  if (owner == nullptr) return nullptr;
+  const uint8_t* code = owner->code(rec, code_.get(), code_ ? asset_->maxCodeBytes() : 0);
+  if (code == nullptr ||
+      !embedded_font::decodeGlyph(code, rec.streamEnd - rec.streamBegin, rec.width, rec.height, owner->probs(),
+                                  scratch_.get())) {
     return nullptr;
   }
   const auto box = embedded_font::targetBox(rec, scale_, asset_->upem());
@@ -236,5 +244,5 @@ const uint8_t* EmbeddedEpdFont::bitmapThunk(void* ctx, const EpdGlyph* glyph) {
 }
 bool EmbeddedEpdFont::coverageThunk(void* ctx, const uint32_t codepoint) {
   const auto* self = static_cast<EmbeddedEpdFont*>(ctx);
-  return self->asset_ != nullptr && self->asset_->glyphIndex(codepoint) >= 0;
+  return self->asset_ != nullptr && self->asset_->covers(codepoint);
 }

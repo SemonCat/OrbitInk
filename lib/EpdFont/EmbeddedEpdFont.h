@@ -17,6 +17,9 @@
 //     allocation on every glyph.
 //   * The cache can be released at any time (releaseAllCaches(), e.g. before a TLS handshake); the
 //     next draw decodes again.
+//   * External assets (the full font on the SD card, accelerated by the image's UI subset):
+//     metrics read the glyph's record once per slot (none for a subset glyph), and a draw reads its
+//     code into a small buffer allocated with the cache. A failed read leaves the glyph missing.
 //
 // One style: bold and italic resolve to regular, as for the one-style .cpfont files.
 //
@@ -110,7 +113,9 @@ class EmbeddedEpdFont {
   uint16_t next_ = 0;
   std::unique_ptr<EpdGlyph[]> glyphs_;
   std::unique_ptr<uint32_t[]> cps_;
-  std::unique_ptr<int32_t[]> index_;
+  // Per slot: the glyph's record and the asset holding its code (the accelerator or the asset).
+  std::unique_ptr<embedded_font::GlyphRecord[]> recs_;
+  std::unique_ptr<const embedded_font::Asset*[]> owners_;
   std::unique_ptr<uint16_t[]> cellOwner_;  // slot whose bitmap a cell holds, NO_SLOT when none
   uint16_t cells_ = 0;
   bool allocBlocked_ = false;  // every size failed: wait for releaseCache()
@@ -118,6 +123,7 @@ class EmbeddedEpdFont {
   std::unique_ptr<uint8_t[]> arena_;
   std::unique_ptr<uint8_t[]> oversize_;
   std::unique_ptr<uint8_t[]> scratch_;
+  std::unique_ptr<uint8_t[]> code_;  // external assets: one glyph's code (Asset::maxCodeBytes())
   std::unique_ptr<int32_t[]> tables_;  // ScaleTables storage: 2 x tableEntries_
   size_t tableEntries_ = 0;
   const EpdGlyph* oversizeOwner_ = nullptr;

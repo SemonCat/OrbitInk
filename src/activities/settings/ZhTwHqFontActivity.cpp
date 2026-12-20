@@ -19,6 +19,7 @@
 #include "components/UITheme.h"
 #include "fontIds.h"
 #include "util/LowBatteryGuard.h"
+#include "util/ZhTwBaseFontSetup.h"
 
 using zh_tw_hq_font::Installer;
 using zh_tw_hq_font::Phase;
@@ -26,7 +27,9 @@ using zh_tw_hq_font::Result;
 
 void ZhTwHqFontActivity::onEnter() {
   Activity::onEnter();
-  LOG_INF("HQF", "%s run for %s", mode_ == Mode::Auto ? "Automatic" : "Manual", installer_.package().family);
+  LOG_INF("HQF", "%s run for %s%s",
+          mode_ == Mode::Auto ? "Automatic" : mode_ == Mode::Prompt ? "Reader prompt" : "Manual",
+          installer_.package().family, kind_ == Kind::Base ? " (basic font)" : "");
   cancel_ = false;
   setState(State::Checking);
   workPending_ = true;
@@ -127,9 +130,11 @@ void ZhTwHqFontActivity::runCheck() {
   // network that offer starts the download by itself after ZhTwHqFont::AUTO_START_DELAY_MS unless
   // Back is pressed (ZhTwHqFont::offerStartsByItself); without one it waits for Confirm.
   const bool savedNetwork = WIFI_STORE.getCredentialCount() > 0;
-  if (mode_ == Mode::Auto && (!savedNetwork || ZhTwHqFont::autoRunAsksFirst(installer_.bytesToDownload()))) {
+  // The reader's prompt always asks (the user came to read, not to download) and never counts down.
+  if (mode_ == Mode::Prompt ||
+      (mode_ == Mode::Auto && (!savedNetwork || ZhTwHqFont::autoRunAsksFirst(installer_.bytesToDownload())))) {
     offerStartsByItself_ = ZhTwHqFont::offerStartsByItself(
-        true, savedNetwork, LowBatteryGuard::unattendedAllowed() && !LowBatteryGuard::warning());
+        mode_ == Mode::Auto, savedNetwork, LowBatteryGuard::unattendedAllowed() && !LowBatteryGuard::warning());
     offerShownAt_ = millis();
     setState(State::Offer);
     activityManager.requestIdleTimerReset();
@@ -193,7 +198,13 @@ void ZhTwHqFontActivity::finishInstall() {
   // Also rescan without that restart: on the simulator ESP.restart() returns, and a stale registry
   // would clear the new selection at the next font load.
   sdFontSystem.markRegistryDirty();
-  applied_ = zh_tw_hq_font::activateIfManaged(installer_.package());
+  if (kind_ == Kind::Base) {
+    // Checked just now: the next boot attaches it without hashing it again. No setting changes.
+    zh_tw_base_font::rememberVerified();
+    applied_ = false;
+  } else {
+    applied_ = zh_tw_hq_font::activateIfManaged(installer_.package());
+  }
   setState(State::Done);
   activityManager.requestIdleTimerReset();
 }
@@ -291,7 +302,9 @@ void ZhTwHqFontActivity::render(RenderLock&&) {
   const auto pageWidth = renderer.getScreenWidth();
   const auto pageHeight = renderer.getScreenHeight();
   renderer.clearScreen();
-  GUI.drawHeader(renderer, Rect{0, metrics.topPadding, pageWidth, metrics.headerHeight}, tr(STR_HQ_FONT));
+  const bool base = kind_ == Kind::Base;
+  GUI.drawHeader(renderer, Rect{0, metrics.topPadding, pageWidth, metrics.headerHeight},
+                 base ? tr(STR_ZH_BASE_FONT) : tr(STR_HQ_FONT));
 
   const int lineHeight = renderer.getLineHeight(UI_10_FONT_ID);
   const int centerY = (pageHeight - lineHeight) / 2;
@@ -304,6 +317,9 @@ void ZhTwHqFontActivity::render(RenderLock&&) {
   };
   const std::string counter =
       " " + std::to_string(installer_.fileIndex() + 1) + "/" + std::to_string(installer_.fileCount());
+
+  // The basic font's offer has two more lines below (where an offline copy goes): it starts higher.
+  const int lift = base ? lineHeight * 2 : 0;
 
   switch (state_) {
     case State::Checking:
@@ -329,19 +345,26 @@ void ZhTwHqFontActivity::render(RenderLock&&) {
       break;
     }
     case State::Offer: {
-      renderer.drawCenteredText(UI_10_FONT_ID, centerY - lineHeight, tr(STR_HQ_FONT_OFFER), true,
-                                EpdFontFamily::BOLD);
-      renderer.drawCenteredText(SMALL_FONT_ID, centerY + metrics.verticalSpacing,
+      renderer.drawCenteredText(UI_10_FONT_ID, centerY - lineHeight - lift,
+                                base ? tr(STR_ZH_BASE_FONT_OFFER) : tr(STR_HQ_FONT_OFFER), true, EpdFontFamily::BOLD);
+      renderer.drawCenteredText(SMALL_FONT_ID, centerY + metrics.verticalSpacing - lift,
                                 megabytes(installer_.bytesToDownload()).c_str());
-      renderer.drawCenteredText(UI_10_FONT_ID, centerY + lineHeight + metrics.verticalSpacing * 2,
+      renderer.drawCenteredText(UI_10_FONT_ID, centerY + lineHeight + metrics.verticalSpacing * 2 - lift,
                                 tr(STR_HQ_FONT_LATER_HINT));
       if (offerStartsByItself_) {
         // Drawn once: the countdown is announced, not animated (e-ink).
         char autoStart[96];
         snprintf(autoStart, sizeof(autoStart), tr(STR_HQ_FONT_AUTO_START),
                  static_cast<unsigned>(ZhTwHqFont::AUTO_START_DELAY_MS / 1000));
-        renderer.drawCenteredText(UI_10_FONT_ID, centerY + lineHeight * 2 + metrics.verticalSpacing * 3, autoStart,
-                                  true, EpdFontFamily::BOLD);
+        renderer.drawCenteredText(UI_10_FONT_ID, centerY + lineHeight * 2 + metrics.verticalSpacing * 3 - lift,
+                                  autoStart, true, EpdFontFamily::BOLD);
+      }
+      if (base) {
+        // The path is the same in every language.
+        renderer.drawCenteredText(UI_10_FONT_ID, centerY + lineHeight * 3 + metrics.verticalSpacing * 4 - lift,
+                                  tr(STR_ZH_BASE_FONT_COPY_HINT));
+        renderer.drawCenteredText(SMALL_FONT_ID, centerY + lineHeight * 4 + metrics.verticalSpacing * 4 - lift,
+                                  ZhTwBaseFont::PATH);
       }
       const auto labels = mappedInput.mapLabels(tr(STR_HQ_FONT_SKIP), tr(STR_CONNECT), "", "");
       GUI.drawButtonHints(renderer, labels.btn1, labels.btn2, labels.btn3, labels.btn4);
@@ -352,8 +375,10 @@ void ZhTwHqFontActivity::render(RenderLock&&) {
       break;
     case State::Done: {
       renderer.drawCenteredText(UI_10_FONT_ID, centerY - lineHeight,
-                                applied_ ? tr(STR_HQ_FONT_APPLIED) : tr(STR_HQ_FONT_INSTALLED), true,
-                                EpdFontFamily::BOLD);
+                                base       ? tr(STR_FONT_INSTALLED)
+                                : applied_ ? tr(STR_HQ_FONT_APPLIED)
+                                           : tr(STR_HQ_FONT_INSTALLED),
+                                true, EpdFontFamily::BOLD);
       renderer.drawCenteredText(UI_10_FONT_ID, centerY + metrics.verticalSpacing, tr(STR_HQ_FONT_RESTART));
       const auto labels = mappedInput.mapLabels(tr(STR_BACK), tr(STR_DONE), "", "");
       GUI.drawButtonHints(renderer, labels.btn1, labels.btn2, labels.btn3, labels.btn4);
