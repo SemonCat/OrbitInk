@@ -32,6 +32,17 @@ void syncOnSleep(GfxRenderer& renderer);
 // positions are persisted for later layout-aware application and no stats/bookmark work runs.
 void syncHeadlessly(const std::string& epubPath);
 
+// Smart/Aggressive resume compare: once, after the first page of a resume from a long sleep, while
+// the reader stays open (src/util/ReadingResumeSync.h). Progress only (no stats or bookmarks), and
+// it never applies a remote: a newer BookOrbit position is staged for the reader to adopt through
+// its own "When positions differ" path. The caller holds the render lock and a Batch without a
+// renderer (whose destructor would apply under the open reader).
+struct ResumeResult {
+  bool interrupted = false;   // a button press stopped it
+  bool remoteStaged = false;  // a BookOrbit position for this book now awaits the reader
+};
+ResumeResult syncOnResume(const std::string& epubPath, GfxRenderer& renderer);
+
 // Call once the reader activity has been destroyed.
 void syncOnClose(GfxRenderer& renderer);
 

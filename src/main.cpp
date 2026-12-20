@@ -1,6 +1,7 @@
 #include <Arduino.h>
 #include <BoardConfig.h>
 #include <Epub.h>
+#include <FsHelpers.h>
 #include <FontCacheManager.h>
 #include <FontDecompressor.h>
 #include <GfxRenderer.h>
@@ -57,6 +58,8 @@
 #include "util/ProgressSyncDeferred.h"
 #include "util/ProgressSyncReceipt.h"
 #include "util/ProgressSyncRetry.h"
+#include "util/ProgressSyncSchedule.h"
+#include "util/ReadingResumeSync.h"
 #include "util/ScreenshotUtil.h"
 #include "util/DeviceTarget.h"
 #include "BlePageTurnerHost.h"
@@ -425,6 +428,10 @@ void enterDeepSleep(bool fromTimeout = false) {
   // Low after the sync: no cadence, and the receipt says so (0) instead of a delay the gate drops.
   const uint64_t nextSyncDelayMicros =
       batteryAllowsCadenceAfterSync(true) ? ProgressSyncRetry::sleepDelayMicros() : 0;
+  if (nextSyncDelayMicros == 0) HalPowerManager::setRetainedWord(ProgressSyncSchedule::RTC_RETRY, 0);
+  // The user's sleep starts here: timer wakes and rejected button presses keep this anchor, so the
+  // next interactive wake knows how long the reader slept (ReadingResumeSync).
+  HalPowerManager::setRetainedWord(ProgressSyncSchedule::RTC_SLEEP_ANCHOR, HalPowerManager::rtcClockMicros() + 1);
   ProgressSyncReceipt::commit(nextSyncDelayMicros);
   BatteryDiagnostics::beforeSleep();
   powerManager.startDeepSleep(gpio, nextSyncDelayMicros);
@@ -638,28 +645,37 @@ static void synchronizeProgressHeadlessly() {
   // credentials" and silently stop the schedule.
   const bool storesReady = storageReady && APP_STATE.loadFromFile() && loadedOrAbsent(SETTINGS) &&
                            loadedOrAbsent(WIFI_STORE) && loadedOrAbsent(BOOKORBIT_STORE);
+  const uint8_t retainedRetry =
+      static_cast<uint8_t>(HalPowerManager::retainedWord(ProgressSyncSchedule::RTC_RETRY));
   if (storesReady) {
-    if (ProgressSyncRetry::sleepDelayMicros() != 0) {
+    // The reading sync mode decides: Aggressive syncs on its cadence, Smart only retries a pending
+    // upload (bounded), and a timer that outlived its reason (Saver, nothing pending) syncs nothing.
+    const std::string path = ProgressSyncRetry::timerWakeTarget(retainedRetry);
+    if (!path.empty()) {
       // Optional RTC access preserves the shared success timestamp; it does not
       // gate scheduling or require a valid wall clock.
       halClock.begin();
-      const std::string path = APP_STATE.openEpubPath;
       ProgressSyncNetwork::Batch syncBatch(path, nullptr, ProgressSyncNetwork::UNATTENDED_CONNECT_BUDGET_MS);
       BookOrbitAutoSync::syncHeadlessly(path);
-      nextSyncDelayMicros = ProgressSyncRetry::sleepDelayMicros();
     }
+    nextSyncDelayMicros = ProgressSyncRetry::sleepDelayMicros();
   } else {
     // A card or store that cannot be read on this one wake must not end the overnight cadence:
     // keep the interval the previous sleep armed. Settings, and therefore Off, are only reachable
-    // through the stores, which is why there is nothing else to consult here.
+    // through the stores, which is why there is nothing else to consult here. A Smart retry instead
+    // moves on to its next delay and ends after the last one (ProgressSyncSchedule).
     ProgressSyncReceipt::noteStoreFailure();
     nextSyncDelayMicros = HalPowerManager::retainedTimerDelayMicros();
+    const auto fallback = ProgressSyncSchedule::storeFailureFallback(nextSyncDelayMicros, retainedRetry);
+    HalPowerManager::setRetainedWord(ProgressSyncSchedule::RTC_RETRY, fallback.retry);
+    nextSyncDelayMicros = fallback.delayMicros;
   }
   // Also covers a wake with no eligible providers.
   WiFi.disconnect(true);
   WiFi.mode(WIFI_OFF);
   // No render task on this path: the re-check reads without RenderLock.
   if (!batteryAllowsCadenceAfterSync(false)) nextSyncDelayMicros = 0;
+  if (nextSyncDelayMicros == 0) HalPowerManager::setRetainedWord(ProgressSyncSchedule::RTC_RETRY, 0);
   if (storageReady) ProgressSyncReceipt::commit(nextSyncDelayMicros);
   BatteryDiagnostics::beforeSleep();
   powerManager.startDeepSleep(gpio, nextSyncDelayMicros);
@@ -793,6 +809,16 @@ void setup() {
     default:
       break;
   }
+  // How long the user's sleep lasted: only a verified power-button wake from deep sleep with the
+  // anchor that sleep left knows it (cold boot, restart and lost RTC power read none). Consumed by
+  // every interactive boot, so no later boot can reuse it.
+  uint64_t sleptMicros = 0;
+  const bool sleptKnown =
+      wakeupReason == HalGPIO::WakeupReason::PowerButton &&
+      ProgressSyncSchedule::sleptSince(HalPowerManager::retainedWord(ProgressSyncSchedule::RTC_SLEEP_ANCHOR),
+                                       HalPowerManager::rtcClockMicros(), sleptMicros);
+  HalPowerManager::setRetainedWord(ProgressSyncSchedule::RTC_SLEEP_ANCHOR, 0);
+  if (sleptKnown) LOG_INF("MAIN", "Slept %llu s", static_cast<unsigned long long>(sleptMicros / 1000000ULL));
   // One line per interactive boot: with the line written by the sleep before it, this shows
   // whether the device actually came back from that deep sleep (see ProgressSyncReceipt.h).
   ProgressSyncReceipt::begin(ProgressSyncReceipt::Trigger::Boot);
@@ -972,6 +998,13 @@ void setup() {
   } else {
     // Clear app state to avoid getting into a boot loop if the epub doesn't load
     const auto path = APP_STATE.openEpubPath;
+    // Smart/Aggressive after a long sleep: one BookOrbit compare once the first page is shown and
+    // idle (ReadingResumeSync); nothing here waits on the network.
+    if (ProgressSyncSchedule::resumeCompareDue(SETTINGS.readingSyncMode,
+                                               wakeupReason == HalGPIO::WakeupReason::PowerButton, sleptKnown,
+                                               sleptMicros, resumeReaderOnBoot, FsHelpers::hasEpubExtension(path))) {
+      ReadingResumeSync::arm(path);
+    }
     APP_STATE.openEpubPath = "";
     APP_STATE.readerActivityLoadCount++;
     APP_STATE.saveToFile();
@@ -1108,11 +1141,16 @@ void loop() {
   // activity that blocked the main loop for minutes uses it to re-base the inactivity timer once
   // it finishes, instead of having to prevent auto-sleep forever.
   const bool idleBaselineResetRequested = activityManager.consumeIdleTimerReset();
+  const bool tiltActivity = halTiltSensor.hadActivity();  // consuming: read once per pass
   const bool userInput = gpio.wasAnyPressed() || gpio.wasAnyReleased() || gpio.wasTouchActivity() ||
-                         halTiltSensor.hadActivity() || remoteActed;
+                         tiltActivity || remoteActed;
   // Before any handler below: render-task idle work (the reader's next-page glyph preload) stops at
   // its next check, so the input is handled without waiting for it.
   if (userInput) activityManager.noteUserInput();
+  // A press, touch, tilt or remote turn means the reader is in use: no resume compare this wake.
+  if (gpio.wasAnyPressed() || gpio.wasTouchActivity() || tiltActivity || remoteActed) {
+    ReadingResumeSync::noteInput();
+  }
   if (userInput || activityManager.preventAutoSleep() || idleBaselineResetRequested) {
     lastActivityTime = millis();         // Reset inactivity timer
     powerManager.setPowerSaving(false);  // Restore normal CPU frequency on user activity

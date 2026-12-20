@@ -349,6 +349,11 @@ class EpubReaderActivity final : public Activity {
   void openReaderMenu();
   void armPositionChoice();
   void openPositionChoice();
+  // Smart/Aggressive resume compare (util/ReadingResumeSync.h): ready while this open shows its
+  // first page untouched; a BookOrbit position it stages goes through the same path as a Jump.
+  bool readyForResumeCompare() const;
+  void runResumeCompare();
+  void adoptStagedRemote();
   void openDictionaryWordSelect();
   void applyOrientation(uint8_t orientation);
   void toggleAutoPageTurn(uint8_t selectedPageTurnOption);

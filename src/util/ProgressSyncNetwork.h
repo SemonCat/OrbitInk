@@ -27,6 +27,15 @@ class Batch {
 
 bool active();
 bool available();
+// The input check every automatic sync polls (Wi-Fi association, each HTTP request): true when a
+// button was pressed since the last poll. The press stops the sync; it was consumed by this poll,
+// so the observer, if set, is told once per interrupted batch (the resume compare hands a page
+// turn back to the reader with it).
+bool inputInterrupted();
+// Whether the current batch ended because of input (reset when a batch starts).
+bool interrupted();
+using InterruptObserver = void (*)();
+void setInterruptObserver(InterruptObserver observer);
 bool connect();
 void disconnect();
 std::string binaryDocument(const std::string& path);

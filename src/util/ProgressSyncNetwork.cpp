@@ -23,6 +23,8 @@ bool attempted = false;
 unsigned long budgetMs = CONNECT_BUDGET_MS;
 std::string identityPath;
 std::string identity;
+bool wasInterrupted = false;
+InterruptObserver interruptObserver = nullptr;
 
 void stop() {
   WiFi.disconnect(true);
@@ -34,6 +36,7 @@ Batch::Batch(std::string bookPath, GfxRenderer* gfx, unsigned long connectBudget
     : path(std::move(bookPath)), renderer(gfx) {
   if (depth++ == 0) {
     attempted = false;
+    wasInterrupted = false;
     budgetMs = connectBudgetMs;
     identityPath = path;
     identity.clear();
@@ -59,6 +62,18 @@ Batch::~Batch() {
 }
 
 bool active() { return depth != 0; }
+
+bool inputInterrupted() {
+  gpio.update();
+  if (!gpio.wasAnyPressed()) return false;
+  if (!wasInterrupted && interruptObserver) interruptObserver();
+  wasInterrupted = true;
+  return true;
+}
+
+bool interrupted() { return wasInterrupted; }
+
+void setInterruptObserver(const InterruptObserver observer) { interruptObserver = observer; }
 
 bool available() {
   return WIFI_STORE.getCredentialCount() > 0 && BOOKORBIT_STORE.hasCredentials() &&
@@ -99,8 +114,7 @@ bool connect() {
   }
   const unsigned long start = millis();
   while (WiFi.status() != WL_CONNECTED) {
-    gpio.update();
-    if (millis() - start >= budgetMs || gpio.wasAnyPressed()) {
+    if (millis() - start >= budgetMs || inputInterrupted()) {
       ProgressSyncReceipt::noteWifi(false, millis() - start);
       return false;
     }

@@ -7,6 +7,7 @@
 #endif
 #include <PowerManager.h>
 #include <WiFi.h>
+#include <esp_rtc_time.h>
 #include <esp_sleep.h>
 #include <soc/soc_caps.h>
 
@@ -25,7 +26,14 @@ namespace {
 // RTC_DATA_ATTR is reinitialized (to 0) by every boot except a deep-sleep wake.
 RTC_DATA_ATTR uint64_t rtcArmedTimerDelayMicros = 0;
 RTC_DATA_ATTR uint32_t rtcSleepCycles = 0;
+RTC_DATA_ATTR uint64_t rtcWords[HalPowerManager::RETAINED_WORDS] = {};
 }  // namespace
+
+uint64_t HalPowerManager::retainedWord(const uint8_t slot) { return slot < RETAINED_WORDS ? rtcWords[slot] : 0; }
+void HalPowerManager::setRetainedWord(const uint8_t slot, const uint64_t value) {
+  if (slot < RETAINED_WORDS) rtcWords[slot] = value;
+}
+uint64_t HalPowerManager::rtcClockMicros() { return esp_rtc_get_time_us(); }
 
 uint64_t HalPowerManager::retainedTimerDelayMicros() { return rtcArmedTimerDelayMicros; }
 uint32_t HalPowerManager::retainedSleepCycles() { return rtcSleepCycles; }

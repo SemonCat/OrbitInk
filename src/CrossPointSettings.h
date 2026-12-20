@@ -305,9 +305,13 @@ class CrossPointSettings : public PersistableStore<CrossPointSettings> {
   uint8_t paragraphIndent = 0;
   // Auto-sleep timeout setting (default 10 minutes). Legacy sleepTimeout enum values are migration-only.
   uint8_t sleepTimeoutMinutes = 10;
-  // Periodic progress synchronization cadence. Stored as ProgressSyncSchedule::Interval; the
-  // communicated default is one hour. OFF disables only timer wake, never manual/open/close/sleep
-  // synchronization.
+  // Reading sync mode (ProgressSyncSchedule::Mode: 0 Saver, 1 Smart, 2 Aggressive), key
+  // "readingSyncMode". No mode turns off the open/close/sleep or manual syncs; see
+  // ProgressSyncSchedule.h. Missing (an older settings file) is migrated in fromJson().
+  uint8_t readingSyncMode = 1;
+  // The Aggressive mode's periodic cadence, a positive ProgressSyncSchedule::Interval (default one
+  // hour), key "aggressiveSyncInterval". Kept in the other modes so switching back restores it.
+  // toJson() also writes the older "periodicSyncInterval" key for a downgrade (Off for Saver).
   uint8_t periodicSyncInterval = 2;
   // BookOrbit sync, "When positions differ": what a newer BookOrbit position further ahead / further
   // behind this device's place does (PositionDifferencePolicy::Action: 0 Jump to BookOrbit, 1 Ask

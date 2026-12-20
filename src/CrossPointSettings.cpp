@@ -182,6 +182,10 @@ void CrossPointSettings::toJson(JsonDocument& doc) const {
   doc["bookOrbitSetupGuideDismissed"] = bookOrbitSetupGuideDismissed;
   doc["bookOrbitWhenAhead"] = bookOrbitWhenAhead;
   doc["bookOrbitWhenBehind"] = bookOrbitWhenBehind;
+  // The Aggressive cadence is a DynamicEnum (choices 30 min..24 h only); its own key, plus the
+  // key older firmware reads, so a downgrade keeps Saver's "no timer" (ProgressSyncSchedule.h).
+  doc["aggressiveSyncInterval"] = ProgressSyncSchedule::normalizeCadence(periodicSyncInterval);
+  doc["periodicSyncInterval"] = ProgressSyncSchedule::legacyInterval(readingSyncMode, periodicSyncInterval);
 
   // Identity stamp, not a compatibility gate: unlike book.bin/library_index.bin's binary FORK_MAGIC
   // (see Serialization.h), this file's fields are self-describing JSON keys, so there's no
@@ -266,18 +270,23 @@ bool CrossPointSettings::fromJson(JsonVariantConst doc) {
   otaChannel = channelValue.is<uint64_t>() ? ota_channel::normalizeSelection(channelValue.as<uint64_t>()) : 0;
 #endif
 
-  // Unlike an ordinary enum clamp, explicitly parse the original JSON number so a corrupt value
-  // larger than uint8_t cannot wrap into another valid option. Missing is the upgrade path from
-  // pre-periodic-sync settings and intentionally selects/resaves the communicated one-hour default.
-  const JsonVariantConst periodicValue = doc["periodicSyncInterval"];
-  const bool periodicPresent = !periodicValue.isNull();
-  const bool periodicNumeric = periodicValue.is<uint64_t>();
-  const uint64_t periodicRaw = periodicNumeric ? periodicValue.as<uint64_t>() : UINT64_MAX;
-  periodicSyncInterval =
-      ProgressSyncSchedule::normalizeStored(periodicRaw, periodicPresent && periodicNumeric);
-  if (!periodicPresent || !periodicNumeric || periodicRaw >= ProgressSyncSchedule::IntervalCount) {
-    needsResave = true;
-  }
+  // Reading sync mode and the Aggressive cadence (ProgressSyncSchedule::migrate). The original JSON
+  // numbers are parsed explicitly, so a corrupt value larger than uint8_t cannot wrap into another
+  // valid option. A file from before the modes: Off becomes Saver, a positive interval Smart with
+  // that interval kept for Aggressive; missing or invalid values read as Smart and one hour.
+  const auto storedNumber = [&doc](const char* key) {
+    ProgressSyncSchedule::StoredNumber n;
+    const JsonVariantConst value = doc[key];
+    n.present = !value.isNull();
+    n.numeric = value.is<uint64_t>();
+    n.raw = n.numeric ? value.as<uint64_t>() : UINT64_MAX;
+    return n;
+  };
+  const auto sync = ProgressSyncSchedule::migrate(storedNumber("readingSyncMode"), storedNumber("aggressiveSyncInterval"),
+                                                  storedNumber("periodicSyncInterval"));
+  readingSyncMode = sync.mode;
+  periodicSyncInterval = sync.cadence;
+  if (sync.resave) needsResave = true;
 
   // Files written before the seven-step spacing hold only the old 0..3 "lineSpacing" value. Map it
   // to the same multiplier at its new index; the next save writes both keys.
