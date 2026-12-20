@@ -116,6 +116,15 @@ constexpr StoredSync migrate(const StoredNumber mode, const StoredNumber cadence
   return out;
 }
 
+// "aggressiveQuietHours": on only for the number 1. Missing (a file from before the switch),
+// a string, a boolean, a negative or any other number reads as off.
+constexpr uint8_t storedQuietHours(const StoredNumber quiet) {
+  return quiet.present && quiet.numeric && quiet.raw == 1 ? 1 : 0;
+}
+constexpr bool quietHoursNeedResave(const StoredNumber quiet) {
+  return quiet.present && !(quiet.numeric && quiet.raw <= 1);
+}
+
 // What "periodicSyncInterval" holds for an older firmware after a downgrade: Off for Saver,
 // otherwise the cadence (an older firmware has no Smart; its own default was periodic).
 constexpr uint8_t legacyInterval(uint8_t mode, uint8_t cadence) {
@@ -227,14 +236,122 @@ struct Fallback {
   uint64_t delayMicros = 0;
   uint64_t word = 0;
 };
+
+// Such a wake re-arms the delay the last sleep armed. An Aggressive quiet-hours drift re-arm can be
+// shorter than any cadence, so a blind re-arm is at least the shortest cadence (30 min). Every
+// cadence (30 min to 24 h) and Smart retry (30 min to 6 h) is that long already: nothing else changes.
+constexpr uint64_t SHORTEST_TIMER_MICROS = 30ULL * MICROS_PER_MINUTE;
+constexpr uint64_t blindRearmMicros(const uint64_t retainedDelayMicros) {
+  return retainedDelayMicros != 0 && retainedDelayMicros < SHORTEST_TIMER_MICROS ? SHORTEST_TIMER_MICROS
+                                                                                 : retainedDelayMicros;
+}
+
 constexpr Fallback skippedWakeFallback(const uint64_t retainedDelayMicros, const uint64_t word) {
   if (retainedDelayMicros == 0) return {0, word};
   const RetryRecord r = decodeRetry(word);
-  if (!r.valid || !r.retryArmed) return {retainedDelayMicros, word};
+  if (!r.valid || !r.retryArmed) return {blindRearmMicros(retainedDelayMicros), word};
   const uint8_t used = static_cast<uint8_t>(r.used + 1);
   if (used >= MAX_RETRY_ATTEMPTS) return {0, encodeRetry(r.tag, MAX_RETRY_ATTEMPTS, false)};
   return {retryDelayMicros(used), encodeRetry(r.tag, used, true)};
 }
+
+// --- Aggressive quiet hours (02:00-08:00 device-local, opt-in) ---------------------------------
+// "aggressiveQuietHours": no timer-driven BookOrbit traffic in [02:00, 08:00) of the time the
+// status bar clock shows (the RTC's UTC plus clockUtcOffsetQ, quarter hours included). Only the
+// Aggressive mode with the switch on: Saver, Smart and Aggressive with it off never get here.
+// Open, close, sleep, manual sync and the resume compare are not timers and are never held back.
+//   At a sleep   the next timer lands where it always would, unless that is inside the window:
+//                then it lands at 08:00 instead (later, never earlier). One wake, then the cadence.
+//   At a wake    checked again before any retry bookkeeping or radio. Inside the window (the RTC
+//                timer ran early, or the clock was unknown when it was armed) or with no usable
+//                clock: nothing is synced or counted and the next timer is armed (see below).
+constexpr uint32_t SECONDS_PER_DAY = 24U * 60U * 60U;
+constexpr uint32_t QUIET_START_SECOND = 2U * 60U * 60U;  // 02:00:00, inside the window
+constexpr uint32_t QUIET_END_SECOND = 8U * 60U * 60U;    // 08:00:00, outside it
+constexpr uint64_t MICROS_PER_SECOND = 1000000ULL;
+constexpr uint8_t MAX_CLOCK_OFFSET_Q = 104;  // UTC+14:00, the clamp HalClock::formatTime() applies
+
+constexpr bool quietHoursApply(const uint8_t mode, const uint8_t quietHours) {
+  return mode == Aggressive && quietHours == 1;
+}
+
+// What the device knows of the time: `trusted` only for a present RTC that reports a running
+// oscillator and a valid 2024-2099 date (HalClock::getEpochSeconds()).
+struct LocalClock {
+  bool trusted = false;
+  uint64_t utcSeconds = 0;
+  uint8_t offsetQ = 48;  // CrossPointSettings::clockUtcOffsetQ: quarter hours, 48 = UTC+0
+};
+
+constexpr int32_t clockOffsetSeconds(const uint8_t offsetQ) {
+  return (static_cast<int32_t>(offsetQ > MAX_CLOCK_OFFSET_Q ? MAX_CLOCK_OFFSET_Q : offsetQ) - 48) * 15 * 60;
+}
+
+// Seconds since local midnight, the same arithmetic as the status bar clock.
+constexpr uint32_t localSecondOfDay(const uint64_t utcSeconds, const uint8_t offsetQ) {
+  const int64_t day = SECONDS_PER_DAY;
+  const int64_t local = static_cast<int64_t>(utcSeconds % SECONDS_PER_DAY) + clockOffsetSeconds(offsetQ);
+  return static_cast<uint32_t>(((local % day) + day) % day);
+}
+
+constexpr bool inQuietWindow(const uint32_t secondOfDay) {
+  return secondOfDay >= QUIET_START_SECOND && secondOfDay < QUIET_END_SECOND;
+}
+
+// The timer a sleep arms. `delayMicros` is what the mode would arm (ProgressSyncSchedule /
+// ProgressSyncRetry::sleepDelayMicros()). Without a trusted clock nothing is moved: the wake
+// itself then refuses the network and re-arms the same cadence, which is the next safe check.
+constexpr uint64_t quietSleepDelayMicros(const uint8_t mode, const uint8_t quietHours, const uint64_t delayMicros,
+                                         const LocalClock clock) {
+  if (!quietHoursApply(mode, quietHours) || delayMicros == 0 || !clock.trusted) return delayMicros;
+  constexpr uint64_t dayMicros = static_cast<uint64_t>(SECONDS_PER_DAY) * MICROS_PER_SECOND;
+  const uint64_t now = static_cast<uint64_t>(localSecondOfDay(clock.utcSeconds, clock.offsetQ)) * MICROS_PER_SECOND;
+  const uint64_t wake = (now + delayMicros % dayMicros) % dayMicros;
+  constexpr uint64_t start = static_cast<uint64_t>(QUIET_START_SECOND) * MICROS_PER_SECOND;
+  constexpr uint64_t end = static_cast<uint64_t>(QUIET_END_SECOND) * MICROS_PER_SECOND;
+  return wake >= start && wake < end ? delayMicros + (end - wake) : delayMicros;
+}
+
+enum class QuietWake : uint8_t {
+  Run,         // not applicable, or outside the window with a trusted clock: as before
+  InsideHours, // trusted clock inside [02:00, 08:00)
+  NoClock,     // the switch is on but the time cannot be trusted
+};
+
+constexpr QuietWake quietTimerWake(const uint8_t mode, const uint8_t quietHours, const LocalClock clock) {
+  if (!quietHoursApply(mode, quietHours)) return QuietWake::Run;
+  if (!clock.trusted) return QuietWake::NoClock;
+  return inQuietWindow(localSecondOfDay(clock.utcSeconds, clock.offsetQ)) ? QuietWake::InsideHours : QuietWake::Run;
+}
+
+// The deep-sleep timer runs on the ESP32's RTC slow clock, which can be a few percent fast. A wake
+// it brings in early re-arms for the rest of the window plus 1/16 of it and one minute, so a timer
+// up to 10 % fast still reaches 08:00 within two more wakes, never in a short loop. On an accurate
+// timer that costs at most 6 h / 16 + 1 min (23.5 min) after 08:00, and only after such a wake.
+constexpr uint64_t QUIET_DRIFT_FLOOR_MICROS = 60ULL * MICROS_PER_SECOND;
+constexpr uint64_t quietEndWithDriftMicros(const uint32_t secondOfDay) {
+  const uint64_t rest = static_cast<uint64_t>(QUIET_END_SECOND - secondOfDay) * MICROS_PER_SECOND;
+  return rest + rest / 16 + QUIET_DRIFT_FLOOR_MICROS;
+}
+
+// The timer a skipped wake arms. `delayMicros` is what the mode would arm now (0 stays 0: nothing
+// left to sync). No clock: that same cadence, unmoved. Inside the window: 08:00 with the drift
+// margin above, or the plain cadence if that already lands after 08:00 and sooner.
+constexpr uint64_t quietSkippedWakeDelayMicros(const QuietWake wake, const uint8_t mode, const uint8_t quietHours,
+                                               const uint64_t delayMicros, const LocalClock clock) {
+  if (delayMicros == 0 || wake == QuietWake::NoClock) return delayMicros;
+  const uint64_t normal = quietSleepDelayMicros(mode, quietHours, delayMicros, clock);
+  if (wake != QuietWake::InsideHours) return normal;
+  const uint32_t now = localSecondOfDay(clock.utcSeconds, clock.offsetQ);
+  const uint64_t rest = static_cast<uint64_t>(QUIET_END_SECOND - now) * MICROS_PER_SECOND;
+  const uint64_t end = quietEndWithDriftMicros(now);
+  // `normal == rest`: the cadence would land inside and was moved to exactly 08:00; use the margin.
+  return normal > rest && normal < end ? normal : end;
+}
+
+static_assert(localSecondOfDay(0, 48) == 0 && localSecondOfDay(0, 80) == 8U * 3600U &&
+                  localSecondOfDay(0, 0) == 12U * 3600U && localSecondOfDay(0, 255) == 14U * 3600U,
+              "the clock's offset arithmetic, clamped like HalClock::formatTime()");
 
 // --- Resume compare -----------------------------------------------------------------------------
 constexpr uint64_t LONG_SLEEP_MICROS = 15ULL * MICROS_PER_MINUTE;

@@ -19,6 +19,8 @@ namespace {
 //   CROSSFADE_SIM_TIMER_MAX_WAKES      relaunches left; at 0, or with nothing armed, exit(0)
 //   CROSSFADE_SIM_TIMER_HEAP_SCHEDULE  per relaunch "free:largest" or "-", consumed in order
 //   CROSSFADE_SIM_TIMER_TRACE          absolute path; one line per sleep with the armed delay
+//   CROSSFADE_SIM_RTC_LOST_AT_TIMER    every timer relaunch starts with CROSSFADE_SIM_RTC_UNSET=1:
+//                                      the RTC lost its time during the sleep (HalClockCompat.cpp)
 // Internal, carried across every relaunch (timer or button) the way RTC memory survives deep sleep:
 //   CROSSFADE_SIM_TIMER_WAKE           read once by crossfadeWakeupReason() (HalGPIOCompat.cpp)
 //   CROSSFADE_SIM_RTC_TIMER_DELAY      the RTC copy of the armed delay
@@ -38,6 +40,8 @@ constexpr char RTC_CYCLES_ENV[] = "CROSSFADE_SIM_RTC_SLEEP_CYCLES";
 constexpr char RTC_WORD_ENV_PREFIX[] = "CROSSFADE_SIM_RTC_WORD_";
 constexpr char RTC_CLOCK_OFFSET_ENV[] = "CROSSFADE_SIM_RTC_CLOCK_OFFSET_US";
 constexpr char BUTTON_SLEEP_ENV[] = "CROSSFADE_SIM_BUTTON_SLEEP_US";
+constexpr char RTC_LOST_AT_TIMER_ENV[] = "CROSSFADE_SIM_RTC_LOST_AT_TIMER";
+constexpr char RTC_UNSET_ENV[] = "CROSSFADE_SIM_RTC_UNSET";
 constexpr char FREE_HEAP_ENV[] = "CROSSPOINT_SIM_FREE_HEAP";
 constexpr char MAX_ALLOC_ENV[] = "CROSSPOINT_SIM_MAX_ALLOC_HEAP";
 
@@ -192,6 +196,7 @@ void HalPowerManager::startDeepSleep(HalGPIO& gpio, uint64_t sleepDelayMicros) c
   applyNextHeapEntry();
   for (const auto& names : AFTER_WAKE_ENVS) moveEnv(names[0], names[1]);
   setenv(TIMER_WAKE_ENV, "1", 1);
+  if (std::getenv(RTC_LOST_AT_TIMER_ENV)) setenv(RTC_UNSET_ENV, "1", 1);
   // Fresh process, same host SD directory: the deep-sleep reset as far as firmware state goes.
   SimulatorLifecycle::rebootAsPowerWake();
 }

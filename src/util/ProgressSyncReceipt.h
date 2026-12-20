@@ -25,6 +25,8 @@ namespace ProgressSyncReceipt {
 
 enum class Trigger : uint8_t { Sleep, Timer, UsbBoot, RejectedWake, Boot, Resume };
 enum class Wifi : uint8_t { NotTried, Connected, Failed };
+// Aggressive quiet hours (SyncQuietHours.h). None writes no field, so other lines are unchanged.
+enum class Quiet : uint8_t { None, Night, NoClock, Moved };
 
 struct Record {
   Trigger trigger = Trigger::Sleep;
@@ -46,6 +48,7 @@ struct Record {
   uint64_t prevArmedMicros = 0;  // timer the previous sleep actually armed (0: none, or RTC lost)
   bool hasTime = false;
   uint32_t epochMinutes = 0;
+  Quiet quiet = Quiet::None;  // a skipped timer wake (night / clock), or a timer moved to 08:00
 };
 
 inline const char* triggerName(Trigger trigger) {
@@ -66,6 +69,20 @@ inline const char* triggerName(Trigger trigger) {
   return "?";
 }
 
+inline const char* quietName(Quiet quiet) {
+  switch (quiet) {
+    case Quiet::Night:
+      return "night";
+    case Quiet::NoClock:
+      return "clock";
+    case Quiet::Moved:
+      return "moved";
+    case Quiet::None:
+      break;
+  }
+  return "";
+}
+
 inline const char* outcomeName(int8_t outcome) {
   switch (outcome) {
     case static_cast<int8_t>(ProgressSyncRetry::Outcome::Confirmed):
@@ -79,8 +96,8 @@ inline const char* outcomeName(int8_t outcome) {
   }
 }
 
-// Fixed key order, space separated, newline terminated. Returns the line length, or 0 if it did
-// not fit.
+// Fixed key order, space separated, newline terminated; ` quiet=` ends the line only when set.
+// Returns the line length, or 0 if it did not fit.
 inline size_t format(const Record& r, char* out, size_t size) {
   char time[16] = "-";
   if (r.hasTime) snprintf(time, sizeof(time), "%" PRIu32 "m", r.epochMinutes);
@@ -88,12 +105,13 @@ inline size_t format(const Record& r, char* out, size_t size) {
   const int n = snprintf(out, size,
                          "at=%s t=%s store=%s ko=%s bo=%s wifi=%s/%" PRIu32 "ms gate=%u/%u gmin=%" PRIu32
                          "/%" PRIu32 " heap=%" PRIu32 "/%" PRIu32 "/%" PRIu32 " next=%" PRIu64 "s usb=%s cycle=%" PRIu32
-                         " prev=%" PRIu64 "s\n",
+                         " prev=%" PRIu64 "s%s%s\n",
                          time, triggerName(r.trigger), r.storeFailed ? "fail" : "ok", outcomeName(r.kosync),
                          outcomeName(r.bookOrbit), wifi, r.wifiMs, static_cast<unsigned>(r.gateChecks),
                          static_cast<unsigned>(r.gateRejections), r.gateMinFree, r.gateMinLargest, r.freeHeap,
                          r.largestBlock, r.minFreeHeap, r.nextDelayMicros / 1000000ULL,
-                         r.usb < 0 ? "-" : (r.usb ? "1" : "0"), r.cycle, r.prevArmedMicros / 1000000ULL);
+                         r.usb < 0 ? "-" : (r.usb ? "1" : "0"), r.cycle, r.prevArmedMicros / 1000000ULL,
+                         r.quiet == Quiet::None ? "" : " quiet=", quietName(r.quiet));
   return n > 0 && static_cast<size_t>(n) < size ? static_cast<size_t>(n) : 0;
 }
 
@@ -104,6 +122,7 @@ void begin(Trigger trigger);
 void noteOutcome(ProgressSyncRetry::Provider provider, ProgressSyncRetry::Outcome outcome);
 void noteWifi(bool connected, uint32_t elapsedMs);
 void noteStoreFailure();
+void noteQuiet(Quiet quiet);
 void commit(uint64_t nextDelayMicros);
 
 }  // namespace ProgressSyncReceipt

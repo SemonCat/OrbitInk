@@ -470,11 +470,12 @@
         pwrBtnFootnoteBackRow.style.display = 'none';
       }
     }
-    // The periodic cadence belongs to the Aggressive reading sync mode (value 2) only.
-    const syncIntervalRow = document.getElementById('row-setting-aggressiveSyncInterval');
-    if (syncIntervalRow) {
-      syncIntervalRow.style.display = getControlValue('readingSyncMode') === 2 ? '' : 'none';
-    }
+    // The periodic cadence and its quiet hours belong to the Aggressive reading sync mode (value 2) only.
+    const aggressive = getControlValue('readingSyncMode') === 2;
+    ['row-setting-aggressiveSyncInterval', 'row-setting-aggressiveQuietHours'].forEach(function(id) {
+      const row = document.getElementById(id);
+      if (row) row.style.display = aggressive ? '' : 'none';
+    });
   }
 
   function handleSettingChanged(key) {

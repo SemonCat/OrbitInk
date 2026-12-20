@@ -62,6 +62,7 @@
 #include "util/ProgressSyncReceipt.h"
 #include "util/ProgressSyncRetry.h"
 #include "util/ProgressSyncSchedule.h"
+#include "util/SyncQuietHours.h"
 #include "util/ReadingResumeSync.h"
 #include "util/ScreenshotUtil.h"
 #include "util/DeviceTarget.h"
@@ -431,6 +432,8 @@ void enterDeepSleep(bool fromTimeout = false) {
   // Low after the sync: no cadence, and the receipt says so (0) instead of a delay the gate drops.
   uint64_t nextSyncDelayMicros =
       batteryAllowsCadenceAfterSync(true) ? ProgressSyncRetry::sleepDelayMicros() : 0;
+  // Aggressive quiet hours: a timer that would land in 02:00-08:00 lands at 08:00 instead.
+  nextSyncDelayMicros = SyncQuietHours::sleepDelayMicros(nextSyncDelayMicros);
   // A timer is new unattended work: on the X4C a fresh read-only gauge check decides it too.
   if (nextSyncDelayMicros != 0 && !LowBatteryGuard::backgroundAllowed()) nextSyncDelayMicros = 0;
   // The user's sleep starts here: timer wakes and rejected button presses keep this anchor and the
@@ -451,6 +454,7 @@ void enterDeepSleep(bool fromTimeout = false) {
 static void returnToSleep(const ProgressSyncReceipt::Trigger trigger) {
   ProgressSyncReceipt::begin(trigger);
   uint64_t nextSyncDelayMicros = ProgressSyncRetry::sleepDelayMicros();
+  nextSyncDelayMicros = SyncQuietHours::sleepDelayMicros(nextSyncDelayMicros);
   if (nextSyncDelayMicros != 0 && !LowBatteryGuard::backgroundAllowed()) nextSyncDelayMicros = 0;
   ProgressSyncReceipt::commit(nextSyncDelayMicros);
   BatteryDiagnostics::beforeSleep();
@@ -663,17 +667,27 @@ static void synchronizeProgressHeadlessly() {
   const bool storesReady = storageReady && APP_STATE.loadFromFile() && loadedOrAbsent(SETTINGS) &&
                            loadedOrAbsent(WIFI_STORE) && loadedOrAbsent(BOOKORBIT_STORE);
   if (storesReady) {
-    // The reading sync mode decides: Aggressive syncs on its cadence, Smart only retries a pending
-    // upload (bounded), and a timer that outlived its reason (Saver, nothing pending) syncs nothing.
-    const std::string path = ProgressSyncRetry::timerWakeTarget();
-    if (!path.empty()) {
-      // Optional RTC access preserves the shared success timestamp; it does not
-      // gate scheduling or require a valid wall clock.
-      halClock.begin();
-      ProgressSyncNetwork::Batch syncBatch(path, nullptr, ProgressSyncNetwork::UNATTENDED_CONNECT_BUDGET_MS);
-      BookOrbitAutoSync::syncHeadlessly(path);
+    // Aggressive quiet hours, checked again on every wake before the retry bookkeeping and any
+    // radio: inside 02:00-08:00 (the RTC timer ran early, or the clock was unknown when it was
+    // armed) or without a trusted clock, nothing is synced or counted; only the next timer is armed.
+    // Saver, Smart and Aggressive with the switch off always Run, without reading the clock.
+    const auto quiet = SyncQuietHours::checkTimerWake();
+    if (quiet == ProgressSyncSchedule::QuietWake::Run) {
+      // The reading sync mode decides: Aggressive syncs on its cadence, Smart only retries a pending
+      // upload (bounded), and a timer that outlived its reason (Saver, nothing pending) syncs nothing.
+      const std::string path = ProgressSyncRetry::timerWakeTarget();
+      if (!path.empty()) {
+        // Optional RTC access preserves the shared success timestamp; it does not
+        // gate scheduling or require a valid wall clock.
+        halClock.begin();
+        ProgressSyncNetwork::Batch syncBatch(path, nullptr, ProgressSyncNetwork::UNATTENDED_CONNECT_BUDGET_MS);
+        BookOrbitAutoSync::syncHeadlessly(path);
+      }
+      nextSyncDelayMicros = ProgressSyncRetry::sleepDelayMicros();
+      nextSyncDelayMicros = SyncQuietHours::sleepDelayMicros(nextSyncDelayMicros);
+    } else {
+      nextSyncDelayMicros = SyncQuietHours::skippedWakeDelayMicros(quiet, ProgressSyncRetry::sleepDelayMicros());
     }
-    nextSyncDelayMicros = ProgressSyncRetry::sleepDelayMicros();
   } else {
     // A card or store that cannot be read on this one wake must not end the overnight cadence:
     // keep the interval the previous sleep armed. Settings, and therefore Off, are only reachable

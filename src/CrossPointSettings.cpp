@@ -287,6 +287,10 @@ bool CrossPointSettings::fromJson(JsonVariantConst doc) {
   readingSyncMode = sync.mode;
   periodicSyncInterval = sync.cadence;
   if (sync.resave) needsResave = true;
+  // Aggressive quiet hours: parsed explicitly too, so anything but the number 1 is off.
+  const auto quiet = storedNumber("aggressiveQuietHours");
+  aggressiveQuietHours = ProgressSyncSchedule::storedQuietHours(quiet);
+  if (ProgressSyncSchedule::quietHoursNeedResave(quiet)) needsResave = true;
 
   // Files written before the seven-step spacing hold only the old 0..3 "lineSpacing" value. Map it
   // to the same multiplier at its new index; the next save writes both keys.
