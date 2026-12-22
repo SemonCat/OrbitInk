@@ -733,22 +733,40 @@ std::string Epub::getPanelCoverBmpPath(const bool cropped, const int width, cons
 
 bool Epub::generatePanelCoverBmp(const bool cropped, const int width, const int height,
                                  const uint8_t levels[4]) const {
-  const auto coverPath = getPanelCoverBmpPath(cropped, width, height, levels);
+  if (!levels) return false;
+  return generateSleepCoverBmp(getPanelCoverBmpPath(cropped, width, height, levels), cropped, width, height, levels,
+                               "panel");
+}
+
+std::string Epub::getContrastCoverBmpPath(const bool cropped, const int width, const int height) const {
+  // c1: version of the Contrast tone and dithering (BitmapHelpers.h). Bump it when that output changes.
+  char name[48];
+  snprintf(name, sizeof(name), "/cover_c1_%s_%dx%d.bmp", cropped ? "crop" : "fit", width, height);
+  return cachePath + name;
+}
+
+bool Epub::generateContrastCoverBmp(const bool cropped, const int width, const int height) const {
+  return generateSleepCoverBmp(getContrastCoverBmpPath(cropped, width, height), cropped, width, height, nullptr,
+                               "contrast");
+}
+
+bool Epub::generateSleepCoverBmp(const std::string& coverPath, const bool cropped, const int width, const int height,
+                                 const uint8_t* levels, const char* kind) const {
   if (Storage.exists(coverPath.c_str())) return true;
   if (width <= 0 || height <= 0) return false;
 
   if (!bookMetadataCache || !bookMetadataCache->isLoaded()) {
-    LOG_ERR("EBP", "Cannot generate panel cover BMP, cache not loaded");
+    LOG_ERR("EBP", "Cannot generate %s cover BMP, cache not loaded", kind);
     return false;
   }
   const auto& coverImageHref = bookMetadataCache->coreMetadata.coverItemHref;
   const bool jpg = FsHelpers::hasJpgExtension(coverImageHref);
   if (coverImageHref.empty() || (!jpg && !FsHelpers::hasPngExtension(coverImageHref))) {
-    LOG_ERR("EBP", "No JPG or PNG cover image for the panel cover");
+    LOG_ERR("EBP", "No JPG or PNG cover image for the %s cover", kind);
     return false;
   }
-  LOG_DBG("EBP", "Generating panel cover BMP from %s (%s, %dx%d)", jpg ? "JPG" : "PNG", cropped ? "cropped" : "fit",
-          width, height);
+  LOG_DBG("EBP", "Generating %s cover BMP from %s (%s, %dx%d)", kind, jpg ? "JPG" : "PNG",
+          cropped ? "cropped" : "fit", width, height);
 
   const auto sourcePath = getCachePath() + (jpg ? "/.cover.jpg" : "/.cover.png");
   HalFile source;
@@ -769,9 +787,14 @@ bool Epub::generatePanelCoverBmp(const bool cropped, const int width, const int 
     return false;
   }
   WriteCheckedPrint checked(out);
-  const bool converted =
-      jpg ? JpegToBmpConverter::jpegFileToPanelBmpStream(source, checked, width, height, cropped, levels)
-          : PngToBmpConverter::pngFileToPanelBmpStream(source, checked, width, height, cropped, levels);
+  bool converted;
+  if (levels) {
+    converted = jpg ? JpegToBmpConverter::jpegFileToPanelBmpStream(source, checked, width, height, cropped, levels)
+                    : PngToBmpConverter::pngFileToPanelBmpStream(source, checked, width, height, cropped, levels);
+  } else {
+    converted = jpg ? JpegToBmpConverter::jpegFileToContrastBmpStream(source, checked, width, height, cropped)
+                    : PngToBmpConverter::pngFileToContrastBmpStream(source, checked, width, height, cropped);
+  }
   source.close();
   const bool closed = out.close();
   Storage.remove(sourcePath.c_str());
@@ -779,7 +802,7 @@ bool Epub::generatePanelCoverBmp(const bool cropped, const int width, const int 
   const bool success = converted && checked.ok() && closed && Storage.rename(tempPath.c_str(), coverPath.c_str());
   if (!success) {
     Storage.remove(tempPath.c_str());
-    LOG_ERR("EBP", "Failed to generate panel cover BMP (decode %d, write %d, close %d)", converted, checked.ok(),
+    LOG_ERR("EBP", "Failed to generate %s cover BMP (decode %d, write %d, close %d)", kind, converted, checked.ok(),
             closed);
   }
   return success;

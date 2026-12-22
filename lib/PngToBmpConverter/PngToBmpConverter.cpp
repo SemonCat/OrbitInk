@@ -1,5 +1,7 @@
 #include "PngToBmpConverter.h"
 
+#include <new>
+
 #include <HalDisplay.h>
 #include <HalStorage.h>
 #include <InflateStream.h>
@@ -400,7 +402,8 @@ static void convertScanlineToGray(const PngDecodeContext& ctx, uint8_t* grayRow)
 }
 
 bool PngToBmpConverter::pngFileToBmpStreamInternal(HalFile& pngFile, Print& bmpOut, int targetWidth, int targetHeight,
-                                                   bool oneBit, bool crop, const uint8_t* panelLevels) {
+                                                   bool oneBit, bool crop, const uint8_t* panelLevels,
+                                                   const bool contrastTone) {
   LOG_DBG("PNG", "Converting PNG to %s BMP (target: %dx%d)", oneBit ? "1-bit" : "2-bit", targetWidth, targetHeight);
 
   // Verify PNG signature
@@ -627,8 +630,19 @@ bool PngToBmpConverter::pngFileToBmpStreamInternal(HalFile& pngFile, Print& bmpO
   AtkinsonDitherer* atkinsonDitherer = nullptr;
   FloydSteinbergDitherer* fsDitherer = nullptr;
   Atkinson1BitDitherer* atkinson1BitDitherer = nullptr;
+  ContrastDitherer* contrast = nullptr;  // the X3 Contrast sleep cover (1-bit only)
 
-  if (oneBit) {
+  if (oneBit && contrastTone) {
+    contrast = new (std::nothrow) ContrastDitherer(outWidth);
+    if (!contrast || !contrast->ok()) {
+      LOG_ERR("PNG", "OOM: ContrastDitherer");
+      delete contrast;
+      free(rowBuffer);
+      free(ctx.currentRow);
+      free(ctx.previousRow);
+      return false;
+    }
+  } else if (oneBit) {
     atkinson1BitDitherer = new Atkinson1BitDitherer(outWidth);
   } else if (panelLevels) {
     atkinsonDitherer = new AtkinsonDitherer(outWidth, panelLevels);
@@ -662,6 +676,7 @@ bool PngToBmpConverter::pngFileToBmpStreamInternal(HalFile& pngFile, Print& bmpO
     delete atkinsonDitherer;
     delete fsDitherer;
     delete atkinson1BitDitherer;
+    delete contrast;
     free(rowBuffer);
     free(ctx.currentRow);
     free(ctx.previousRow);
@@ -691,6 +706,9 @@ bool PngToBmpConverter::pngFileToBmpStreamInternal(HalFile& pngFile, Print& bmpO
         for (int x = 0; x < outWidth; x++) {
           rowBuffer[x] = adjustPixel(grayRow[x]);
         }
+      } else if (oneBit && contrast) {
+        for (int x = 0; x < outWidth; x++) contrast->setPixel(x, grayRow[x]);
+        contrast->finishRow(rowBuffer);
       } else if (oneBit) {
         for (int x = 0; x < outWidth; x++) {
           const uint8_t bit =
@@ -757,6 +775,9 @@ bool PngToBmpConverter::pngFileToBmpStreamInternal(HalFile& pngFile, Print& bmpO
             const uint8_t gray = (rowCount[x] > 0) ? (rowAccum[x] / rowCount[x]) : 0;
             rowBuffer[x] = adjustPixel(gray);
           }
+        } else if (oneBit && contrast) {
+          for (int x = 0; x < outWidth; x++) contrast->setPixel(x, (rowCount[x] > 0) ? (rowAccum[x] / rowCount[x]) : 0);
+          contrast->finishRow(rowBuffer);
         } else if (oneBit) {
           for (int x = 0; x < outWidth; x++) {
             const uint8_t gray = (rowCount[x] > 0) ? (rowAccum[x] / rowCount[x]) : 0;
@@ -819,6 +840,7 @@ bool PngToBmpConverter::pngFileToBmpStreamInternal(HalFile& pngFile, Print& bmpO
   delete atkinsonDitherer;
   delete fsDitherer;
   delete atkinson1BitDitherer;
+  delete contrast;
   free(rowBuffer);
   free(ctx.currentRow);
   free(ctx.previousRow);
@@ -840,6 +862,13 @@ bool PngToBmpConverter::pngFileToPanelBmpStream(HalFile& pngFile, Print& bmpOut,
                                                 const int targetHeight, const bool crop, const uint8_t panelLevels[4]) {
   if (targetWidth <= 0 || targetHeight <= 0 || !panelLevels) return false;
   return pngFileToBmpStreamInternal(pngFile, bmpOut, targetWidth, targetHeight, false, crop, panelLevels);
+}
+
+bool PngToBmpConverter::pngFileToContrastBmpStream(HalFile& pngFile, Print& bmpOut, const int targetWidth,
+                                                   const int targetHeight, const bool crop) {
+  if (targetWidth <= 0 || targetHeight <= 0) return false;
+  return pngFileToBmpStreamInternal(pngFile, bmpOut, targetWidth, targetHeight, true, crop, nullptr,
+                                    /*contrastTone=*/true);
 }
 
 bool PngToBmpConverter::pngFileToBmpStreamWithSize(HalFile& pngFile, Print& bmpOut, int targetMaxWidth,

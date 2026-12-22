@@ -1,8 +1,12 @@
 # Panel-aware unfiltered EPUB sleep covers: the panel-level quantizer and Atkinson ditherer, the
 # real PNG converter, and Epub's versioned, atomically written cover cache on the in-memory
 # HalStorage. JPEGDEC is not a host dependency; the test records the JPEG converter's calls.
+# SleepCoverFrameTest: the X3 Contrast tone and ditherer, the Contrast cover, and the X3 sleep
+# frame cache (src/util/SleepCoverFrame.cpp) on the same in-memory HalStorage.
 add_executable(SleepCoverPanelTest
   SleepCoverPanelTest.cpp
+  SleepCoverFrameTest.cpp
+  ${REPO_ROOT}/src/util/SleepCoverFrame.cpp
   ${REPO_ROOT}/lib/GfxRenderer/BitmapHelpers.cpp
   ${REPO_ROOT}/lib/PngToBmpConverter/PngToBmpConverter.cpp
   ${REPO_ROOT}/lib/FsHelpers/FsHelpers.cpp

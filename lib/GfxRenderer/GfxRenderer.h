@@ -83,6 +83,8 @@ class GfxRenderer {
   mutable int _stripY0 = 0;
   mutable int _stripRows = 0;
   mutable bool _stripActive = false;
+  // drawBitmap()/drawBitmap1Bit() reached their last row (no short read, no allocation failure).
+  mutable bool bitmapDrawComplete_ = true;
 
   // CJK UI font fallback map: primary (built-in, Latin-only) UI font id -> a
   // size-matched SD-card font id that carries CJK glyphs. When a string drawn
@@ -236,6 +238,10 @@ class GfxRenderer {
   void drawBitmap(const Bitmap& bitmap, int x, int y, int maxWidth, int maxHeight, float cropX = 0,
                   float cropY = 0) const;
   void drawBitmap1Bit(const Bitmap& bitmap, int x, int y, int maxWidth, int maxHeight) const;
+  // Whether the last drawBitmap()/drawBitmap1Bit() read and drew every row. False after a short
+  // read, a row-buffer allocation failure or a skipped draw. The X3 sleep cover saves a frame only
+  // from complete draws (src/util/SleepCoverFrame.h).
+  bool lastBitmapDrawComplete() const { return bitmapDrawComplete_; }
   // Draws bitmap into a trapezoid instead of a rectangle: column dx (0..w-1) gets its own height,
   // linearly interpolated between hL (at dx=0) and hR (at dx=w-1), vertically centered within the
   // taller of the two -- e.g. Lyra Carousel's receding side covers. Ported from CrossInk's

@@ -1,0 +1,133 @@
+#pragma once
+
+#include <HalStorage.h>
+
+#include <cstddef>
+#include <cstdint>
+#include <string>
+
+// X3 EPUB sleep cover frame cache. The first sleep on a book (per cover kind and crop mode) draws
+// the cover from its BMP as before and saves the framebuffer planes it drew; every later sleep reads
+// those planes straight into the framebuffer, one bulk read per plane, instead of loading the
+// book's metadata and decoding the BMP row by row up to three times. No RAM beyond the
+// framebuffer: planes are written from it and read into it.
+//
+// File (in the book's cache directory): the planes back to back (BW, then for the gray cover the
+// LSB and MSB planes), then a TRAILER_BYTES trailer. The trailer names everything the pixels depend
+// on (kind, crop, panel size, plane size and count) and the book file's size, so another panel,
+// setting, format version or a different book at the same path never reuses a frame; each plane and
+// the trailer carry a CRC-32. Written to a .tmp file and renamed only once complete.
+//
+// The pure rules are host-tested in test/sleep_cover_panel; SleepActivity owns the wiring.
+namespace sleep_frame {
+
+enum class Kind : uint8_t {
+  Panel = 1,     // unfiltered: the panel-level 2-bit cover, BW base plus the LSB and MSB gray planes
+  Contrast = 2,  // the Contrast filters: the 1-bit Contrast cover, one BW plane (inverted at draw)
+};
+
+constexpr uint8_t VERSION = 1;
+constexpr uint8_t MAX_PLANES = 3;
+constexpr size_t TRAILER_BYTES = 40;
+
+struct Spec {
+  Kind kind = Kind::Panel;
+  bool crop = false;
+  uint8_t planes = 0;
+  uint32_t planeBytes = 0;   // GfxRenderer::getBufferSize()
+  uint16_t panelWidth = 0;   // HalDisplay::getDisplayWidth()/getDisplayHeight(), physical
+  uint16_t panelHeight = 0;
+  uint32_t bookSize = 0;     // the EPUB file's size: a different book at the same path invalidates
+  uint8_t orientation = 0;   // GfxRenderer::getOrientation() the cover was drawn in
+};
+
+inline uint8_t planesFor(const Kind kind) { return kind == Kind::Panel ? 3 : 1; }
+
+struct Trailer {
+  Spec spec;
+  uint8_t version = 0;
+  uint32_t planeCrc[MAX_PLANES] = {};
+};
+
+// What a frame file is, from its size and trailer.
+enum class State : uint8_t {
+  Absent,     // no file: draw from the BMP and save a frame
+  Valid,      // size and trailer match the expected spec (plane CRCs are checked while reading)
+  Invalid,    // torn, truncated, corrupt trailer, another version, panel, kind, crop or plane size
+  OtherBook,  // a sound frame of another book file at this path: its source cover is stale as well
+};
+
+// CRC-32 (IEEE 802.3, reflected, as zlib): crc32Update(0, data, n) == zlib's crc32(0, data, n).
+inline uint32_t crc32Update(uint32_t crc, const uint8_t* data, size_t size) {
+  static constexpr uint32_t NIBBLE[16] = {0x00000000, 0x1DB71064, 0x3B6E20C8, 0x26D930AC, 0x76DC4190, 0x6B6B51F4,
+                                          0x4DB26158, 0x5005713C, 0xEDB88320, 0xF00F9344, 0xD6D6A3E8, 0xCB61B38C,
+                                          0x9B64C2B0, 0x86D3D2D4, 0xA00AE278, 0xBDBDF21C};
+  crc = ~crc;
+  for (size_t i = 0; i < size; ++i) {
+    crc ^= data[i];
+    crc = (crc >> 4) ^ NIBBLE[crc & 0x0F];
+    crc = (crc >> 4) ^ NIBBLE[crc & 0x0F];
+  }
+  return ~crc;
+}
+
+inline uint64_t fileBytes(const Spec& spec) {
+  return static_cast<uint64_t>(spec.planes) * spec.planeBytes + TRAILER_BYTES;
+}
+
+// "OISF", version, kind, crop, planes, planeBytes, panel width and height, book size, the plane
+// CRCs (unused slots 0), the orientation (byte 32, 33..35 zero), then the CRC of the 36 bytes
+// before it. Little endian.
+void encodeTrailer(const Spec& spec, const uint32_t planeCrc[MAX_PLANES], uint8_t out[TRAILER_BYTES]);
+bool decodeTrailer(const uint8_t in[TRAILER_BYTES], Trailer& out);
+
+// `fileSize`/`trailer` are only read when `exists` (and the trailer only when it decoded).
+State classify(bool exists, uint64_t fileSize, bool trailerDecoded, const Trailer& trailer, const Spec& expected);
+
+// <cacheDir>/sleep_frame_<panel|contrast>_<crop|fit>.bin
+std::string path(const std::string& cacheDir, Kind kind, bool crop);
+
+// --- SD side (SleepCoverFrame.cpp) ----------------------------------------------------------------
+
+// One frame file held open for a sleep's reads.
+class Reader {
+ public:
+  State open(const std::string& path, const Spec& expected);
+  // Reads every plane into `buffer` (planeBytes), last plane first, and checks each CRC: true
+  // leaves plane 0 (BW) in `buffer`. False: a plane is unreadable or corrupt (the buffer holds
+  // whatever was read; the caller draws afresh).
+  bool verifyAll(uint8_t* buffer);
+  // A later plane again (the gray cover's LSB/MSB, after the BW refresh), CRC-checked.
+  bool readPlane(uint8_t plane, uint8_t* buffer);
+  void close();
+
+ private:
+  HalFile file;
+  Trailer trailer;
+  bool readAt(uint8_t plane, uint8_t* buffer);
+};
+
+// Saves the planes drawn on a frame-cache miss. Planes are added in order straight from the
+// framebuffer; commit() writes the trailer and renames the .tmp file over `path` only when every
+// plane was added, written and closed. Anything else (a short write, an incomplete draw, a missing
+// plane) removes the .tmp file and leaves no frame, so the next sleep draws from the BMP again.
+class Writer {
+ public:
+  ~Writer();
+  bool begin(const std::string& path, const Spec& spec);
+  void addPlane(const uint8_t* data, bool drawComplete);
+  bool commit();
+  void abort();
+  bool active() const { return open; }
+
+ private:
+  HalFile file;
+  std::string finalPath;
+  Spec spec;
+  uint32_t planeCrc[MAX_PLANES] = {};
+  uint8_t added = 0;
+  bool open = false;
+  bool failed = false;
+};
+
+}  // namespace sleep_frame

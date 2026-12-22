@@ -369,6 +369,9 @@ static void drawLowBatteryPrompt() {
 
 // Enter deep sleep mode
 void enterDeepSleep(bool fromTimeout = false) {
+  // Stage timing for the "Sleep stages" line below (durations only, nothing about the book).
+  const unsigned long sleepRequestMs = millis();
+  PERF_MARK("sleep.request");
   LowBatteryGuard::recheck(true);
   if (LowBatteryGuard::critical()) {
     sleepOnCriticalBattery();
@@ -406,6 +409,8 @@ void enterDeepSleep(bool fromTimeout = false) {
   // a WiFi activity would otherwise silentRestart() here and reboot instead.
   deepSleepInProgress = true;
   activityManager.goToSleep(sleepPolicy);
+  const unsigned long sleepScreenMs = millis();
+  PERF_MARK("sleep.screen");
   if (sleepPolicy.preserveView && !sleepPolicy.resumeReader) Storage.remove(SLEEP_FRAME_FILE);
   // After the clean Quick Resume frame was saved, so resume restores the page without it.
   if (lowBattery) drawLowBatteryPrompt();
@@ -425,6 +430,9 @@ void enterDeepSleep(bool fromTimeout = false) {
     WiFi.disconnect(true);
     WiFi.mode(WIFI_OFF);
   }
+  // Request to sleep screen done (reader exit, popup, cover and its refreshes), then the sync.
+  LOG_INF("SLP", "Sleep stages: screen %lu ms, sync %lu ms", sleepScreenMs - sleepRequestMs,
+          millis() - sleepScreenMs);
 
   halTiltSensor.deepSleep();
   display.deepSleep();

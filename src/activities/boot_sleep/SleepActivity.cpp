@@ -9,6 +9,7 @@
 #include <HalGPIO.h>
 #include <HalStorage.h>
 #include <I18n.h>
+#include <PerfTrace.h>
 #include <Txt.h>
 #include <Xtc.h>
 
@@ -20,6 +21,7 @@
 #include "images/Logo120.h"
 #include "images/MoonIcon.h"
 #include "util/CoverThumb.h"
+#include "util/SleepCoverFrame.h"
 #include "util/SleepOverlay.h"
 
 namespace {
@@ -34,10 +36,21 @@ void sleepCoverPanelLevels(uint8_t levels[4]) {
 #endif
   sanitizePanelGrayLevels(reported, levels);
 }
+
+// The EPUB file's size, the sleep frame's book identity (0: unreadable).
+uint32_t bookFileSize(const std::string& path) {
+  HalFile file;
+  if (!Storage.openFileForRead("SLP", path, file)) return 0;
+  const size_t size = file.fileSize();
+  file.close();
+  return static_cast<uint32_t>(size);
+}
 }  // namespace
 
 void SleepActivity::onEnter() {
   Activity::onEnter();
+  const unsigned long enterMs = millis();
+  PERF_MARK("sleep.enter");
 
   if (policy.preserveView) {
     if (auto* cache = renderer.getFontCacheManager()) cache->forceReleaseTransientCaches();
@@ -57,6 +70,8 @@ void SleepActivity::onEnter() {
   } else {
     GUI.drawPopup(renderer, tr(STR_ENTERING_SLEEP));
   }
+  popupMs = millis() - enterMs;
+  PERF_MARK("sleep.popup", static_cast<uint32_t>(popupMs));
 
   switch (policy.screen) {
     case (CrossPointSettings::SLEEP_SCREEN_MODE::BLANK):
@@ -185,7 +200,8 @@ void SleepActivity::renderDefaultSleepScreen() const {
   renderer.displayBuffer(HalDisplay::HALF_REFRESH);
 }
 
-void SleepActivity::renderBitmapSleepScreen(const Bitmap& bitmap, const bool preserveBackground) const {
+void SleepActivity::renderBitmapSleepScreen(const Bitmap& bitmap, const bool preserveBackground,
+                                            sleep_frame::Writer* capture) const {
   int x, y;
   const auto pageWidth = renderer.getScreenWidth();
   const auto pageHeight = renderer.getScreenHeight();
@@ -232,6 +248,8 @@ void SleepActivity::renderBitmapSleepScreen(const Bitmap& bitmap, const bool pre
                             SETTINGS.sleepScreenCoverFilter == CrossPointSettings::SLEEP_SCREEN_COVER_FILTER::NO_FILTER;
 
   renderer.drawBitmap(bitmap, x, y, pageWidth, pageHeight, cropX, cropY);
+  // The frame cache keeps the plane as drawn; the inverted filter is applied again when it is read.
+  if (capture) capture->addPlane(renderer.getFrameBuffer(), renderer.lastBitmapDrawComplete());
 
   if (SETTINGS.sleepScreenCoverFilter == CrossPointSettings::SLEEP_SCREEN_COVER_FILTER::INVERTED_BLACK_AND_WHITE) {
     renderer.invertScreen();
@@ -252,12 +270,14 @@ void SleepActivity::renderBitmapSleepScreen(const Bitmap& bitmap, const bool pre
     renderer.clearScreen(0x00);
     renderer.setRenderMode(GfxRenderer::GRAYSCALE_LSB);
     renderer.drawBitmap(bitmap, x, y, pageWidth, pageHeight, cropX, cropY);
+    if (capture) capture->addPlane(renderer.getFrameBuffer(), renderer.lastBitmapDrawComplete());
     renderer.copyGrayscaleLsbBuffers();
 
     bitmap.rewindToData();
     renderer.clearScreen(0x00);
     renderer.setRenderMode(GfxRenderer::GRAYSCALE_MSB);
     renderer.drawBitmap(bitmap, x, y, pageWidth, pageHeight, cropX, cropY);
+    if (capture) capture->addPlane(renderer.getFrameBuffer(), renderer.lastBitmapDrawComplete());
     renderer.copyGrayscaleMsbBuffers();
 
     renderer.displayGrayBuffer();
@@ -315,14 +335,20 @@ void SleepActivity::renderCoverSleepScreen() const {
   } else if (FsHelpers::hasEpubExtension(APP_STATE.openEpubPath)) {
     // Handle EPUB file
     Epub lastEpub(APP_STATE.openEpubPath, "/.crosspoint");
+    // X3: the saved frame, else the X3 cover kind built from the book's metadata alone. Anything it
+    // cannot show falls through to the shared path below (the legacy cover).
+    const bool x3Cover = gpio.deviceIsX3();
+    if (x3Cover && renderX3EpubCover(lastEpub, cropped)) return;
+
     // Skip loading css since we only need metadata here
     if (!lastEpub.load(true, true)) {
       LOG_ERR("SLP", "Failed to load last epub");
       return (this->*renderNoCoverSleepScreen)();
     }
 
-    // Unfiltered covers dither to the panel's own gray levels; the filters keep the legacy cover.
-    if (SETTINGS.sleepScreenCoverFilter == CrossPointSettings::SLEEP_SCREEN_COVER_FILTER::NO_FILTER &&
+    // Unfiltered covers dither to the panel's own gray levels; the filters keep the legacy cover. The
+    // X3 already tried its panel cover above.
+    if (!x3Cover && SETTINGS.sleepScreenCoverFilter == CrossPointSettings::SLEEP_SCREEN_COVER_FILTER::NO_FILTER &&
         renderPanelCoverSleepScreen(lastEpub, cropped)) {
       return;
     }
@@ -381,6 +407,131 @@ bool SleepActivity::renderPanelCoverSleepScreen(const Epub& epub, const bool cro
   LOG_DBG("SLP", "Rendering sleep cover: %s", path.c_str());
   LOG_DBG("SLP", "Rendering panel sleep cover: %s", path.c_str());
   renderBitmapSleepScreen(bitmap);
+  return true;
+}
+
+// X3 EPUB cover (see SleepCoverFrame.h). Kinds: unfiltered -> the panel-level cover, BW plus the two
+// gray planes; Contrast and inverted Contrast -> the 1-bit Contrast cover, one plane. A valid frame
+// is shown without opening the book's metadata or the cover BMP. A miss draws the cover BMP (built
+// first when missing or broken, from book.bin, else an OPF-only parse, never a full index build)
+// and saves the planes it drew.
+bool SleepActivity::renderX3EpubCover(Epub& epub, const bool cropped) const {
+  using namespace sleep_frame;
+  const unsigned long startMs = millis();
+  const bool contrast =
+      SETTINGS.sleepScreenCoverFilter != CrossPointSettings::SLEEP_SCREEN_COVER_FILTER::NO_FILTER;
+  const char* kindName = contrast ? "contrast" : "panel";
+  Spec spec;
+  spec.kind = contrast ? Kind::Contrast : Kind::Panel;
+  spec.crop = cropped;
+  spec.planes = planesFor(spec.kind);
+  spec.planeBytes = static_cast<uint32_t>(renderer.getBufferSize());
+  spec.panelWidth = static_cast<uint16_t>(display.getDisplayWidth());
+  spec.panelHeight = static_cast<uint16_t>(display.getDisplayHeight());
+  spec.bookSize = bookFileSize(epub.getPath());
+  spec.orientation = static_cast<uint8_t>(renderer.getOrientation());
+  if (spec.bookSize == 0 || !renderer.getFrameBuffer()) return false;
+
+  const std::string framePath = path(epub.getCachePath(), spec.kind, cropped);
+  Reader reader;
+  const State state = reader.open(framePath, spec);
+  PERF_MARK("sleep.frame_probe", static_cast<uint32_t>(state));
+  if (state == State::Valid) {
+    bool shown = false;
+    const bool complete = renderSleepFrame(reader, spec, framePath, shown);
+    reader.close();
+    if (complete) {
+      LOG_INF("SLP", "Sleep cover %s %s: frame cache, popup %lu ms, cover %lu ms", kindName, cropped ? "crop" : "fit",
+              popupMs, millis() - startMs);
+      return true;
+    }
+    Storage.remove(framePath.c_str());
+    if (shown) {
+      // The BW base is on screen; only a gray plane failed to read. Keep it, rebuild next sleep.
+      LOG_ERR("SLP", "Sleep frame gray plane unreadable; shown without the gray pass");
+      return true;
+    }
+  } else {
+    reader.close();
+    if (state != State::Absent) Storage.remove(framePath.c_str());
+  }
+
+  // Portrait target, as JpegToBmpConverter::jpegFileToBmpStream() sizes the legacy cover.
+  const int width = display.getDisplayHeight();
+  const int height = display.getDisplayWidth();
+  uint8_t levels[4];
+  sleepCoverPanelLevels(levels);
+  const std::string coverPath = contrast ? epub.getContrastCoverBmpPath(cropped, width, height)
+                                         : epub.getPanelCoverBmpPath(cropped, width, height, levels);
+  // A frame of another book at this path: the cover drawn for it is that book's as well.
+  if (state == State::OtherBook) Storage.remove(coverPath.c_str());
+  const cover_thumb::Box box{width, height, cropped};
+  auto coverState = cover_thumb::probe(coverPath, box);
+  const bool build = coverState != cover_thumb::State::Valid;
+  if (build) {
+    if (coverState != cover_thumb::State::Absent) Storage.remove(coverPath.c_str());
+    // The cover href only: book.bin when present (not for another book), else the OPF alone.
+    const bool metadata = (state != State::OtherBook && epub.load(/*buildIfMissing=*/false, /*skipLoadingCss=*/true)) ||
+                          epub.loadMetadataOnly();
+    if (!metadata) {
+      LOG_ERR("SLP", "No metadata for the %s sleep cover", kindName);
+      return false;
+    }
+    epub.setupCacheDir();
+    if (contrast) {
+      epub.generateContrastCoverBmp(cropped, width, height);
+    } else {
+      epub.generatePanelCoverBmp(cropped, width, height, levels);
+    }
+    coverState = cover_thumb::probe(coverPath, box);
+    if (coverState != cover_thumb::State::Valid) {
+      if (coverState != cover_thumb::State::Absent) Storage.remove(coverPath.c_str());
+      LOG_ERR("SLP", "The %s sleep cover is unavailable, using the legacy cover", kindName);
+      return false;
+    }
+  }
+
+  HalFile file;
+  if (!Storage.openFileForRead("SLP", coverPath, file)) return false;
+  Bitmap bitmap(file);
+  if (bitmap.parseHeaders() != BmpReaderError::Ok) return false;
+  // The common cover diagnostic the sleep smoke relies on, as the other cover paths log it.
+  LOG_DBG("SLP", "Rendering sleep cover: %s", coverPath.c_str());
+  Writer writer;
+  if (!writer.begin(framePath, spec)) LOG_ERR("SLP", "Sleep frame cannot be written; drawn without saving one");
+  renderBitmapSleepScreen(bitmap, false, writer.active() ? &writer : nullptr);
+  const bool saved = writer.active() && writer.commit();
+  LOG_INF("SLP", "Sleep cover %s %s: %s, frame %s, popup %lu ms, cover %lu ms", kindName, cropped ? "crop" : "fit",
+          build ? "built" : "drawn", saved ? "saved" : "not saved", popupMs, millis() - startMs);
+  return true;
+}
+
+// Shows a verified frame: the BW plane (inverted for the inverted filter), then the gray planes
+// through the same refresh sequence renderBitmapSleepScreen() uses. `shown`: the BW refresh ran.
+bool SleepActivity::renderSleepFrame(sleep_frame::Reader& reader, const sleep_frame::Spec& spec,
+                                     const std::string& framePath, bool& shown) const {
+  uint8_t* frame = renderer.getFrameBuffer();
+  shown = false;
+  if (!reader.verifyAll(frame)) return false;
+  PERF_MARK("sleep.frame_read");
+  // The common cover diagnostic the sleep smoke relies on, once the frame can render.
+  LOG_DBG("SLP", "Rendering sleep cover: %s", framePath.c_str());
+  if (spec.planes == 1) {
+    if (SETTINGS.sleepScreenCoverFilter == CrossPointSettings::SLEEP_SCREEN_COVER_FILTER::INVERTED_BLACK_AND_WHITE) {
+      renderer.invertScreen();
+    }
+    renderer.displayBuffer(HalDisplay::HALF_REFRESH);
+    shown = true;
+    return true;
+  }
+  // As renderBitmapSleepScreen(): the gray pipeline's base must stay HALF.
+  renderer.displayGrayscaleBase(HalDisplay::HALF_REFRESH);
+  shown = true;
+  if (!reader.readPlane(1, frame)) return false;
+  renderer.copyGrayscaleLsbBuffers();
+  if (!reader.readPlane(2, frame)) return false;
+  renderer.copyGrayscaleMsbBuffers();
+  renderer.displayGrayBuffer();
   return true;
 }
 

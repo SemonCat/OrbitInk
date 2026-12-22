@@ -43,6 +43,11 @@ class Epub {
   // letterbox-contained per `crop`. Writes an empty placeholder on failure so
   // generation isn't retried every call.
   bool generateThumbBmpAtSize(const std::string& outputPath, int targetWidth, int targetHeight, bool crop) const;
+  // Shared by the panel and Contrast sleep covers: extracts the JPG/PNG cover and writes
+  // `coverPath` through a .tmp file renamed only after a complete decode and write. `levels` set:
+  // the panel-level 2-bit cover; null: the 1-bit Contrast cover.
+  bool generateSleepCoverBmp(const std::string& coverPath, bool cropped, int width, int height,
+                             const uint8_t* levels, const char* kind) const;
 
  public:
   explicit Epub(std::string filepath, const std::string& cacheDir) : filepath(std::move(filepath)) {
@@ -79,6 +84,13 @@ class Epub {
   // Writes a .tmp file and renames it only after a complete decode and write, so an interrupted
   // conversion never leaves a partial cover under the final name. An existing file is kept.
   bool generatePanelCoverBmp(bool cropped, int width, int height, const uint8_t levels[4]) const;
+  // X3 sleep cover under the Contrast filters (and its inverted variant): 1-bit, the Contrast tone
+  // and error diffusion (JpegToBmpConverter::jpegFileToContrastBmpStream()), sized and fitted like
+  // the panel cover. Its own versioned name per crop mode and target size, e.g.
+  // cover_c1_crop_528x792.bmp, beside the legacy cover the X4C and the X4 keep using.
+  std::string getContrastCoverBmpPath(bool cropped, int width, int height) const;
+  // Atomic like generatePanelCoverBmp(); an existing file is kept.
+  bool generateContrastCoverBmp(bool cropped, int width, int height) const;
   std::string getThumbBmpPath() const;
   // Continue Reading card thumbnail: height-only, 0.6:1 width:height assumption,
   // cover-crop scaled (may overflow the nominal width -- see generateThumbBmp(int)).

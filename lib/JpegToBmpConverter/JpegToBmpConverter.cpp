@@ -252,6 +252,7 @@ struct BmpConvertCtx {
   std::unique_ptr<AtkinsonDitherer> atkinsonDitherer;
   std::unique_ptr<FloydSteinbergDitherer> fsDitherer;
   std::unique_ptr<Atkinson1BitDitherer> atkinson1BitDitherer;
+  std::unique_ptr<ContrastDitherer> contrast;  // the X3 Contrast sleep cover (1-bit only)
 
   uint8_t rowsSinceYield;
   uint8_t blocksSinceYield;
@@ -278,6 +279,9 @@ static void writeOutputRow(BmpConvertCtx* ctx, const uint8_t* srcRow, int outY) 
     for (int x = 0; x < ctx->outWidth; x++) {
       ctx->bmpRow[x] = adjustPixel(srcRow[x]);
     }
+  } else if (ctx->oneBit && ctx->contrast) {
+    for (int x = 0; x < ctx->outWidth; x++) ctx->contrast->setPixel(x, srcRow[x]);
+    ctx->contrast->finishRow(ctx->bmpRow.get());
   } else if (ctx->oneBit) {
     for (int x = 0; x < ctx->outWidth; x++) {
       const uint8_t bit = ctx->atkinson1BitDitherer ? ctx->atkinson1BitDitherer->processPixel(srcRow[x], x)
@@ -399,6 +403,11 @@ static void flushScaledRow(BmpConvertCtx* ctx) {
       const uint8_t gray = (ctx->rowCount[x] > 0) ? (ctx->rowAccum[x] / ctx->rowCount[x]) : 0;
       ctx->bmpRow[x] = adjustPixel(gray);
     }
+  } else if (ctx->oneBit && ctx->contrast) {
+    for (int x = 0; x < ctx->outWidth; x++) {
+      ctx->contrast->setPixel(x, (ctx->rowCount[x] > 0) ? (ctx->rowAccum[x] / ctx->rowCount[x]) : 0);
+    }
+    ctx->contrast->finishRow(ctx->bmpRow.get());
   } else if (ctx->oneBit) {
     for (int x = 0; x < ctx->outWidth; x++) {
       const uint8_t gray = (ctx->rowCount[x] > 0) ? (ctx->rowAccum[x] / ctx->rowCount[x]) : 0;
@@ -515,7 +524,7 @@ int bmpDrawCallback(JPEGDRAW* pDraw) {
 // Internal implementation with configurable target size and bit depth
 bool JpegToBmpConverter::jpegFileToBmpStreamInternal(HalFile& jpegFile, Print& bmpOut, int targetWidth,
                                                      int targetHeight, bool oneBit, bool crop,
-                                                     const uint8_t* panelLevels) {
+                                                     const uint8_t* panelLevels, const bool contrastTone) {
   LOG_DBG("JPG", "Converting JPEG to %s BMP (target: %dx%d)", oneBit ? "1-bit" : "2-bit", targetWidth, targetHeight);
 
   if (ESP.getFreeHeap() < MIN_FREE_HEAP) {
@@ -673,7 +682,13 @@ bool JpegToBmpConverter::jpegFileToBmpStreamInternal(HalFile& jpegFile, Print& b
     ctx.nextOutY_srcStart = scaleY_fp;
   }
 
-  if (oneBit) {
+  if (oneBit && contrastTone) {
+    ctx.contrast = makeUniqueNoThrow<ContrastDitherer>(outWidth);
+    if (!ctx.contrast || !ctx.contrast->ok()) {
+      LOG_ERR("JPG", "OOM: ContrastDitherer");
+      return false;
+    }
+  } else if (oneBit) {
     ctx.atkinson1BitDitherer = makeUniqueNoThrow<Atkinson1BitDitherer>(outWidth);
     if (!ctx.atkinson1BitDitherer) {
       LOG_ERR("JPG", "OOM: Atkinson1BitDitherer");
@@ -732,6 +747,13 @@ bool JpegToBmpConverter::jpegFileToPanelBmpStream(HalFile& jpegFile, Print& bmpO
                                                   const uint8_t panelLevels[4]) {
   if (targetWidth <= 0 || targetHeight <= 0 || !panelLevels) return false;
   return jpegFileToBmpStreamInternal(jpegFile, bmpOut, targetWidth, targetHeight, false, crop, panelLevels);
+}
+
+bool JpegToBmpConverter::jpegFileToContrastBmpStream(HalFile& jpegFile, Print& bmpOut, const int targetWidth,
+                                                     const int targetHeight, const bool crop) {
+  if (targetWidth <= 0 || targetHeight <= 0) return false;
+  return jpegFileToBmpStreamInternal(jpegFile, bmpOut, targetWidth, targetHeight, true, crop, nullptr,
+                                     /*contrastTone=*/true);
 }
 
 // Convert with custom target size (for thumbnails, 2-bit)
