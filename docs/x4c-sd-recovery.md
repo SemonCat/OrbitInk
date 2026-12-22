@@ -151,6 +151,7 @@ fail closed（逐一列舉執行中分割區有無 × 更新槽有無 × 每種�
 先確認裝置**未鎖定 USB**、已做完整 flash 備份、**電量充足**，並保留 USB Serial/JTAG 紀錄（115200）。順序由低風險到高風險：
 
 1. 一般開機（不按鍵）、電源喚醒、Safe Home（返回 + 電源）、插 USB 開機：行為與之前相同，開機時間無明顯增加。
+   Safe Home 的返回鍵要從按電源鍵起就按住（見 `docs/x4c-zh-tw-custom.md` 的電源鍵喚醒按鍵判斷）。
 2. 誤觸：深度睡眠中只按住「下」再輕按電源 → 回到睡眠或正常開機，不進入復原；按住「下」不到 1 秒 → 正常開機。
 3. 電源 + 下 喚醒 → 紀錄 `X4C recovery: slot=… next=… state=… read=… plan=… card=…`，記下 `state` 與 `read`。
    `plan=0`/`1` 應顯示安裝或無回滾警告畫面，`plan=3` 應顯示「Cannot install safely」。按住期間按其他鍵無反應。

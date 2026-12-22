@@ -9,8 +9,16 @@
 #include <regex>
 #include <set>
 #include <string>
+#include <vector>
 
+#include "util/WakeChordSettle.h"
 #include "util/X4cRecoveryPolicy.h"
+
+// 1 when freeink-sdk-x4c is initialized, 0 for an X3-only checkout (see CMakeLists.txt). Required, so
+// a build that forgets it cannot silently drop the SDK check.
+#ifndef X4C_SDK_INITIALIZED
+#error "X4C_SDK_INITIALIZED must be defined to 0 or 1 by test/x4c_recovery/CMakeLists.txt"
+#endif
 
 namespace {
 
@@ -714,5 +722,398 @@ TEST(X4cRecoveryWiring, OnlyTheCompletedNormalBootConfirmsAnImage) {
             std::string::npos)
       << "Arduino's initArduino() must not confirm the image before setup()";
 }
+
+// --- power-button wake: the boot-key settle (src/util/WakeChordSettle.h) -------------------------
+//
+// A deterministic millis() clock drives the production wake_chord::settleEarly() against a model of
+// the pinned SDK's DigitalButtons debounce (InputManager::update() / applyStateChange(); the model
+// is anchored to that source below). "Legacy" is the fixed 500 ms loop the X3 still runs and the
+// X4C falls back to; "candidate" is main.cpp's X4C path. Only the settle's own milliseconds are
+// compared -- nothing here measures a device.
+
+constexpr uint8_t KEY_BACK = 1u << 0;     // HalGPIO::BTN_BACK
+constexpr uint8_t KEY_CONFIRM = 1u << 1;  // HalGPIO::BTN_CONFIRM
+constexpr uint8_t KEY_LEFT = 1u << 2;     // HalGPIO::BTN_LEFT
+constexpr uint8_t KEY_POWER = 1u << 6;    // HalGPIO::BTN_POWER
+constexpr uint32_t SDK_DEBOUNCE_MS = 5;   // InputManager::DEBOUNCE_DELAY
+
+struct SdkButtons {
+  uint8_t currentState = 0;
+  uint8_t lastState = 0;
+  uint8_t pressedEvents = 0;
+  uint8_t releasedEvents = 0;
+  uint32_t lastDebounceTime = 0;
+
+  void update(const uint32_t now, const uint8_t raw) {
+    pressedEvents = 0;
+    releasedEvents = 0;
+    if (raw != lastState) {
+      lastDebounceTime = now;
+      lastState = raw;
+    }
+    if (static_cast<uint32_t>(now - lastDebounceTime) > SDK_DEBOUNCE_MS && raw != currentState) {
+      pressedEvents = static_cast<uint8_t>(raw & ~currentState);
+      releasedEvents = static_cast<uint8_t>(currentState & ~raw);
+      currentState = raw;
+      lastState = raw;
+    }
+  }
+  bool debouncePending() const { return lastState != currentState; }
+};
+
+// One power-button wake, from the top of the settle. The cache is whatever the early X4C recovery
+// check (or verifyPowerButtonWakeup()) left; a short-press-allowed wake refreshes nothing since.
+struct WakeBoot {
+  uint32_t t = 0;                // millis()
+  SdkButtons sdk;
+  uint8_t (*raw)(uint32_t sinceStart) = nullptr;
+  uint32_t start = 0;
+  uint8_t mappedBackKey = KEY_BACK;  // the physical key the user's logical Back is mapped to
+  uint32_t refreshCost = 0;          // one gpio.update() (the X4C also reads the CW2017 over I2C)
+  uint32_t delayShortBy = 0;         // delay() may return up to one FreeRTOS tick early
+  std::vector<uint32_t> samples;     // the millis() each SDK update() saw
+
+  uint32_t now() const { return t; }
+  void refresh() {
+    samples.push_back(t);
+    sdk.update(t, raw(t - start));
+    t += refreshCost;
+  }
+  void wait(const uint32_t ms) { t += ms > delayShortBy ? ms - delayShortBy : 1; }
+  wake_chord::Keys keys() const {
+    wake_chord::Keys k;
+    k.physicalBack = sdk.currentState & KEY_BACK;
+    k.mappedBack = sdk.currentState & mappedBackKey;
+    k.debouncePending = sdk.debouncePending();
+    return k;
+  }
+};
+
+struct WakeOutcome {
+  uint32_t chordWaitMs = 0;
+  bool settledEarly = false;
+  bool safeHome = false;    // main.cpp: gpio.isPressed(HalGPIO::BTN_BACK)
+  bool mappedBack = false;  // main.cpp: mappedInputManager.isPressed(Back) -> Home
+  bool pending = false;
+  uint8_t laterEdges = 0;   // edges the next gpio.update() (waitForPowerRelease()) would emit
+};
+
+WakeOutcome finish(WakeBoot& b, const bool settledEarly) {
+  WakeOutcome o;
+  o.chordWaitMs = b.t - b.start;
+  o.settledEarly = settledEarly;
+  o.safeHome = b.sdk.currentState & KEY_BACK;
+  o.mappedBack = b.sdk.currentState & b.mappedBackKey;
+  o.pending = b.sdk.debouncePending();
+  SdkButtons later = b.sdk;
+  const uint32_t at = b.t + 200;  // setup() work before waitForPowerRelease()
+  later.update(at, b.raw(at - b.start));
+  o.laterEdges = later.pressedEvents | later.releasedEvents;
+  return o;
+}
+
+// main.cpp before this change (and the X3 build after it): `while (millis() - settleStart < 500)`.
+WakeOutcome legacySettle(WakeBoot b) {
+  b.start = b.t;
+  while (b.t - b.start < wake_chord::FULL_SETTLE_MS) {
+    b.refresh();
+    b.wait(wake_chord::POLL_MS);
+  }
+  return finish(b, false);
+}
+
+// main.cpp's X4C path (WakeSettle.MainCppRunsExactlyThisSettle pins the source to it).
+WakeOutcome candidateSettle(WakeBoot b, std::vector<uint32_t>* samples = nullptr) {
+  b.start = b.t;
+  const bool settledEarly = wake_chord::settleEarly(b);
+  while (!settledEarly && b.t - b.start < wake_chord::FULL_SETTLE_MS) {
+    b.refresh();
+    b.wait(wake_chord::POLL_MS);
+  }
+  if (samples) *samples = b.samples;
+  return finish(b, settledEarly);
+}
+
+// Five runs: different millis() origins (one wraps mid-settle), update costs and early delays.
+struct WakeRun {
+  uint32_t t0;
+  uint32_t refreshCost;
+  uint32_t delayShortBy;
+};
+constexpr WakeRun WAKE_RUNS[] = {{0, 0, 0}, {7, 1, 1}, {1234, 2, 0}, {60000, 1, 1}, {0xFFFFFFF0u, 3, 1}};
+
+WakeBoot wakeBoot(const WakeRun& run, uint8_t (*raw)(uint32_t), const uint8_t cached) {
+  WakeBoot b;
+  b.t = run.t0;
+  b.raw = raw;
+  b.refreshCost = run.refreshCost;
+  b.delayShortBy = run.delayShortBy;
+  b.sdk.currentState = cached;
+  b.sdk.lastState = cached;
+  b.sdk.lastDebounceTime = run.t0 - 300;  // committed during the early recovery check
+  return b;
+}
+
+uint8_t nothingHeld(uint32_t) { return 0; }
+uint8_t powerStillHeld(uint32_t) { return KEY_POWER; }
+uint8_t backHeldFromTheStart(uint32_t) { return KEY_BACK | KEY_POWER; }
+uint8_t leftHeldFromTheStart(uint32_t) { return KEY_LEFT | KEY_POWER; }
+uint8_t backBetweenTheRefreshes(const uint32_t ms) { return ms >= 5 ? KEY_BACK : 0; }
+uint8_t backPressedLate(const uint32_t ms) { return ms >= 40 ? KEY_BACK : 0; }
+// Any key going down just as the second refresh samples (it lands 10-13 ms in on every run) and
+// released before the old half second ends.
+uint8_t confirmInFlight(const uint32_t ms) { return ms >= 9 && ms < 40 ? KEY_CONFIRM : 0; }
+
+void expectSameBoot(const WakeOutcome& legacy, const WakeOutcome& candidate, const int run) {
+  EXPECT_EQ(candidate.safeHome, legacy.safeHome) << "run " << run;
+  EXPECT_EQ(candidate.mappedBack, legacy.mappedBack) << "run " << run;
+  EXPECT_FALSE(candidate.pending) << "run " << run;
+  EXPECT_FALSE(legacy.pending) << "run " << run;
+  EXPECT_EQ(candidate.laterEdges, 0u) << "no boot-time edge reaches the first loop(), run " << run;
+  EXPECT_EQ(legacy.laterEdges, 0u) << "run " << run;
+}
+
+TEST(WakeSettle, OrdinaryX4cWakeDecidesAfterTwoRefreshesNotHalfASecond) {
+  // Short press allowed: POWER was committed as held by the early recovery check and is now up
+  // (stale cache), or the long-press wake still holds it. No Back anywhere.
+  for (const auto raw : {nothingHeld, powerStillHeld}) {
+    int i = 0;
+    for (const WakeRun& run : WAKE_RUNS) {
+      const auto legacy = legacySettle(wakeBoot(run, raw, KEY_POWER));
+      const auto candidate = candidateSettle(wakeBoot(run, raw, KEY_POWER));
+      expectSameBoot(legacy, candidate, i);
+      EXPECT_FALSE(candidate.safeHome);
+      EXPECT_FALSE(candidate.mappedBack);
+      EXPECT_TRUE(candidate.settledEarly) << "run " << i;
+      EXPECT_GE(legacy.chordWaitMs, wake_chord::FULL_SETTLE_MS) << "run " << i;
+      EXPECT_GE(candidate.chordWaitMs, wake_chord::REFRESH_GAP_MS) << "run " << i;
+      EXPECT_LE(candidate.chordWaitMs, wake_chord::REFRESH_GAP_MS + 2 * run.refreshCost) << "run " << i;
+      ++i;
+    }
+  }
+}
+
+TEST(WakeSettle, HeldPhysicalBackKeepsTheFullSettleAndStillReachesSafeHome) {
+  int i = 0;
+  for (const WakeRun& run : WAKE_RUNS) {
+    for (const uint8_t cached : {static_cast<uint8_t>(KEY_BACK | KEY_POWER), KEY_POWER}) {  // fresh / stale
+      // Logical Back on the physical key (default) or remapped elsewhere: either way BACK decides.
+      for (const uint8_t mapped : {KEY_BACK, KEY_LEFT}) {
+        WakeBoot boot = wakeBoot(run, backHeldFromTheStart, cached);
+        boot.mappedBackKey = mapped;
+        const auto legacy = legacySettle(boot);
+        const auto candidate = candidateSettle(boot);
+        expectSameBoot(legacy, candidate, i);
+        EXPECT_TRUE(candidate.safeHome) << "run " << i;
+        EXPECT_FALSE(candidate.settledEarly) << "run " << i << " mapped " << int(mapped);
+        EXPECT_GE(candidate.chordWaitMs, wake_chord::FULL_SETTLE_MS) << "counted from the first sample";
+        EXPECT_LE(candidate.chordWaitMs, legacy.chordWaitMs + wake_chord::POLL_MS + run.refreshCost) << "run " << i;
+      }
+    }
+    ++i;
+  }
+}
+
+TEST(WakeSettle, MappedBackKeepsTheFullSettleButIsNeverPromotedToSafeHome) {
+  int i = 0;
+  for (const WakeRun& run : WAKE_RUNS) {
+    WakeBoot boot = wakeBoot(run, leftHeldFromTheStart, KEY_LEFT | KEY_POWER);
+    boot.mappedBackKey = KEY_LEFT;  // logical Back remapped to the front Left key
+    const auto legacy = legacySettle(boot);
+    const auto candidate = candidateSettle(boot);
+    expectSameBoot(legacy, candidate, i);
+    EXPECT_FALSE(candidate.settledEarly);
+    EXPECT_TRUE(candidate.mappedBack) << "a reader wake still lands on Home";
+    EXPECT_FALSE(candidate.safeHome) << "Safe Home is the physical BACK only";
+    EXPECT_GE(candidate.chordWaitMs, wake_chord::FULL_SETTLE_MS);
+    ++i;
+  }
+}
+
+TEST(WakeSettle, APendingDebounceKeepsTheFullSettle) {
+  int i = 0;
+  for (const WakeRun& run : WAKE_RUNS) {
+    // BACK first seen by the second refresh: not committed yet, so the X4C waits it out.
+    const auto legacy = legacySettle(wakeBoot(run, backBetweenTheRefreshes, KEY_POWER));
+    const auto candidate = candidateSettle(wakeBoot(run, backBetweenTheRefreshes, KEY_POWER));
+    expectSameBoot(legacy, candidate, i);
+    EXPECT_FALSE(candidate.settledEarly);
+    EXPECT_TRUE(candidate.safeHome);
+    // Any other key still in flight at the second refresh: its edges are absorbed in the settle,
+    // as before, instead of surfacing in the first loop().
+    const auto otherLegacy = legacySettle(wakeBoot(run, confirmInFlight, 0));
+    const auto other = candidateSettle(wakeBoot(run, confirmInFlight, 0));
+    expectSameBoot(otherLegacy, other, i);
+    EXPECT_FALSE(other.settledEarly) << "run " << i;
+    EXPECT_GE(other.chordWaitMs, wake_chord::FULL_SETTLE_MS);
+    ++i;
+  }
+}
+
+TEST(WakeSettle, BackMustBeHeldFromThePowerPressNotPressedLate) {
+  // The documented behaviour change: a Back pressed after the two refreshes is not seen on the
+  // X4C (the old half second would have caught it). It is not lost as a stray edge either: it
+  // commits later as an ordinary, real press.
+  for (const WakeRun& run : WAKE_RUNS) {
+    const auto legacy = legacySettle(wakeBoot(run, backPressedLate, KEY_POWER));
+    const auto candidate = candidateSettle(wakeBoot(run, backPressedLate, KEY_POWER));
+    EXPECT_TRUE(legacy.safeHome);
+    EXPECT_TRUE(candidate.settledEarly);
+    EXPECT_FALSE(candidate.safeHome);
+    EXPECT_FALSE(candidate.mappedBack);
+  }
+}
+
+// BACK contact bounce and release around the two refreshes (the second one lands 10-13 ms in on
+// every run). The cache starts as the early recovery check left it.
+uint8_t backBouncesThenHeld(const uint32_t ms) { return ms < 8 && ms % 2 == 0 ? KEY_POWER : KEY_BACK | KEY_POWER; }
+uint8_t backReleasedBeforeTheSettle(uint32_t) { return KEY_POWER; }
+uint8_t backReleaseBouncesAcrossTheRefreshes(const uint32_t ms) {
+  return ms < 12 && ms % 2 == 1 ? KEY_BACK | KEY_POWER : KEY_POWER;
+}
+
+TEST(WakeSettle, BackBounceAndReleaseEndAsTheLegacySettleDoes) {
+  int i = 0;
+  for (const WakeRun& run : WAKE_RUNS) {
+    // A bouncing press that ends held: never decided early, Safe Home as before.
+    const auto pressLegacy = legacySettle(wakeBoot(run, backBouncesThenHeld, KEY_POWER));
+    const auto press = candidateSettle(wakeBoot(run, backBouncesThenHeld, KEY_POWER));
+    expectSameBoot(pressLegacy, press, i);
+    EXPECT_TRUE(press.safeHome) << "run " << i;
+    EXPECT_FALSE(press.settledEarly) << "run " << i;
+    EXPECT_GE(press.chordWaitMs, wake_chord::FULL_SETTLE_MS);
+
+    // BACK cached as held but already up (stale cache): the release commits by the second refresh,
+    // so no Safe Home and no full wait.
+    const auto staleLegacy = legacySettle(wakeBoot(run, backReleasedBeforeTheSettle, KEY_BACK | KEY_POWER));
+    const auto stale = candidateSettle(wakeBoot(run, backReleasedBeforeTheSettle, KEY_BACK | KEY_POWER));
+    expectSameBoot(staleLegacy, stale, i);
+    EXPECT_FALSE(stale.safeHome) << "run " << i;
+    EXPECT_FALSE(stale.mappedBack) << "run " << i;
+    EXPECT_TRUE(stale.settledEarly) << "run " << i;
+    EXPECT_LE(stale.chordWaitMs, wake_chord::REFRESH_GAP_MS + 2 * run.refreshCost) << "run " << i;
+
+    // A release still bouncing as the refreshes sample it: whichever path is taken, it ends released
+    // with nothing pending and no edge left for the first loop().
+    const auto bounceLegacy =
+        legacySettle(wakeBoot(run, backReleaseBouncesAcrossTheRefreshes, KEY_BACK | KEY_POWER));
+    const auto bounce = candidateSettle(wakeBoot(run, backReleaseBouncesAcrossTheRefreshes, KEY_BACK | KEY_POWER));
+    expectSameBoot(bounceLegacy, bounce, i);
+    EXPECT_FALSE(bounce.safeHome) << "run " << i;
+    ++i;
+  }
+}
+
+TEST(WakeSettle, TheTwoRefreshesAreAtLeastTheGapApartAndCommitASteadyKey) {
+  static_assert(wake_chord::REFRESH_GAP_MS > SDK_DEBOUNCE_MS, "the second refresh must be able to commit");
+  for (const WakeRun& run : WAKE_RUNS) {
+    for (uint32_t cost : {0u, 1u, 4u, 9u, 25u}) {  // however long the first update() takes
+      WakeRun slow = run;
+      slow.refreshCost = cost;
+      std::vector<uint32_t> samples;
+      const auto o = candidateSettle(wakeBoot(slow, nothingHeld, KEY_POWER), &samples);
+      ASSERT_EQ(samples.size(), 2u);
+      EXPECT_GE(static_cast<uint32_t>(samples[1] - samples[0]), wake_chord::REFRESH_GAP_MS) << cost;
+      EXPECT_TRUE(o.settledEarly) << "the stale POWER release committed by the second refresh";
+    }
+  }
+  wake_chord::Keys k;
+  EXPECT_TRUE(wake_chord::decidesEarly(k));
+  k.physicalBack = true;
+  EXPECT_FALSE(wake_chord::decidesEarly(k));
+  k = {};
+  k.mappedBack = true;
+  EXPECT_FALSE(wake_chord::decidesEarly(k));
+  k = {};
+  k.debouncePending = true;
+  EXPECT_FALSE(wake_chord::decidesEarly(k));
+  EXPECT_EQ(wake_chord::FULL_SETTLE_MS, 500u);
+  EXPECT_EQ(wake_chord::POLL_MS, 10u);
+}
+
+TEST(WakeSettle, MainCppRunsExactlyThisSettleOnlyOnTheX4c) {
+  const auto s = setupBody();
+  const auto wake = braced(s.text, s.text.find("if (wakeupReason == HalGPIO::WakeupReason::PowerButton) {"));
+  ASSERT_FALSE(wake.empty());
+  const auto start = wake.find("const unsigned long settleStart = millis();");
+  const auto early = wake.find("const bool settledEarly = device_target::X4C && wake_chord::settleEarly(chordGpio);");
+  const auto loop = wake.find(
+      "while (!settledEarly && millis() - settleStart < 500) {\n      gpio.update();\n      delay(10);\n    }");
+  const auto up = wake.find("if (!device_target::X4C && gpio.isPressed(HalGPIO::BTN_UP)) {");
+  const auto back = wake.find("} else if (gpio.isPressed(HalGPIO::BTN_BACK)) {\n      safeHomeMode = true;");
+  const auto mark = wake.find("PERF_MARK(\"boot.chord\", settledEarly);");
+  for (const auto at : {start, early, loop, up, back, mark}) ASSERT_NE(at, std::string::npos);
+  EXPECT_LT(start, early) << "the full settle is counted from before the first sample";
+  EXPECT_LT(early, loop);
+  EXPECT_LT(loop, up);
+  EXPECT_LT(up, back);
+  EXPECT_LT(back, mark);
+  // The X3 still runs the legacy loop untouched (device_target::X4C is a compile-time false), and
+  // Safe Home is decided from the physical key alone: no mapped read in this block.
+  EXPECT_EQ(count(wake, "safeHomeMode = true;"), 1u);
+  EXPECT_EQ(count(wake, "recoveryFirmwareMode = true;"), 1u);
+  EXPECT_EQ(wake.find("mappedInputManager"), std::string::npos);
+  EXPECT_EQ(count(s.text, "settleEarly("), 1u);
+
+  // The adapter reads the same keys the boot decides with, through the real HAL calls.
+  const auto main = source("/src/main.cpp");
+  const auto adapter = braced(main, main.find("struct WakeChordGpio {"));
+  for (const char* need : {"return millis();", "gpio.update();", "delay(ms);",
+                           "k.physicalBack = gpio.isPressed(HalGPIO::BTN_BACK);",
+                           "k.mappedBack = mappedInputManager.isPressed(MappedInputManager::Button::Back);",
+                           "k.debouncePending = gpio.isDebouncePending();"}) {
+    EXPECT_NE(adapter.find(need), std::string::npos) << need;
+  }
+  EXPECT_NE(s.text.find("!mappedInputManager.isPressed(MappedInputManager::Button::Back);"), std::string::npos)
+      << "the held logical Back the fast path protects";
+
+  // No edge is read between the decision and waitForPowerRelease(), whose own update() clears them.
+  const auto chord = s.text.find("PERF_MARK(\"boot.chord\"");
+  const auto release = s.text.find("waitForPowerRelease();", chord);
+  ASSERT_NE(release, std::string::npos);
+  const auto between = s.text.substr(chord, release - chord);
+  for (const char* edge : {"wasPressed", "wasReleased", "wasAnyPressed", "wasAnyReleased", "getHeldTime"}) {
+    EXPECT_EQ(between.find(edge), std::string::npos) << edge;
+  }
+  const auto wait = braced(main, main.find("void waitForPowerRelease() {"));
+  EXPECT_EQ(wait.find("gpio.update();"), wait.find_first_not_of("{ \n"));
+  // The pending flag is the HAL's own (checked here with or without the X4C SDK checked out).
+  EXPECT_NE(source("/lib/hal/HalGPIO.cpp")
+                .find("bool HalGPIO::isDebouncePending() const { return inputMgr.isDebouncePending(); }"),
+            std::string::npos);
+}
+
+// Registered only with an initialized freeink-sdk-x4c (X4C_SDK_INITIALIZED, see CMakeLists.txt). An
+// initialized SDK missing or changing any of these files fails here rather than being skipped.
+#if X4C_SDK_INITIALIZED
+TEST(WakeSettle, DebounceModelMatchesThePinnedSdk) {
+  const auto header = source("/freeink-sdk-x4c/libs/hardware/InputManager/include/InputManager.h");
+  const auto impl = source("/freeink-sdk-x4c/libs/hardware/InputManager/src/InputManager.cpp");
+  ASSERT_FALSE(header.empty());
+  ASSERT_FALSE(impl.empty());
+  EXPECT_NE(header.find("static constexpr unsigned long DEBOUNCE_DELAY = 5;"), std::string::npos);
+  EXPECT_NE(header.find("bool isDebouncePending() const { return lastState != currentState; }"), std::string::npos);
+  const auto update = braced(impl, impl.find("void InputManager::update() {"));
+  for (const char* need :
+       {"if (state != lastState) {\n    lastDebounceTime = currentTime;\n    lastState = state;\n  }",
+        "if ((currentTime - lastDebounceTime) > DEBOUNCE_DELAY) {\n    if (state != currentState) {\n"
+        "      applyStateChange(state, currentTime);"}) {
+    EXPECT_NE(update.find(need), std::string::npos) << need;
+  }
+  const auto apply = braced(impl, impl.find("void InputManager::applyStateChange("));
+  for (const char* need : {"pressedEvents = state & ~currentState;", "releasedEvents = currentState & ~state;",
+                           "currentState = state;", "lastState = state;"}) {
+    EXPECT_NE(apply.find(need), std::string::npos) << need;
+  }
+  // The X4C takes that plain debounced path (none of the hold-style early returns).
+  const auto board = source("/freeink-sdk-x4c/libs/hardware/BoardConfig/include/BoardConfig.h");
+  EXPECT_NE(board.find("constexpr BoardProfile XTEINK_X4_CLASSIC = {\n    Board::XteinkX4Classic,\n"
+                       "    \"xteink_x4_classic\",\n    InputStyle::DigitalButtons,"),
+            std::string::npos);
+  EXPECT_NE(source("/lib/hal/HalGPIO.cpp")
+                .find("bool HalGPIO::isDebouncePending() const { return inputMgr.isDebouncePending(); }"),
+            std::string::npos);
+}
+#endif  // X4C_SDK_INITIALIZED
 
 }  // namespace

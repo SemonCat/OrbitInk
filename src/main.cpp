@@ -66,6 +66,7 @@
 #include "util/ReadingResumeSync.h"
 #include "util/ScreenshotUtil.h"
 #include "util/DeviceTarget.h"
+#include "util/WakeChordSettle.h"
 #include "BlePageTurnerHost.h"
 
 GfxRenderer renderer(display);
@@ -717,6 +718,22 @@ static void synchronizeProgressHeadlessly() {
   powerManager.startDeepSleep(gpio, nextSyncDelayMicros);
 }
 
+namespace {
+// wake_chord::settleEarly()'s view of the real buttons: the same reads setup() decides with.
+struct WakeChordGpio {
+  uint32_t now() const { return millis(); }
+  void refresh() const { gpio.update(); }
+  void wait(const uint32_t ms) const { delay(ms); }
+  wake_chord::Keys keys() const {
+    wake_chord::Keys k;
+    k.physicalBack = gpio.isPressed(HalGPIO::BTN_BACK);
+    k.mappedBack = mappedInputManager.isPressed(MappedInputManager::Button::Back);
+    k.debouncePending = gpio.isDebouncePending();
+    return k;
+  }
+};
+}  // namespace
+
 void setup() {
   // Must run before anything else that could hang or panic -- see
   // HalSystem::recordBootIdentity()/isRebootFromPanic().
@@ -887,8 +904,14 @@ void setup() {
     // Refresh the cached button state a few times — isPressed() needs ~half a second to settle
     // after boot per the HalGPIO contract. Use a millis-based deadline so we always wait the full
     // settle window even if the loop body takes longer than expected on slow boots.
+    // X4C: two refreshes >= 10 ms apart commit any steady key past the SDK's 5 ms debounce, so a
+    // wake with no Back (physical or mapped) held and no debounce pending decides right away. Held
+    // Back or a pending debounce keeps the full window below, still counted from the first sample.
+    // Back therefore has to be held from the POWER press: one pressed after this point is not seen.
     const unsigned long settleStart = millis();
-    while (millis() - settleStart < 500) {
+    WakeChordGpio chordGpio;
+    const bool settledEarly = device_target::X4C && wake_chord::settleEarly(chordGpio);
+    while (!settledEarly && millis() - settleStart < 500) {
       gpio.update();
       delay(10);
     }
@@ -901,7 +924,7 @@ void setup() {
       safeHomeMode = true;
       LOG_INF("MAIN", "Safe Home mode (BACK + POWER held at boot)");
     }
-    PERF_MARK("boot.chord");
+    PERF_MARK("boot.chord", settledEarly);
   }
 
   // First serial output only here to avoid timing inconsistencies for power button press duration verification
