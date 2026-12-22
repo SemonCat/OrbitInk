@@ -223,6 +223,7 @@ ctest --test-dir /tmp/orbitink-host --output-on-failure
 
 - [內嵌字型](docs/zh-tw-embedded-font.md)（英文）
 - [X4C 早期 SD 復原模式](docs/x4c-sd-recovery.md)
+- [X3 睡眠封面與電源鍵喚醒](docs/x3-sleep-wake.md)
 - [CrossPoint 2.1 介面改進](docs/crosspoint-2.1-ux.md)（英文）
 - [OrbitInk 更新頻道與 CI](docs/contributing/orbitink-channels.md)（英文）
 

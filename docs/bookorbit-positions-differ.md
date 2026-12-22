@@ -9,9 +9,12 @@ Settings > System > BookOrbit Sync has two rows, saved on the device
 | BookOrbit further behind | Jump / Ask each time / Stay here | Stay here |
 
 A settings file without these keys, or with an invalid value, reads as the defaults.
-zh-TW labels: BookOrbit 進度較前 / BookOrbit 進度較後; 跳轉 / 每次詢問 / 留在這裡. The list shows the
+zh-TW labels: 雲端讀得更遠時 / 雲端進度落後時; 跳轉 / 每次詢問 / 留在這裡. The list shows the
 short "Jump" (跳轉) so it fits the value column; the question on screen offers "Jump to BookOrbit"
-(跳到 BookOrbit 的位置).
+(跳到 BookOrbit 的位置). Both rows are about the place in the book, never the time: they apply only to
+a BookOrbit event that is already newer than this device's (雲端較新紀錄讀得更遠 / 雲端較新紀錄進度落後).
+Earlier builds labelled the rows BookOrbit 進度較前 / 較後, which reads as "earlier / later", so a reader
+could have set Stay for the case that should follow BookOrbit.
 
 ## When a setting is used
 
@@ -46,7 +49,7 @@ The 3.11.0 wire format is unchanged: no new request, field or endpoint.
   syncs neither stage it again nor push the older local event over it. The book's sync state
   shows "needs attention".
 - **Ask each time**: nothing changes until the reader answers. When the book is on screen the
-  reader shows "BookOrbit is further ahead/behind" with both places (percentage, with as many
+  reader shows "BookOrbit's newer place is further ahead/behind" with both places (percentage, with as many
   decimals as it takes to tell them apart in a long book, and chapter); Up/Down (or Left/Right)
   moves, Confirm chooses, "Stay here" is preselected. The question closes only once the button
   is released, so the answering press never opens the reader menu or closes the book.
@@ -63,9 +66,27 @@ The 3.11.0 wire format is unchanged: no new request, field or endpoint.
 |---|---|---|---|
 | Opening a book (foreground, before the reader) | applied | kept | asked in the reader |
 | Close, sleep, timer wake, boot resume | applied | kept | held, no UI; asked at the next open |
-| Manual "Sync now" | applied | "Kept your place" + direction | asked on the sync screen |
+| Manual "Sync now" | applied | asked on the sync screen (see below) | asked on the sync screen |
 
 No prompt is ever shown on close, sleep or timer wakes.
+
+### Stay on a manual "Sync now"
+
+The reader opened the sync screen to sync, so a Stay setting is put to them as the same question
+instead of being kept without a word. It adds one line, "Set to Stay here; you can jump this time"
+(設定是留在這裡，這次可選跳轉). "Stay here" is preselected.
+
+- Jump to BookOrbit: applied through the same staged handoff, validation and account checks as
+  any apply (after laying out its chapter when needed). The setting is not changed.
+- Stay here: kept, as the setting would have kept it ("Kept your place" with the direction, plus
+  "Set this case to Jump to follow it" / 此情況設為「跳轉」即可自動跟上 while that direction is Stay).
+- Back: nothing changes. The screen says "Position not changed / Kept by your setting; it will not
+  jump by itself" (位置未變更 / 依設定留在這裡，不會自動跳轉) and the next automatic sync keeps the place.
+
+Opening the book, close, sleep, timer and boot resume syncs still keep under Stay: nothing ever jumps
+past Stay by itself, and no setting is rewritten or upload forced. This also covers settings that
+were reversed under the old labels: the reader sees the newer place on the next manual sync and can
+jump to it, then change the row to Jump to follow BookOrbit automatically.
 
 Manual "Sync now" reports what actually happened on this device:
 
@@ -89,7 +110,8 @@ A kept record names one BookOrbit event and the local event it was compared with
 - Kept by **answering Stay**: close, sleep and timer syncs leave it alone while the setting is
   still Ask; the next open of the book asks again if BookOrbit still differs. Set to Jump, the
   next sync or open jumps; set to Stay, it is kept.
-- **Manual sync** ignores kept records and decides from the settings again.
+- **Manual sync** ignores kept records and decides from the settings again, asking where the
+  setting says Stay.
 - A newer BookOrbit event is decided afresh. A page turned on this device is a newer local event:
   it is pushed normally (and wins over any question still waiting).
 
