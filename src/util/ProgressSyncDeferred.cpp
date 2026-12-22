@@ -472,6 +472,11 @@ bool applyForBookImpl(const std::string& path, GfxRenderer& renderer) {
   bool hasLocal = EpubReaderUtils::loadProgress(epub->getCachePath(), localSpine, localPage, localPages,
                                                 localTimestamp, localLegacy, localOwner);
   const bool hadLocalRecord = hasLocal;
+  // readerSpine()'s test of the same record: chapter and page only. A page count that does not fit
+  // (page 3 of 0, page 3 of 3) is unusable here but still a local place there, where the settings
+  // decide at open; such a stop is not reported as WillApply below.
+  const bool readerSeesLocal =
+      hasLocal && localSpine >= 0 && localSpine < epub->getSpineItemsCount() && localPage >= 0;
   hasLocal = hasLocal && localSpine >= 0 && localSpine < epub->getSpineItemsCount() && localPage >= 0 &&
              ((localPages > 0 && localPage < localPages) || (localPages == 0 && localPage == 0));
   if (hasLocal && localTimestamp == 0 && !localLegacy) {
@@ -529,9 +534,12 @@ bool applyForBookImpl(const std::string& path, GfxRenderer& renderer) {
     Section section(epub, target, renderer);
     if (!renderSpec || !section.loadSectionFile(*renderSpec) || section.isPartial()) {
       // Reached only past settle(): another chapter was decided as Apply here; the same chapter
-      // (Unknown) waits for the page. Without the policy the record is simply applied at open.
-      lastPending = !positionPolicy || chapterDirection != Direction::Unknown ? PendingLayout::WillApply
-                                                                               : PendingLayout::Undecided;
+      // (Unknown) waits for the page. Without the policy the record is simply applied at open,
+      // unless only this function found the local place unusable (readerSeesLocal): the open may still
+      // decide by the settings then, so it is reported as undecided (a web reset is applied anyway).
+      const bool decided = positionPolicy ? chapterDirection != Direction::Unknown
+                                          : hasLocal || !readerSeesLocal || deferred.bookOrbitReset;
+      lastPending = decided ? PendingLayout::WillApply : PendingLayout::Undecided;
       return false;
     }
   }

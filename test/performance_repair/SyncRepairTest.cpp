@@ -1982,6 +1982,64 @@ TEST_F(PositionsDiffer, APendingJumpAnswerIsDroppedWhenANewerRecordReplacesIt) {
   EXPECT_TRUE(APP_STATE.deferredProgress.userChoseJump);
 }
 
+// Review (fourth): a local record whose page count does not fit (a footnote flush can save page 3 of
+// 0; also page 3 of 3) is unusable to applyForBook() but still a local place to readerSpine(), which
+// keeps a newer BookOrbit place in an earlier chapter under the default Behind = Stay. The manual
+// screen must not say "applied at open" then: Undecided, the settings-based line. Nothing else moves.
+TEST_F(PositionsDiffer, AnUnusablePageCountIsNotReportedAsAppliedAtOpen) {
+  struct Local {
+    int page, pages;
+  };
+  for (const Local local : {Local{3, 0}, Local{3, 3}}) {
+    SetUp();  // defaults: ahead Jump, behind Stay
+    localAt(1, local.page, local.pages, 1800000000 - 600);
+    auto behind = chapterStart(0);
+    behind.xpath = "/body/DocFragment[1]/body/p[4]/text().0";  // an earlier chapter, interior anchor
+    ASSERT_TRUE(ProgressSyncDeferred::stage(behind));
+    Epub::partialLayout = true;
+    {
+      const ProgressSyncDeferred::ManualSyncChoice manual;
+      EXPECT_FALSE(ProgressSyncDeferred::applyForBook("/book.epub", renderer)) << local.page << "/" << local.pages;
+    }
+    Epub::partialLayout = false;
+    EXPECT_EQ(ProgressSyncDeferred::lastPendingLayout(), ProgressSyncDeferred::PendingLayout::Undecided)
+        << local.page << "/" << local.pages;
+    EXPECT_TRUE(APP_STATE.deferredProgress.valid()) << "still staged, as before";
+    EXPECT_EQ(EpubReaderUtils::saves, 0);
+    // What the open then does is unchanged: readerSpine() sees the local place and keeps (Stay).
+    auto book = std::make_shared<Epub>("/book.epub", "/cache");
+    EXPECT_FALSE(ProgressSyncDeferred::readerSpine(book).has_value()) << local.page << "/" << local.pages;
+    EXPECT_FALSE(APP_STATE.deferredProgress.valid()) << "kept at open";
+    EXPECT_EQ(EpubReaderUtils::saves, 0);
+  }
+
+  // Unchanged: a genuinely absent local place and a web reset are still applied at open.
+  SetUp();
+  auto none = chapterStart(1);
+  none.xpath = "/body/DocFragment[2]/body/p[4]/text().0";
+  ASSERT_TRUE(ProgressSyncDeferred::stage(none));
+  Epub::partialLayout = true;
+  EXPECT_FALSE(ProgressSyncDeferred::applyForBook("/book.epub", renderer));
+  EXPECT_EQ(ProgressSyncDeferred::lastPendingLayout(), ProgressSyncDeferred::PendingLayout::WillApply);
+  SetUp();
+  localAt(1, 3, 0, 1800000000 - 600);
+  auto reset = none;
+  reset.xpath = "/body/DocFragment[1]/body/p[4]/text().0";
+  reset.bookOrbitReset = true;
+  ASSERT_TRUE(ProgressSyncDeferred::stage(reset));
+  Epub::partialLayout = true;
+  EXPECT_FALSE(ProgressSyncDeferred::applyForBook("/book.epub", renderer));
+  EXPECT_EQ(ProgressSyncDeferred::lastPendingLayout(), ProgressSyncDeferred::PendingLayout::WillApply);
+  // And a usable local place in another chapter set to Jump stays WillApply (the reported default).
+  SetUp();
+  localAt(0, 1, 2, 1800000000 - 600);
+  ASSERT_TRUE(ProgressSyncDeferred::stage(none));
+  Epub::partialLayout = true;
+  EXPECT_FALSE(ProgressSyncDeferred::applyForBook("/book.epub", renderer));
+  EXPECT_EQ(ProgressSyncDeferred::lastPendingLayout(), ProgressSyncDeferred::PendingLayout::WillApply);
+  Epub::partialLayout = false;
+}
+
 TEST(SyncReaderContract, TheManualSyncPendingLineFollowsWhatTheOpenWillDo) {
   std::ifstream file(std::string(REPO_ROOT) + "/src/activities/settings/BookOrbitManualSyncActivity.cpp");
   const std::string manual(std::istreambuf_iterator<char>(file), {});

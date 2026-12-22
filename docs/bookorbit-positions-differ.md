@@ -106,6 +106,9 @@ Manual "Sync now" reports what actually happened on this device:
   place). The open lays the chapter out and applies it, so the screen says "Applied when you open the
   book" (開啟這本書時套用) whatever the other side's setting is (ProgressSyncDeferred::
   lastPendingLayout() WillApply, reset on every apply).
+  A local place whose saved page count does not fit its page (page 3 of 0, which a footnote flush
+  can save, or page 3 of 3) is not counted as "no local place" here: the open still follows the
+  settings for it, so the screen shows the settings-based line below.
 - Without an answer, BookOrbit's place in this device's own chapter has no known side yet, so
   nothing is asked on this screen. The second line says what the open will do with the two settings:
   - Jump on both sides: "Applied when you open the book" (開啟這本書時套用).
