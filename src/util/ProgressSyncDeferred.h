@@ -50,6 +50,16 @@ bool applyForBook(const std::string& path, GfxRenderer& renderer);
 enum class ApplyResult : uint8_t { NotApplied, Applied, SamePosition, Kept, AwaitingChoice };
 ApplyResult lastApplyResult();
 
+// Whether the last applyForBook() call stopped because the staged position's chapter is not laid
+// out here, and if so what was already decided (reset on every call):
+//   WillApply: nothing left to decide; the reader lays the chapter out at open and applies it (a
+//     known direction whose setting is Jump, an answered Jump, or a record the setting does not
+//     govern: no local place, a web reset, another account's local place).
+//   Undecided: BookOrbit's place is in this device's chapter; its side is known only once that
+//     chapter is laid out, so the setting decides at open.
+enum class PendingLayout : uint8_t { None, WillApply, Undecided };
+PendingLayout lastPendingLayout();
+
 // The question for the reader after AwaitingChoice. True only while that same staged event still
 // awaits an answer for this book.
 struct PositionChoice {

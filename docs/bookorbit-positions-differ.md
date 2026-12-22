@@ -101,8 +101,13 @@ Manual "Sync now" reports what actually happened on this device:
   the position stays staged; the reader lays the chapter out on open and then follows the
   setting (Jump, Ask, Stay). After answering Jump in that state it shows "Not applied yet /
   Applied when you open the book" (開啟這本書時套用), and the open applies it without asking again.
-- Without an answer, the side of BookOrbit's place is not known yet, so nothing is asked on this
-  screen. The second line says what the open will do with the two settings:
+- Already decided, only not laid out: BookOrbit's place is in another chapter and that side is set
+  to Jump, or no setting governs the record (no local place, a web reset, another account's local
+  place). The open lays the chapter out and applies it, so the screen says "Applied when you open the
+  book" (開啟這本書時套用) whatever the other side's setting is (ProgressSyncDeferred::
+  lastPendingLayout() WillApply, reset on every apply).
+- Without an answer, BookOrbit's place in this device's own chapter has no known side yet, so
+  nothing is asked on this screen. The second line says what the open will do with the two settings:
   - Jump on both sides: "Applied when you open the book" (開啟這本書時套用).
   - Stay on either side: the open may keep it without a word, so the screen says "Open the book,
     then Sync Now to choose" (開書後可再按立即同步選擇). After the book is open and the chapter laid

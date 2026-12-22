@@ -335,10 +335,13 @@ std::optional<int> readerSpine(const std::shared_ptr<Epub>& epub) {
 
 namespace {
 ApplyResult lastApply = ApplyResult::NotApplied;
+PendingLayout lastPending = PendingLayout::None;
 bool applyForBookImpl(const std::string& path, GfxRenderer& renderer);
 }  // namespace
 
 ApplyResult lastApplyResult() { return lastApply; }
+
+PendingLayout lastPendingLayout() { return lastPending; }
 
 PositionDifferencePolicy::Direction lastKeptDirection() { return keptDirection; }
 
@@ -419,6 +422,7 @@ BookOrbitSyncStateStore::RestoreResult restoreHeldForCurrentAccount(const std::s
 
 bool applyForBook(const std::string& path, GfxRenderer& renderer) {
   lastApply = ApplyResult::NotApplied;
+  lastPending = PendingLayout::None;
   const bool applied = applyForBookImpl(path, renderer);
   if (applied) lastApply = ApplyResult::Applied;
   return applied;
@@ -523,7 +527,13 @@ bool applyForBookImpl(const std::string& path, GfxRenderer& renderer) {
   // pagination and drives it through its budgeted loop; retain the raw handoff meanwhile.
   if (!chapterStart) {
     Section section(epub, target, renderer);
-    if (!renderSpec || !section.loadSectionFile(*renderSpec) || section.isPartial()) return false;
+    if (!renderSpec || !section.loadSectionFile(*renderSpec) || section.isPartial()) {
+      // Reached only past settle(): another chapter was decided as Apply here; the same chapter
+      // (Unknown) waits for the page. Without the policy the record is simply applied at open.
+      lastPending = !positionPolicy || chapterDirection != Direction::Unknown ? PendingLayout::WillApply
+                                                                               : PendingLayout::Undecided;
+      return false;
+    }
   }
   if (chapterStart) {
     mapped = ProgressMapper::toCrossPoint(epub, saved, renderer, -1, 0, 0,

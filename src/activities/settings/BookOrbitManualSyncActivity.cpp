@@ -29,6 +29,9 @@ void BookOrbitManualSyncActivity::refreshBookState() {
 void BookOrbitManualSyncActivity::performSync() {
   result = BookOrbitAutoSync::syncNow(APP_STATE.openEpubPath, renderer, errorDetail);
   if (result == BookOrbitAutoSync::SyncNowResult::KEPT_LOCAL) direction = ProgressSyncDeferred::lastKeptDirection();
+  // syncNow()'s last apply decided this PULL_PENDING (read now, before anything else applies).
+  pendingWillApply = result == BookOrbitAutoSync::SyncNowResult::PULL_PENDING &&
+                     ProgressSyncDeferred::lastPendingLayout() == ProgressSyncDeferred::PendingLayout::WillApply;
   refreshBookState();
 }
 
@@ -164,16 +167,18 @@ void BookOrbitManualSyncActivity::render(RenderLock&&) {
         DeferredProgress pending;
         const bool chosen = ProgressSyncDeferred::pendingForBook(APP_STATE.openEpubPath, pending) &&
                             pending.userChoseJump;
-        // Not chosen: its chapter is not laid out here, so the side is not known and nothing was
-        // asked. Say what the open will do: a Stay on either side may keep it silently, then only a
-        // manual sync after opening offers the choice.
+        // Not laid out here. Answered Jump, or already decided (another chapter set to Jump, or a
+        // record no setting governs): applied at open. Otherwise the place is in this device's
+        // chapter and its side is not known yet: say what the open will do, a Stay on either side
+        // may keep it silently, then only a manual sync after opening offers the choice.
         using PositionDifferencePolicy::PendingAtOpen;
         const PendingAtOpen atOpen = PositionDifferencePolicy::pendingAtOpen(
             PositionDifferencePolicy::fromStored(SETTINGS.bookOrbitWhenAhead, true,
                                                  PositionDifferencePolicy::DEFAULT_AHEAD),
             PositionDifferencePolicy::fromStored(SETTINGS.bookOrbitWhenBehind, true,
                                                  PositionDifferencePolicy::DEFAULT_BEHIND));
-        const char* detail = chosen || atOpen == PendingAtOpen::Applied ? tr(STR_POSITION_PENDING_JUMP)
+        const char* detail = chosen || pendingWillApply || atOpen == PendingAtOpen::Applied
+                                 ? tr(STR_POSITION_PENDING_JUMP)
                              : atOpen == PendingAtOpen::MayKeep         ? tr(STR_POSITION_PENDING_SYNC_AGAIN)
                                                                         : tr(STR_POSITION_PENDING_DECIDE);
         renderer.drawCenteredText(UI_10_FONT_ID, top, tr(STR_POSITION_PENDING), true, EpdFontFamily::BOLD);

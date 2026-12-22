@@ -6,6 +6,8 @@
 #include <cstdint>
 #include <string>
 
+#include "CoverThumbPolicy.h"
+
 // X3 EPUB sleep cover frame cache. The first sleep on a book (per cover kind and crop mode) draws
 // the cover from its BMP as before and saves the framebuffer planes it drew; every later sleep reads
 // those planes straight into the framebuffer, one bulk read per plane, instead of loading the
@@ -137,9 +139,13 @@ bool saveCoverBook(const std::string& cacheDir, const BookId& id);
 //   Decode: the image did not read or convert while the card took every write. Trusted only after
 //     DECODE_FAILURES_TRUSTED consecutive failures (so a one-off allocation failure never hides a
 //     healthy cover), and even then retried every DECODE_RETRY_EVERY sleeps.
-// Card trouble (open, write, close, rename) is never recorded. Another BookId, a damaged record or a
-// cover that builds removes it.
-enum class MissReason : uint8_t { NoSource = 1, Decode = 2 };
+//   Oversize: the converter succeeded and wrote a complete BMP, but its size is outside what the cover
+//     box admits (cover_thumb::fitsBox(), Bitmap's 2048 x 3072 limit), e.g. a very tall image under
+//     Crop. Deterministic for this book and variant: later sleeps skip the rebuild and go straight to
+//     the legacy cover path (its cached cover, X3Cover::Fallback), never to the no-cover screen.
+// Card trouble (open, write, close, rename), a torn or unreadable BMP and a missing file are never
+// recorded. Another BookId, a damaged record or a cover that builds removes it.
+enum class MissReason : uint8_t { NoSource = 1, Decode = 2, Oversize = 3 };
 struct CoverMiss {
   BookId book;
   MissReason reason = MissReason::NoSource;
@@ -160,6 +166,13 @@ enum class MissStep : uint8_t {
 // What to do with the record `miss` (when `present`) for the book `book`. `next` is what to save on
 // Skip (unchanged for NoSource).
 MissStep missStep(bool present, const CoverMiss& miss, const BookId& book, CoverMiss& next);
+// A cover BMP just written by a successful conversion that is complete (BM signature, 1 or 2 bpp, a
+// file exactly as long as its header's rows) yet outside `box` or Bitmap's size limit. False for
+// anything else: missing, unreadable, torn, another format, or a BMP that fits.
+bool completeOversize(const std::string& coverPath, const cover_thumb::Box& box);
+constexpr int BMP_MAX_WIDTH = 2048;   // Bitmap::parseHeaders() MAX_IMAGE_WIDTH
+constexpr int BMP_MAX_HEIGHT = 3072;  // Bitmap::parseHeaders() MAX_IMAGE_HEIGHT
+
 // The record after a failed build of kind `reason` (Decode counts on from a Decode record of the same
 // book; anything else starts at 1).
 CoverMiss afterFailure(bool present, const CoverMiss& previous, const BookId& book, MissReason reason);

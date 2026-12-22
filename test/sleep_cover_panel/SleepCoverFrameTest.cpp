@@ -889,6 +889,16 @@ TEST(CoverMissPolicy, NoImageIsSkippedAtOnceForThatBookOnly) {
   EXPECT_EQ(sleep_frame::missStep(false, none, book, next), MissStep::Build) << "no record";
 }
 
+TEST(CoverMissPolicy, AnOversizeResultIsSkippedAtOnceForThatBookOnly) {
+  const sleep_frame::BookId book{37882, 1}, other{37882, 2};
+  const CoverMiss tall = sleep_frame::afterFailure(false, {}, book, MissReason::Oversize);
+  EXPECT_EQ(tall.reason, MissReason::Oversize);
+  CoverMiss next;
+  for (int i = 0; i < 20; ++i) EXPECT_EQ(sleep_frame::missStep(true, tall, book, next), MissStep::Skip);
+  EXPECT_EQ(next.skipped, tall.skipped) << "nothing to count: definitive";
+  EXPECT_EQ(sleep_frame::missStep(true, tall, other, next), MissStep::Build) << "another book at this path";
+}
+
 TEST(CoverMissPolicy, DecodeFailuresAreTrustedOnlyAfterRepeatsAndAlwaysRetried) {
   const sleep_frame::BookId book{37882, 1};
   CoverMiss miss = sleep_frame::afterFailure(false, {}, book, MissReason::Decode);
@@ -944,9 +954,109 @@ TEST_F(CoverMissIo, TheRecordRoundTripsAndAnyDamageMeansNoRecord) {
     HalStorage::registerTestFile(cover + ".miss", damaged);
     EXPECT_FALSE(sleep_frame::loadMiss(cover, out)) << "byte " << i;
   }
+  miss.reason = MissReason::Oversize;
+  ASSERT_TRUE(sleep_frame::saveMiss(cover, miss));
+  ASSERT_TRUE(sleep_frame::loadMiss(cover, out));
+  EXPECT_EQ(out.reason, MissReason::Oversize);
   HalStorage::setWriteFailure(cover + ".miss.tmp", 6);
   EXPECT_FALSE(sleep_frame::saveMiss(cover, miss)) << "a short write records nothing";
   EXPECT_FALSE(HalStorage::hasTestFile(cover + ".miss.tmp"));
+}
+
+// Review P2 (tall.py): a very tall PNG under Crop + Contrast (80 x 1200 there; 20 x 300 here, the same
+// 1:15 shape within one stored deflate block) converts to 528 x 7920, a complete BMP the cover box (8x
+// overflow) and Bitmap's 3072 limit both reject. Only that proven result counts.
+TEST_F(ContrastCover, AVeryTallCoverConvertsToACompleteBmpThatIsProvenOversize) {
+  const auto book = open(epubWithCover("cover.png", "image/png", grayPng(20, 300, std::vector<uint8_t>(6000, 128))));
+  Epub::CoverBuildFailure why = Epub::CoverBuildFailure::Transient;
+  ASSERT_TRUE(book->generateContrastCoverBmp(true, 528, 792, &why));
+  EXPECT_EQ(why, Epub::CoverBuildFailure::None) << "the converter succeeded";
+  const std::string path = book->getContrastCoverBmpPath(true, 528, 792);
+  const auto bmp = readBmp(path);
+  EXPECT_EQ(std::make_pair(bmp.width, bmp.height), std::make_pair(528, -7920));
+  const cover_thumb::Box box{528, 792, true};
+  EXPECT_FALSE(cover_thumb::fitsBox(528, 7920, box));
+  EXPECT_TRUE(sleep_frame::completeOversize(path, box));
+
+  // Not proven: torn, missing, another file, or a BMP that fits.
+  auto bytes = HalStorage::readTestFile(path);
+  HalStorage::registerTestFile(path, std::vector<uint8_t>(bytes.begin(), bytes.end() - 1));
+  EXPECT_FALSE(sleep_frame::completeOversize(path, box)) << "torn";
+  HalStorage::registerTestFile(path, std::vector<uint8_t>(bytes.begin(), bytes.begin() + 40));
+  EXPECT_FALSE(sleep_frame::completeOversize(path, box)) << "header cut";
+  auto padded = bytes;
+  padded.push_back(0);
+  HalStorage::registerTestFile(path, padded);
+  EXPECT_FALSE(sleep_frame::completeOversize(path, box)) << "not what the converter writes";
+  auto notBmp = bytes;
+  notBmp[0] = 'X';
+  HalStorage::registerTestFile(path, notBmp);
+  EXPECT_FALSE(sleep_frame::completeOversize(path, box)) << "not a BMP";
+  EXPECT_FALSE(sleep_frame::completeOversize("/nope.bmp", box)) << "missing";
+  HalStorage::registerTestFile(path, bytes);
+  HalStorage::setReadFailure(path, 10);
+  EXPECT_FALSE(sleep_frame::completeOversize(path, box)) << "unreadable";
+
+  // An ordinary cover fits and is never oversize.
+  SetUp();
+  const auto normal = open(epubWithCover("cover.png", "image/png", grayPng(40, 60, std::vector<uint8_t>(2400, 128))));
+  ASSERT_TRUE(normal->generateContrastCoverBmp(true, 528, 792));
+  EXPECT_FALSE(sleep_frame::completeOversize(normal->getContrastCoverBmpPath(true, 528, 792), box));
+  // Past Bitmap's width limit inside a box that would admit it: still oversize (Bitmap rejects it).
+  const int wide = sleep_frame::BMP_MAX_WIDTH + 1, rows = 2;
+  const uint32_t rowBytes = (wide + 31) / 32 * 4, size = 62 + rowBytes * rows;
+  std::vector<uint8_t> header(size, 0);
+  header[0] = 'B';
+  header[1] = 'M';
+  for (int i = 0; i < 4; ++i) {
+    header[2 + i] = static_cast<uint8_t>(size >> (8 * i));
+    header[10 + i] = static_cast<uint8_t>(62u >> (8 * i));
+    header[18 + i] = static_cast<uint8_t>(static_cast<uint32_t>(wide) >> (8 * i));
+    header[22 + i] = static_cast<uint8_t>(static_cast<uint32_t>(-rows) >> (8 * i));
+  }
+  header[28] = 1;
+  HalStorage::registerTestFile("/wide.bmp", header);
+  EXPECT_TRUE(sleep_frame::completeOversize("/wide.bmp", cover_thumb::Box{4000, 4000, false}));
+  header[28] = 2;  // the same header claiming 2 bpp no longer matches its length
+  HalStorage::registerTestFile("/wide.bmp", header);
+  EXPECT_FALSE(sleep_frame::completeOversize("/wide.bmp", cover_thumb::Box{4000, 4000, false}));
+}
+
+TEST(X3SleepCoverWiring, AProvenOversizeCoverIsRecordedAndGoesToTheLegacyCoverWithoutRebuilds) {
+  const std::string sleep = source("/src/activities/boot_sleep/SleepActivity.cpp");
+  const std::string x3 = body(sleep, "SleepActivity::X3Cover SleepActivity::renderX3EpubCover(");
+  ASSERT_FALSE(x3.empty());
+  // Recorded only from this conversion's own, successful, complete output.
+  const auto fresh = x3.find("const bool freshBuild = !Storage.exists(coverPath.c_str());");
+  const auto built = x3.find("const bool built = contrast ? epub.generateContrastCoverBmp(cropped, width, height, &why)");
+  const auto proven = x3.find("const bool oversize = freshBuild && built && why == Epub::CoverBuildFailure::None &&\n"
+                              "                            coverState == cover_thumb::State::Invalid && "
+                              "completeOversize(coverPath, box);");
+  const auto record = x3.find("saveMiss(coverPath, afterFailure(missPresent, miss, book, MissReason::Oversize));");
+  for (const auto at : {fresh, built, proven, record}) ASSERT_NE(at, std::string::npos);
+  EXPECT_LT(fresh, built);
+  EXPECT_LT(built, proven);
+  EXPECT_LT(proven, record);
+  EXPECT_NE(x3.find("return X3Cover::Fallback;", record), std::string::npos);
+  EXPECT_LT(x3.find("return X3Cover::Fallback;", record), x3.find("why == Epub::CoverBuildFailure::NoSource", record))
+      << "the legacy cover path, never the no-cover screen";
+  // A recorded oversize skips the OPF and the rebuild and goes to the legacy cover path.
+  const auto skip = x3.find("if (missStep(missPresent, miss, book, next) == MissStep::Skip) {");
+  const auto oversizeSkip = x3.find("if (miss.reason == MissReason::Oversize) {", skip);
+  const auto opf = x3.find("if (!epub.loadMetadataOnly()) {");
+  ASSERT_NE(oversizeSkip, std::string::npos);
+  EXPECT_LT(oversizeSkip, opf);
+  EXPECT_LT(x3.find("return X3Cover::Fallback;", oversizeSkip), x3.find("return X3Cover::NoCover;", oversizeSkip));
+  // The legacy path reuses its cached cover without the OPF (X3: this book's by then).
+  EXPECT_NE(sleep.find("const bool legacyCached = x3Cover && Storage.exists(lastEpub.getCoverBmpPath(cropped).c_str());\n"
+                       "    if (!legacyCached && !(x3Cover ? lastEpub.loadMetadataOnly() : lastEpub.load(true, true))) {"),
+            std::string::npos);
+  const std::string epub = source("/lib/Epub/Epub.cpp");
+  const auto legacy = epub.find("bool Epub::generateCoverBmp(bool cropped) const {");
+  ASSERT_NE(legacy, std::string::npos);
+  EXPECT_LT(epub.find("if (Storage.exists(getCoverBmpPath(cropped).c_str())) {", legacy),
+            epub.find("if (!bookMetadataCache || !bookMetadataCache->isLoaded()) {", legacy))
+      << "an existing legacy cover needs no metadata";
 }
 
 TEST(X3SleepCoverWiring, AKnownMissSkipsTheOpfTheDecodeAndTheLegacyCover) {
@@ -957,7 +1067,7 @@ TEST(X3SleepCoverWiring, AKnownMissSkipsTheOpfTheDecodeAndTheLegacyCover) {
   const auto missRead = x3.find("const bool missPresent = loadMiss(coverPath, miss);");
   const auto skip = x3.find("if (missStep(missPresent, miss, book, next) == MissStep::Skip) {");
   const auto opf = x3.find("if (!epub.loadMetadataOnly()) {");
-  const auto build = x3.find("epub.generateContrastCoverBmp(cropped, width, height, &why);");
+  const auto build = x3.find("epub.generateContrastCoverBmp(cropped, width, height, &why)");
   for (const auto at : {coverProbe, missRead, skip, opf, build}) ASSERT_NE(at, std::string::npos);
   EXPECT_LT(coverProbe, missRead) << "a valid cover never reads the record";
   EXPECT_LT(skip, opf) << "a recorded miss parses no OPF";
@@ -1000,7 +1110,8 @@ TEST(X3SleepCoverWiring, OnlyTheX3TakesTheFrameCacheAndTheLegacyCoverStaysTheFal
   const std::string sleep = source("/src/activities/boot_sleep/SleepActivity.cpp");
   const auto x3 = sleep.find("const bool x3Cover = gpio.deviceIsX3();");
   const auto tried = sleep.find("const X3Cover x3 = renderX3EpubCover(lastEpub, cropped);");
-  const auto load = sleep.find("if (!(x3Cover ? lastEpub.loadMetadataOnly() : lastEpub.load(true, true))) {");
+  // The X3 now skips the OPF when its legacy cover is already cached (superseded line).
+  const auto load = sleep.find("if (!legacyCached && !(x3Cover ? lastEpub.loadMetadataOnly() : lastEpub.load(true, true))) {");
   const auto panel = sleep.find("if (!x3Cover && SETTINGS.sleepScreenCoverFilter == "
                                 "CrossPointSettings::SLEEP_SCREEN_COVER_FILTER::NO_FILTER &&");
   const auto legacy = sleep.find("lastEpub.generateCoverBmp(cropped)");

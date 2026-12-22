@@ -40,6 +40,9 @@ class BookOrbitManualSyncActivity final : public Activity {
   // The question was asked only because this is a manual sync and the setting says Stay
   // (ProgressSyncDeferred::PositionChoice::stayIsTheSetting): Back keeps the place as Stay would.
   bool choiceStayIsTheSetting = false;
+  // PULL_PENDING with the outcome already decided (ProgressSyncDeferred::PendingLayout::WillApply):
+  // the open applies it, whatever the settings would say about an undecided one.
+  bool pendingWillApply = false;
   void performSync();
   void askPositionChoice();
   void refreshBookState();

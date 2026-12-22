@@ -352,7 +352,10 @@ void SleepActivity::renderCoverSleepScreen() const {
     }
 
     // Skip loading css since we only need metadata here
-    if (!(x3Cover ? lastEpub.loadMetadataOnly() : lastEpub.load(true, true))) {
+    // X3: an existing legacy cover is this book's by now and generateCoverBmp() reuses it without
+    // metadata, so the OPF is parsed only when that cover has to be built.
+    const bool legacyCached = x3Cover && Storage.exists(lastEpub.getCoverBmpPath(cropped).c_str());
+    if (!legacyCached && !(x3Cover ? lastEpub.loadMetadataOnly() : lastEpub.load(true, true))) {
       LOG_ERR("SLP", "Failed to load last epub");
       return (this->*renderNoCoverSleepScreen)();
     }
@@ -535,6 +538,11 @@ SleepActivity::X3Cover SleepActivity::renderX3EpubCover(Epub& epub, const bool c
     CoverMiss next;
     if (missStep(missPresent, miss, book, next) == MissStep::Skip) {
       if (next.skipped != miss.skipped) saveMiss(coverPath, next);
+      if (miss.reason == MissReason::Oversize) {
+        // The converter's output for this image never fits: the legacy cover path, no rebuild.
+        LOG_INF("SLP", "Sleep cover %s %s: oversize (recorded), legacy cover", kindName, cropped ? "crop" : "fit");
+        return X3Cover::Fallback;
+      }
       LOG_INF("SLP", "Sleep cover %s %s: no cover (%s, recorded), cover %lu ms", kindName, cropped ? "crop" : "fit",
               miss.reason == MissReason::NoSource ? "no image" : "does not decode", millis() - startMs);
       return X3Cover::NoCover;
@@ -546,14 +554,22 @@ SleepActivity::X3Cover SleepActivity::renderX3EpubCover(Epub& epub, const bool c
     }
     epub.setupCacheDir();
     Epub::CoverBuildFailure why = Epub::CoverBuildFailure::None;
-    if (contrast) {
-      epub.generateContrastCoverBmp(cropped, width, height, &why);
-    } else {
-      epub.generatePanelCoverBmp(cropped, width, height, levels, &why);
-    }
+    // Only a file this conversion wrote can prove an oversize result (not one a failed remove left).
+    const bool freshBuild = !Storage.exists(coverPath.c_str());
+    const bool built = contrast ? epub.generateContrastCoverBmp(cropped, width, height, &why)
+                                : epub.generatePanelCoverBmp(cropped, width, height, levels, &why);
     coverState = cover_thumb::probe(coverPath, box);
     if (coverState != cover_thumb::State::Valid) {
+      // Converted and complete, but too large for the box (a very tall image under Crop): recorded,
+      // so later sleeps do not convert it again; this sleep and those go to the legacy cover path.
+      const bool oversize = freshBuild && built && why == Epub::CoverBuildFailure::None &&
+                            coverState == cover_thumb::State::Invalid && completeOversize(coverPath, box);
       if (coverState != cover_thumb::State::Absent) Storage.remove(coverPath.c_str());
+      if (oversize) {
+        saveMiss(coverPath, afterFailure(missPresent, miss, book, MissReason::Oversize));
+        LOG_ERR("SLP", "The %s sleep cover is too large for the screen, using the legacy cover", kindName);
+        return X3Cover::Fallback;
+      }
       // The book has no usable image, or it did not decode: the legacy cover reads and decodes that
       // same image, so it is not tried again. Remembered for the next sleeps. Card trouble is not
       // remembered and keeps the legacy fallback.

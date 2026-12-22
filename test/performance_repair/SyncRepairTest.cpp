@@ -1880,6 +1880,72 @@ TEST_F(PositionsDiffer, AnUnlaidSameChapterPlaceIsNeitherAskedNorKeptByAManualSy
   EXPECT_TRUE(APP_STATE.deferredProgress.valid()) << "still staged";
   EXPECT_FALSE(HalStorage::hasTestFile(kKeptFile)) << "not kept either";
   EXPECT_EQ(EpubReaderUtils::saves, 0);
+  EXPECT_EQ(ProgressSyncDeferred::lastPendingLayout(), ProgressSyncDeferred::PendingLayout::Undecided)
+      << "the side is only known once laid out";
+}
+
+// Review P2 (manual-default.py): defaults (ahead Jump, behind Stay), BookOrbit's newer place in a
+// later chapter that is not laid out here. Already decided as Jump: the manual screen must say it is
+// applied at open, not "open, then sync again". The result is per call.
+TEST_F(PositionsDiffer, AnUnlaidPlaceInAnotherChapterIsAlreadyDecidedAsJump) {
+  localAt(0, 1, 2, 1800000000 - 600);  // defaults from SetUp(): ahead Jump, behind Stay
+  auto ahead = chapterStart(1);
+  ahead.xpath = "/body/DocFragment[2]/body/p[4]/text().0";  // interior anchor: needs the layout
+  ASSERT_TRUE(ProgressSyncDeferred::stage(ahead));
+  Epub::partialLayout = true;
+  {
+    const ProgressSyncDeferred::ManualSyncChoice manual;
+    EXPECT_FALSE(ProgressSyncDeferred::applyForBook("/book.epub", renderer));
+  }
+  EXPECT_EQ(ProgressSyncDeferred::lastApplyResult(), ProgressSyncDeferred::ApplyResult::NotApplied);
+  EXPECT_EQ(ProgressSyncDeferred::lastPendingLayout(), ProgressSyncDeferred::PendingLayout::WillApply);
+  EXPECT_TRUE(APP_STATE.deferredProgress.valid()) << "still staged for the open";
+  ProgressSyncDeferred::PositionChoice choice;
+  EXPECT_FALSE(ProgressSyncDeferred::pendingChoice("/book.epub", choice));
+  EXPECT_EQ(EpubReaderUtils::saves, 0);
+  // The open lays the chapter out and applies it, as before.
+  auto book = std::make_shared<Epub>("/book.epub", "/cache");
+  EXPECT_EQ(ProgressSyncDeferred::readerSpine(book), 1);
+  Epub::partialLayout = false;
+  Epub::defaultCachedPages = 20;  // the reader has laid the chapter out
+  EXPECT_TRUE(ProgressSyncDeferred::applyForBook("/book.epub", renderer));
+  EXPECT_EQ(ProgressSyncDeferred::lastPendingLayout(), ProgressSyncDeferred::PendingLayout::None) << "reset per call";
+  EXPECT_EQ(EpubReaderUtils::spine, 1);
+}
+
+TEST_F(PositionsDiffer, OnlyAKnownJumpOrAnUngovernedRecordIsReportedAsWillApply) {
+  auto interior = [](const int spine) {
+    auto r = chapterStart(spine);
+    r.xpath = "/body/DocFragment[" + std::to_string(spine + 1) + "]/body/p[4]/text().0";
+    return r;
+  };
+  // Behind is Stay (default): a manual sync asks instead, so nothing is pending on the layout.
+  localAt(1, 1, 2, 1800000000 - 600);
+  ASSERT_TRUE(ProgressSyncDeferred::stage(interior(0)));
+  Epub::partialLayout = true;
+  {
+    const ProgressSyncDeferred::ManualSyncChoice manual;
+    EXPECT_FALSE(ProgressSyncDeferred::applyForBook("/book.epub", renderer));
+  }
+  EXPECT_EQ(ProgressSyncDeferred::lastApplyResult(), ProgressSyncDeferred::ApplyResult::AwaitingChoice);
+  EXPECT_EQ(ProgressSyncDeferred::lastPendingLayout(), ProgressSyncDeferred::PendingLayout::None);
+  // Answered Jump, chapter still not laid out: decided.
+  ASSERT_EQ(ProgressSyncDeferred::answer("/book.epub", true), ProgressSyncDeferred::AnswerResult::Saved);
+  EXPECT_FALSE(ProgressSyncDeferred::applyForBook("/book.epub", renderer));
+  EXPECT_EQ(ProgressSyncDeferred::lastPendingLayout(), ProgressSyncDeferred::PendingLayout::WillApply);
+  // No local place: no setting governs it, resumed at open.
+  SetUp();
+  ASSERT_TRUE(ProgressSyncDeferred::stage(interior(1)));
+  Epub::partialLayout = true;
+  EXPECT_FALSE(ProgressSyncDeferred::applyForBook("/book.epub", renderer));
+  EXPECT_EQ(ProgressSyncDeferred::lastPendingLayout(), ProgressSyncDeferred::PendingLayout::WillApply);
+  // A call that stops for another reason (another account's record) resets it.
+  auto other = interior(1);
+  other.owner = std::string(32, 'b');
+  ASSERT_TRUE(ProgressSyncDeferred::stage(other));
+  EXPECT_FALSE(ProgressSyncDeferred::applyForBook("/book.epub", renderer));
+  EXPECT_EQ(ProgressSyncDeferred::lastPendingLayout(), ProgressSyncDeferred::PendingLayout::None);
+  Epub::partialLayout = false;
 }
 
 // A Jump answer belongs to the record it answered: a newer BookOrbit record replacing it (still
@@ -1923,10 +1989,19 @@ TEST(SyncReaderContract, TheManualSyncPendingLineFollowsWhatTheOpenWillDo) {
   ASSERT_NE(pending, std::string::npos);
   const std::string body = manual.substr(pending, manual.find("case Result::CHOICE_SAVE_FAILED:", pending) - pending);
   for (const char* need : {"PositionDifferencePolicy::pendingAtOpen(", "tr(STR_POSITION_PENDING_SYNC_AGAIN)",
-                           "atOpen == PendingAtOpen::MayKeep", "chosen || atOpen == PendingAtOpen::Applied ? "
-                           "tr(STR_POSITION_PENDING_JUMP)", "tr(STR_POSITION_PENDING_DECIDE)"}) {
+                           "atOpen == PendingAtOpen::MayKeep",
+                           "chosen || pendingWillApply || atOpen == PendingAtOpen::Applied\n"
+                           "                                 ? tr(STR_POSITION_PENDING_JUMP)",
+                           "tr(STR_POSITION_PENDING_DECIDE)"}) {
     EXPECT_NE(body.find(need), std::string::npos) << need;
   }
+  // Captured right after syncNow(), from its own last apply.
+  const auto sync = manual.find("result = BookOrbitAutoSync::syncNow(APP_STATE.openEpubPath, renderer, errorDetail);");
+  const auto capture = manual.find("ProgressSyncDeferred::lastPendingLayout() == ProgressSyncDeferred::PendingLayout::WillApply;");
+  ASSERT_NE(sync, std::string::npos);
+  ASSERT_NE(capture, std::string::npos);
+  EXPECT_LT(sync, capture);
+  EXPECT_LT(capture, manual.find("refreshBookState();", sync));
 }
 
 TEST(SyncReaderContract, OnlyTheManualSyncAsksOverAStaySetting) {

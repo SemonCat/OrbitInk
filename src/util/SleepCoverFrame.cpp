@@ -253,7 +253,8 @@ bool loadMiss(const std::string& coverPath, CoverMiss& out) {
     if (raw[i] != MISS_MAGIC[i]) return false;
   }
   if (get32(raw + 16) != crc32Update(0, raw, 16)) return false;
-  if (raw[12] != static_cast<uint8_t>(MissReason::NoSource) && raw[12] != static_cast<uint8_t>(MissReason::Decode)) {
+  if (raw[12] != static_cast<uint8_t>(MissReason::NoSource) && raw[12] != static_cast<uint8_t>(MissReason::Decode) &&
+      raw[12] != static_cast<uint8_t>(MissReason::Oversize)) {
     return false;
   }
   out.book.size = get32(raw + 4);
@@ -295,11 +296,34 @@ bool saveMiss(const std::string& coverPath, const CoverMiss& miss) {
 MissStep missStep(const bool present, const CoverMiss& miss, const BookId& book, CoverMiss& next) {
   next = miss;
   if (!present || miss.book != book) return MissStep::Build;
-  if (miss.reason == MissReason::NoSource) return MissStep::Skip;
+  if (miss.reason == MissReason::NoSource || miss.reason == MissReason::Oversize) return MissStep::Skip;
   if (miss.failures < DECODE_FAILURES_TRUSTED) return MissStep::Build;
   if (miss.skipped + 1 >= DECODE_RETRY_EVERY) return MissStep::Build;  // the bounded retry
   next.skipped = static_cast<uint8_t>(miss.skipped + 1);
   return MissStep::Skip;
+}
+
+bool completeOversize(const std::string& coverPath, const cover_thumb::Box& box) {
+  HalFile file;
+  if (!Storage.exists(coverPath.c_str()) || !Storage.openFileForRead("SLP", coverPath, file)) return false;
+  uint8_t header[54];
+  const uint64_t size = file.fileSize();
+  const bool read = size >= sizeof(header) && file.read(header, sizeof(header)) == static_cast<int>(sizeof(header));
+  file.close();
+  if (!read || header[0] != 'B' || header[1] != 'M') return false;
+  const uint32_t declared = get32(header + 2);
+  const uint32_t offset = get32(header + 10);
+  const int32_t width = static_cast<int32_t>(get32(header + 18));
+  const int32_t rawHeight = static_cast<int32_t>(get32(header + 22));
+  const uint16_t bpp = get16(header + 28);
+  if (width <= 0 || rawHeight == 0 || rawHeight == INT32_MIN || (bpp != 1 && bpp != 2)) return false;
+  const int64_t height = rawHeight < 0 ? -static_cast<int64_t>(rawHeight) : rawHeight;
+  const uint64_t rowBytes = (static_cast<uint64_t>(width) * bpp + 31) / 32 * 4;
+  const uint64_t needed = static_cast<uint64_t>(offset) + rowBytes * static_cast<uint64_t>(height);
+  if (declared != size || needed != size) return false;  // torn, padded or not what the converter writes
+  const bool fits = width <= BMP_MAX_WIDTH && height <= BMP_MAX_HEIGHT &&
+                    cover_thumb::fitsBox(width, static_cast<int>(height), box);
+  return !fits;
 }
 
 CoverMiss afterFailure(const bool present, const CoverMiss& previous, const BookId& book, const MissReason reason) {
