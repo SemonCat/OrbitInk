@@ -146,6 +146,9 @@ class HalGPIO {
   WakeupReason getWakeupReason() const;
   // Defined in HalGPIOCompat.cpp. Non-virtual and not a data member, so the layout is unchanged.
   WakeupReason crossfadeWakeupReason() const;
+  // The host has no deep-sleep reset to read: never a known deep-sleep button wake, so the boot-key
+  // settle keeps its full half second here (lib/hal/HalGPIO.h has the device definition).
+  bool isDeepSleepButtonWake() const { return false; }
 
   // Button indices
   static constexpr uint8_t BTN_BACK = 0;

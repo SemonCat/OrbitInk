@@ -30,4 +30,12 @@ Reason classify(const Reset reset, const Cause cause, const bool coldBootImplies
   return Reason::Other;
 }
 
+// A wake the power button raised from the firmware's own deep sleep: the reset says DEEPSLEEP and
+// the wake source is the button's GPIO. Unlike classify(), a cold power-on (the C3 X3/X4 latch
+// path), a flash, USB power, a timer or an unknown reset never counts, so a caller can keep its
+// cautious handling for every boot it cannot place. main.cpp's X3 boot-key settle reads it.
+constexpr bool deepSleepButtonWake(const Reset reset, const Cause cause) {
+  return reset == Reset::DeepSleep && (cause == Cause::Gpio || cause == Cause::Ext1);
+}
+
 }  // namespace wakeup_policy

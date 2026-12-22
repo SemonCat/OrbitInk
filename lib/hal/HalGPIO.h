@@ -108,6 +108,10 @@ class HalGPIO {
   enum class WakeupReason { PowerButton, AfterFlash, AfterUSBPower, Other, Timer };
 
   WakeupReason getWakeupReason() const;
+  // True only for a power-button wake from this firmware's own deep sleep (reset DEEPSLEEP, GPIO or
+  // EXT1 wake; wakeup_policy::deepSleepButtonWake()). A cold power-on, flash, USB, timer or unknown
+  // reset is false. Raw reset/wake reads, no I/O.
+  bool isDeepSleepButtonWake() const;
 
   // Button indices
   static constexpr uint8_t BTN_BACK = 0;
