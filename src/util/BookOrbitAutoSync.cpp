@@ -855,8 +855,10 @@ SyncNowResult syncNow(const std::string& epubPath, GfxRenderer& renderer, std::s
   }
 
   // The scoped Session (including its SecureHttpClient transport) is destroyed before mapping.
-  // "When positions differ" decides here as on every trigger; this screen reports Stay and asks
-  // for Ask (BookOrbitManualSyncActivity), it never jumps past the settings.
+  // "When positions differ" decides here as on every trigger, except that this screen, which the
+  // reader opened to sync, asks for Stay as it does for Ask (BookOrbitManualSyncActivity): Stay
+  // stays preselected and only an explicit Jump answer moves. It never jumps past the settings.
+  const ProgressSyncDeferred::ManualSyncChoice manualSyncChoice;
   if (applyDeferred && !ProgressSyncDeferred::applyForBook(epubPath, renderer)) {
     using ProgressSyncDeferred::ApplyResult;
     const ApplyResult applied = ProgressSyncDeferred::lastApplyResult();

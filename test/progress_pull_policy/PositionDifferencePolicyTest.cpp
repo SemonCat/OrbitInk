@@ -112,3 +112,36 @@ TEST(PositionDifferencePolicy, AKeptRecordNamesOneRemoteEventAndOneLocalEvent) {
   damaged.direction = Direction::Same;
   EXPECT_FALSE(keptStillHolds(damaged, REMOTE_TS, xp, LOCAL_TS, false, Action::Stay, Action::Stay, false));
 }
+
+// Manual "Sync now": a Stay setting asks (Stay preselected on screen) instead of keeping silently;
+// every other outcome is decide()'s, for every direction, setting pair and earlier answer. The
+// reported case: BookOrbit further ahead set to Stay, further behind set to Jump.
+TEST(PositionDifferencePolicy, ManualSyncAsksOnlyWhereTheSettingWouldKeep) {
+  const Direction directions[] = {Direction::Unknown, Direction::Same, Direction::Ahead, Direction::Behind};
+  const Action actions[] = {Action::Jump, Action::Ask, Action::Stay};
+  int asked = 0;
+  for (const Direction direction : directions)
+    for (const Action ahead : actions)
+      for (const Action behind : actions)
+        for (const bool chose : {false, true}) {
+          const Step automatic = decide(direction, ahead, behind, chose);
+          const Step manual = decideOnManualSync(direction, ahead, behind, chose);
+          if (automatic == Step::Keep) {
+            EXPECT_EQ(manual, Step::AwaitChoice);
+            ++asked;
+          } else {
+            EXPECT_EQ(manual, automatic) << int(direction) << int(ahead) << int(behind) << chose;
+          }
+          EXPECT_NE(manual, Step::Keep) << "a manual sync never keeps without asking";
+        }
+  // Stay in the direction found, no Jump answer yet: 2 directions x 3 settings of the other one.
+  EXPECT_EQ(asked, 6);
+  // The reported settings: ahead Stay, behind Jump.
+  EXPECT_EQ(decide(Direction::Ahead, Action::Stay, Action::Jump, false), Step::Keep) << "automatic: kept";
+  EXPECT_EQ(decideOnManualSync(Direction::Ahead, Action::Stay, Action::Jump, false), Step::AwaitChoice);
+  EXPECT_EQ(decide(Direction::Behind, Action::Stay, Action::Jump, false), Step::Apply);
+  EXPECT_EQ(decideOnManualSync(Direction::Behind, Action::Stay, Action::Jump, false), Step::Apply);
+  EXPECT_EQ(decideOnManualSync(Direction::Ahead, Action::Stay, Action::Jump, true), Step::Apply)
+      << "the reader's Jump answer on that screen applies";
+  static_assert(decideOnManualSync(Direction::Same, Action::Stay, Action::Stay, false) == Step::Apply);
+}

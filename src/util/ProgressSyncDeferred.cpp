@@ -121,6 +121,15 @@ Step positionStep(const DeferredProgress& deferred, const Direction direction) {
                 fromStored(SETTINGS.bookOrbitWhenBehind, true, DEFAULT_BEHIND), deferred.userChoseJump);
 }
 
+// Live ManualSyncChoice scopes (manual "Sync now" only).
+int manualSyncChoices = 0;
+
+Step manualSyncStep(const DeferredProgress& deferred, const Direction direction) {
+  using namespace PositionDifferencePolicy;
+  return decideOnManualSync(direction, fromStored(SETTINGS.bookOrbitWhenAhead, true, DEFAULT_AHEAD),
+                            fromStored(SETTINGS.bookOrbitWhenBehind, true, DEFAULT_BEHIND), deferred.userChoseJump);
+}
+
 const char* directionName(const Direction direction) {
   return direction == Direction::Ahead ? "ahead" : "behind";
 }
@@ -165,7 +174,7 @@ float localPercentage(const std::shared_ptr<Epub>& epub, const int spine, const 
 
 void awaitChoice(const DeferredProgress& deferred, const std::shared_ptr<Epub>& epub, const Direction direction,
                  const int spine, const int page, const int pages, const uint64_t localTimestamp,
-                 const bool localLegacy, const int remoteSpine) {
+                 const bool localLegacy, const int remoteSpine, const bool stayIsTheSetting = false) {
   awaiting.active = true;
   awaiting.path = deferred.path;
   awaiting.timestamp = deferred.timestamp;
@@ -178,7 +187,9 @@ void awaitChoice(const DeferredProgress& deferred, const std::shared_ptr<Epub>& 
   awaiting.choice.localPercentage = localPercentage(epub, spine, page, pages);
   awaiting.choice.localSpine = spine;
   awaiting.choice.remoteSpine = remoteSpine;
-  LOG_INF("SyncDef", "BookOrbit's newer position is further %s; held for the reader's choice", directionName(direction));
+  awaiting.choice.stayIsTheSetting = stayIsTheSetting;
+  LOG_INF("SyncDef", "BookOrbit's newer position is further %s; held for the reader's choice%s", directionName(direction),
+          stayIsTheSetting ? " (manual sync, setting Stay)" : "");
 }
 
 // Stay: progress.bin is not touched and nothing is uploaded for this remote; the handoff goes and
@@ -320,6 +331,9 @@ bool applyForBookImpl(const std::string& path, GfxRenderer& renderer);
 ApplyResult lastApplyResult() { return lastApply; }
 
 PositionDifferencePolicy::Direction lastKeptDirection() { return keptDirection; }
+
+ManualSyncChoice::ManualSyncChoice() { ++manualSyncChoices; }
+ManualSyncChoice::~ManualSyncChoice() { --manualSyncChoices; }
 
 namespace {
 // The question is still the one asked: same staged event, and the local event it was compared
@@ -468,7 +482,9 @@ bool applyForBookImpl(const std::string& path, GfxRenderer& renderer) {
       !localOfAnotherAccount(epub->getCachePath(), deferred, localSpine, localPage, localPages, localTimestamp,
                              localLegacy, localOwner);
   const auto settle = [&](const Direction direction, const int remoteSpine) {
-    switch (positionStep(deferred, direction)) {
+    // A manual sync asks where the setting would keep (ManualSyncChoice); every other trigger keeps.
+    const Step automatic = positionStep(deferred, direction);
+    switch (manualSyncChoices > 0 ? manualSyncStep(deferred, direction) : automatic) {
       case Step::Keep:
         if (keepStaged(deferred, epub->getCachePath(), direction, /*answered=*/false, localTimestamp, localLegacy)) {
           lastApply = ApplyResult::Kept;
@@ -476,7 +492,7 @@ bool applyForBookImpl(const std::string& path, GfxRenderer& renderer) {
         return true;
       case Step::AwaitChoice:
         awaitChoice(deferred, epub, direction, localSpine, localPage, localPages, localTimestamp, localLegacy,
-                    remoteSpine);
+                    remoteSpine, /*stayIsTheSetting=*/automatic == Step::Keep);
         lastApply = ApplyResult::AwaitingChoice;
         return true;
       case Step::Apply:

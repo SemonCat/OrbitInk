@@ -83,6 +83,11 @@ void PositionChoiceActivity::render(RenderLock&&) {
   renderer.drawCenteredText(UI_10_FONT_ID, y, remoteLine.c_str(), true, EpdFontFamily::BOLD);
   y += lineHeight + 12;
   renderer.drawCenteredText(UI_10_FONT_ID, y, localLine.c_str());
+  // Asked on a manual sync although the setting is Stay: say so, Stay stays preselected.
+  if (choice.stayIsTheSetting) {
+    y += lineHeight + 12;
+    renderer.drawCenteredText(UI_10_FONT_ID, y, tr(STR_POSITION_STAY_SETTING_NOTE));
+  }
   if (popup.processRender(renderer, mappedInput)) return;
   renderer.displayBuffer(HalDisplay::RefreshMode::FAST_REFRESH);
 }

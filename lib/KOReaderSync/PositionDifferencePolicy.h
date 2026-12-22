@@ -79,6 +79,16 @@ constexpr Step decide(const Direction direction, const Action ahead, const Actio
   return Step::AwaitChoice;
 }
 
+// Manual "Sync now" only: the reader asked for a sync on the sync screen, so a Stay setting is put
+// to them as the same question (Stay preselected) instead of being kept without a word. Jump, Ask,
+// the same page and an unlaid chapter decide exactly as decide(). Every automatic trigger (open,
+// close, sleep, timer, boot resume) uses decide(), so nothing ever jumps past Stay by itself.
+constexpr Step decideOnManualSync(const Direction direction, const Action ahead, const Action behind,
+                                  const bool userChoseJump) {
+  const Step step = decide(direction, ahead, behind, userChoseJump);
+  return step == Step::Keep ? Step::AwaitChoice : step;
+}
+
 // A remote event this device did not apply for this book and account (per-account file next to
 // the book's sync state), with how it was kept. It only spares the background from redoing the
 // same decision: it never locks a position out.

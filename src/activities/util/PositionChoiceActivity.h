@@ -6,7 +6,8 @@
 #include "components/OptionPopup.h"
 #include "util/ProgressSyncDeferred.h"
 
-// "When positions differ" set to Ask: BookOrbit holds a newer position elsewhere in the open book.
+// "When positions differ" set to Ask (or Stay, on a manual sync only, with a line saying so):
+// BookOrbit holds a newer position elsewhere in the open book.
 // Shows which way and both places, then asks with the physical buttons (Up/Down or Left/Right to
 // move, Confirm to choose, Back to decide later). "Stay here" is preselected, so a stray Confirm
 // never moves the reader. The screen closes only once every button is up again, so the press that

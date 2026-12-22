@@ -37,6 +37,9 @@ class BookOrbitManualSyncActivity final : public Activity {
   PositionDifferencePolicy::Direction direction = PositionDifferencePolicy::Direction::Unknown;
   bool choiceShown = false;
   bool choiceDismissed = false;
+  // The question was asked only because this is a manual sync and the setting says Stay
+  // (ProgressSyncDeferred::PositionChoice::stayIsTheSetting): Back keeps the place as Stay would.
+  bool choiceStayIsTheSetting = false;
   void performSync();
   void askPositionChoice();
   void refreshBookState();

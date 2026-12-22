@@ -58,8 +58,23 @@ struct PositionChoice {
   float localPercentage = 0.0f;   // this device's place, in its own layout
   int remoteSpine = -1;           // chapter (spine index) of each place in this device's book
   int localSpine = -1;
+  // The setting for this direction is Stay: the question is only on screen because the reader
+  // asked for a manual sync (ManualSyncChoice). Back or Stay keeps the place as the setting would.
+  bool stayIsTheSetting = false;
 };
 bool pendingChoice(const std::string& path, PositionChoice& out);
+
+// While one is alive (BookOrbitAutoSync::syncNow() only, around its last apply), a Stay setting
+// asks instead of keeping (PositionDifferencePolicy::decideOnManualSync()): the sync screen shows
+// the question and only the reader's Jump answer moves to BookOrbit's position, through the same
+// staged handoff, validation and account checks as any apply. No other trigger ever creates one.
+class ManualSyncChoice {
+ public:
+  ManualSyncChoice();
+  ~ManualSyncChoice();
+  ManualSyncChoice(const ManualSyncChoice&) = delete;
+  ManualSyncChoice& operator=(const ManualSyncChoice&) = delete;
+};
 
 // The reader's answer to pendingChoice(). Jump: remembered with the staged event, which the next
 // apply then moves to (once its chapter is laid out). Stay: kept as above, answered.

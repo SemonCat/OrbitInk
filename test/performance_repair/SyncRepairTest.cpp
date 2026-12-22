@@ -1662,6 +1662,155 @@ TEST_F(PositionsDiffer, AnotherAccountsStagedRemoteIsNeitherAskedNorKept) {
   EXPECT_FALSE(HalStorage::hasTestFile(kKeptFile));
 }
 
+// Manual "Sync now" over a Stay setting (ProgressSyncDeferred::ManualSyncChoice): the reported
+// settings, BookOrbit further ahead = Stay and further behind = Jump, with a newer BookOrbit event.
+TEST_F(PositionsDiffer, ManualSyncAsksOverAStayAheadAndOnlyAJumpAnswerMoves) {
+  SETTINGS.bookOrbitWhenAhead = 2;   // Stay
+  SETTINGS.bookOrbitWhenBehind = 0;  // Jump
+  localAt(0, 1, 2, 1800000000 - 600);
+  ASSERT_TRUE(ProgressSyncDeferred::stage(chapterStart(1)));
+  ProgressSyncDeferred::PositionChoice choice;
+  {
+    const ProgressSyncDeferred::ManualSyncChoice manual;
+    EXPECT_FALSE(ProgressSyncDeferred::applyForBook("/book.epub", renderer));
+    EXPECT_EQ(ProgressSyncDeferred::lastApplyResult(), ProgressSyncDeferred::ApplyResult::AwaitingChoice);
+  }
+  EXPECT_EQ(EpubReaderUtils::saves, 0) << "nothing moved before the answer";
+  EXPECT_TRUE(APP_STATE.deferredProgress.valid()) << "still staged, validated as before";
+  EXPECT_FALSE(HalStorage::hasTestFile(kKeptFile)) << "not kept: the reader is being asked";
+  ASSERT_TRUE(ProgressSyncDeferred::pendingChoice("/book.epub", choice));
+  EXPECT_EQ(choice.direction, PositionDifferencePolicy::Direction::Ahead);
+  EXPECT_TRUE(choice.stayIsTheSetting);
+  EXPECT_FLOAT_EQ(choice.remotePercentage, 0.5f);
+  // Jump: the same staged handoff applies, with BookOrbit's own origin time; the setting is untouched.
+  ASSERT_EQ(ProgressSyncDeferred::answer("/book.epub", true), ProgressSyncDeferred::AnswerResult::Saved);
+  EXPECT_TRUE(ProgressSyncDeferred::applyForBook("/book.epub", renderer));
+  EXPECT_EQ(EpubReaderUtils::spine, 1);
+  EXPECT_EQ(EpubReaderUtils::timestamp, 1800000000u);
+  EXPECT_EQ(SETTINGS.bookOrbitWhenAhead, 2) << "never rewritten";
+  EXPECT_EQ(SETTINGS.bookOrbitWhenBehind, 0);
+}
+
+TEST_F(PositionsDiffer, ManualSyncLeftWithBackOrStayNeverJumpsLater) {
+  SETTINGS.bookOrbitWhenAhead = 2;
+  SETTINGS.bookOrbitWhenBehind = 0;
+  localAt(0, 1, 2, 1800000000 - 600);
+  ASSERT_TRUE(ProgressSyncDeferred::stage(chapterStart(1)));
+  {
+    const ProgressSyncDeferred::ManualSyncChoice manual;
+    EXPECT_FALSE(ProgressSyncDeferred::applyForBook("/book.epub", renderer));
+  }
+  // Back on the sync screen: no answer. The next automatic trigger keeps, as the setting says.
+  EXPECT_FALSE(ProgressSyncDeferred::applyForBook("/book.epub", renderer));
+  EXPECT_EQ(ProgressSyncDeferred::lastApplyResult(), ProgressSyncDeferred::ApplyResult::Kept);
+  EXPECT_EQ(EpubReaderUtils::saves, 0);
+  EXPECT_EQ(EpubReaderUtils::spine, 0);
+  PositionDifferencePolicy::Kept kept;
+  ASSERT_TRUE(BookOrbitSyncStateStore::loadKept("/cache", std::string(32, 'c'), std::string(32, 'a'), kept));
+  EXPECT_FALSE(kept.answered);
+
+  // Stay answered on the sync screen: kept, answered, no write.
+  SetUp();
+  SETTINGS.bookOrbitWhenAhead = 2;
+  localAt(0, 1, 2, 1800000000 - 600);
+  ASSERT_TRUE(ProgressSyncDeferred::stage(chapterStart(1)));
+  {
+    const ProgressSyncDeferred::ManualSyncChoice manual;
+    EXPECT_FALSE(ProgressSyncDeferred::applyForBook("/book.epub", renderer));
+  }
+  ASSERT_EQ(ProgressSyncDeferred::answer("/book.epub", false), ProgressSyncDeferred::AnswerResult::Saved);
+  EXPECT_EQ(ProgressSyncDeferred::lastKeptDirection(), PositionDifferencePolicy::Direction::Ahead);
+  EXPECT_FALSE(APP_STATE.deferredProgress.valid());
+  EXPECT_EQ(EpubReaderUtils::saves, 0);
+  ASSERT_TRUE(BookOrbitSyncStateStore::loadKept("/cache", std::string(32, 'c'), std::string(32, 'a'), kept));
+  EXPECT_TRUE(kept.answered);
+}
+
+TEST_F(PositionsDiffer, ManualSyncKeepsJumpAskAndTheAccountGuardsAsBefore) {
+  // Behind set to Jump (the reported setting): a manual sync jumps at once, no question.
+  SETTINGS.bookOrbitWhenAhead = 2;
+  SETTINGS.bookOrbitWhenBehind = 0;
+  localAt(1, 0, 0, 1800000000 - 600);
+  ASSERT_TRUE(ProgressSyncDeferred::stage(chapterStart(0)));
+  {
+    const ProgressSyncDeferred::ManualSyncChoice manual;
+    EXPECT_TRUE(ProgressSyncDeferred::applyForBook("/book.epub", renderer));
+  }
+  EXPECT_EQ(EpubReaderUtils::spine, 0);
+
+  // Ask: asked as before, not marked as a Stay setting.
+  SetUp();
+  SETTINGS.bookOrbitWhenAhead = 1;
+  localAt(0, 1, 2, 1800000000 - 600);
+  ASSERT_TRUE(ProgressSyncDeferred::stage(chapterStart(1)));
+  ProgressSyncDeferred::PositionChoice choice;
+  {
+    const ProgressSyncDeferred::ManualSyncChoice manual;
+    EXPECT_FALSE(ProgressSyncDeferred::applyForBook("/book.epub", renderer));
+  }
+  ASSERT_TRUE(ProgressSyncDeferred::pendingChoice("/book.epub", choice));
+  EXPECT_FALSE(choice.stayIsTheSetting);
+
+  // Another account's staged remote: neither asked nor kept nor applied, manual or not.
+  SetUp();
+  SETTINGS.bookOrbitWhenAhead = 2;
+  localAt(0, 0, 0, 1800000000 - 600);
+  auto other = chapterStart(1);
+  other.owner = std::string(32, 'b');
+  ASSERT_TRUE(ProgressSyncDeferred::stage(other));
+  {
+    const ProgressSyncDeferred::ManualSyncChoice manual;
+    EXPECT_FALSE(ProgressSyncDeferred::applyForBook("/book.epub", renderer));
+  }
+  EXPECT_EQ(ProgressSyncDeferred::lastApplyResult(), ProgressSyncDeferred::ApplyResult::NotApplied);
+  EXPECT_FALSE(ProgressSyncDeferred::pendingChoice("/book.epub", choice));
+  EXPECT_EQ(EpubReaderUtils::saves, 0);
+
+  // The book-open path (readerSpine) never asks over Stay, even inside a manual scope.
+  SetUp();
+  SETTINGS.bookOrbitWhenAhead = 2;
+  localAt(0, 1, 2, 1800000000 - 600);
+  ASSERT_TRUE(ProgressSyncDeferred::stage(chapterStart(1)));
+  auto book = std::make_shared<Epub>("/book.epub", "/cache");
+  {
+    const ProgressSyncDeferred::ManualSyncChoice manual;
+    EXPECT_FALSE(ProgressSyncDeferred::readerSpine(book).has_value());
+  }
+  EXPECT_FALSE(APP_STATE.deferredProgress.valid()) << "kept at open, as the setting says";
+  EXPECT_EQ(EpubReaderUtils::saves, 0);
+}
+
+TEST(SyncReaderContract, OnlyTheManualSyncAsksOverAStaySetting) {
+  const auto read = [](const char* path) {
+    std::ifstream file(std::string(REPO_ROOT) + "/" + path);
+    return std::string(std::istreambuf_iterator<char>(file), {});
+  };
+  const std::string sync = read("src/util/BookOrbitAutoSync.cpp");
+  const size_t syncNowAt = sync.find("SyncNowResult syncNow(");
+  const size_t scopeAt = sync.find("const ProgressSyncDeferred::ManualSyncChoice manualSyncChoice;");
+  const size_t applyAt = sync.find("if (applyDeferred && !ProgressSyncDeferred::applyForBook(epubPath, renderer)) {");
+  ASSERT_NE(syncNowAt, std::string::npos);
+  ASSERT_NE(scopeAt, std::string::npos);
+  ASSERT_NE(applyAt, std::string::npos);
+  EXPECT_LT(syncNowAt, scopeAt);
+  EXPECT_LT(scopeAt, applyAt);
+  const std::string scope = "const ProgressSyncDeferred::ManualSyncChoice manualSyncChoice;";
+  EXPECT_EQ(sync.find("ManualSyncChoice", scopeAt + scope.size()), std::string::npos)
+      << "one scope, the last apply only";
+  EXPECT_EQ(sync.find("ManualSyncChoice"), scopeAt + scope.find("ManualSyncChoice"));
+  // No other caller anywhere creates one (the reader, close, sleep, timer and boot paths).
+  for (const char* path : {"src/main.cpp", "src/activities/ActivityManager.cpp",
+                           "src/activities/reader/EpubReaderActivity.cpp", "src/util/ReadingResumeSync.cpp",
+                           "src/activities/settings/BookOrbitManualSyncActivity.cpp"}) {
+    EXPECT_EQ(read(path).find("ManualSyncChoice"), std::string::npos) << path;
+  }
+  const std::string deferred = read("src/util/ProgressSyncDeferred.cpp");
+  const size_t readerSpineAt = deferred.find("std::optional<int> readerSpine(");
+  ASSERT_NE(readerSpineAt, std::string::npos);
+  const std::string open = deferred.substr(readerSpineAt, deferred.find("\n}\n", readerSpineAt) - readerSpineAt);
+  EXPECT_EQ(open.find("manualSync"), std::string::npos) << "the book open decides with the settings alone";
+}
+
 TEST(SyncReaderContract, PositionsDifferIsAskedOnlyInTheForegroundOncePerOpen) {
   const auto read = [](const char* path) {
     std::ifstream file(std::string(REPO_ROOT) + "/" + path);

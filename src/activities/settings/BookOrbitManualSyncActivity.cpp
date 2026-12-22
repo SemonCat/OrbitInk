@@ -3,6 +3,7 @@
 #include <GfxRenderer.h>
 #include <I18n.h>
 
+#include "CrossPointSettings.h"
 #include "CrossPointState.h"
 #include "MappedInputManager.h"
 #include "activities/util/PositionChoiceActivity.h"
@@ -31,9 +32,10 @@ void BookOrbitManualSyncActivity::performSync() {
   refreshBookState();
 }
 
-// Ask: the same question the reader asks, answered here with the physical buttons. Jump applies
-// now when the chapter is laid out (otherwise when the book opens, without asking again); Stay
-// keeps this device's place; Back changes nothing and the book asks again when opened.
+// Ask, and Stay on this screen only: the same question the reader asks, answered here with the
+// physical buttons. Jump applies now when the chapter is laid out (otherwise when the book opens,
+// without asking again); Stay keeps this device's place; Back changes nothing (under Ask the book
+// asks again when opened, under Stay the next automatic sync keeps the place as the setting says).
 void BookOrbitManualSyncActivity::askPositionChoice() {
   choiceShown = true;
   ProgressSyncDeferred::PositionChoice choice;
@@ -43,6 +45,7 @@ void BookOrbitManualSyncActivity::askPositionChoice() {
     return;
   }
   direction = choice.direction;
+  choiceStayIsTheSetting = choice.stayIsTheSetting;
   startActivityForResult(std::make_unique<PositionChoiceActivity>(renderer, mappedInput, choice),
                          [this](const ActivityResult& answer) {
                            using Result = BookOrbitAutoSync::SyncNowResult;
@@ -129,17 +132,26 @@ void BookOrbitManualSyncActivity::render(RenderLock&&) {
         renderer.drawCenteredText(UI_10_FONT_ID, top, tr(STR_BOOKORBIT_STATE_CONFLICT), true, EpdFontFamily::BOLD);
         renderer.drawCenteredText(UI_10_FONT_ID, top + height + 10, tr(STR_BOOKORBIT_SYNC_ACCOUNT_HELD));
         break;
-      case Result::KEPT_LOCAL:
+      case Result::KEPT_LOCAL: {
+        const bool ahead = direction == PositionDifferencePolicy::Direction::Ahead;
         renderer.drawCenteredText(UI_10_FONT_ID, top, tr(STR_POSITION_KEPT), true, EpdFontFamily::BOLD);
         renderer.drawCenteredText(UI_10_FONT_ID, top + height + 10,
-                                  direction == PositionDifferencePolicy::Direction::Ahead
-                                      ? tr(STR_BOOKORBIT_IS_AHEAD)
-                                      : tr(STR_BOOKORBIT_IS_BEHIND));
+                                  ahead ? tr(STR_BOOKORBIT_IS_AHEAD) : tr(STR_BOOKORBIT_IS_BEHIND));
+        // Kept because this direction is set to Stay: say how to follow BookOrbit from now on.
+        const auto setting = ahead ? PositionDifferencePolicy::fromStored(SETTINGS.bookOrbitWhenAhead, true,
+                                                                         PositionDifferencePolicy::DEFAULT_AHEAD)
+                                   : PositionDifferencePolicy::fromStored(SETTINGS.bookOrbitWhenBehind, true,
+                                                                         PositionDifferencePolicy::DEFAULT_BEHIND);
+        if (setting == PositionDifferencePolicy::Action::Stay) {
+          renderer.drawCenteredText(UI_10_FONT_ID, top + (height + 10) * 2, tr(STR_POSITION_KEPT_HINT));
+        }
         break;
+      }
       case Result::CHOICE_NEEDED:
         if (choiceDismissed) {
           renderer.drawCenteredText(UI_10_FONT_ID, top, tr(STR_POSITION_NOT_CHANGED), true, EpdFontFamily::BOLD);
-          renderer.drawCenteredText(UI_10_FONT_ID, top + height + 10, tr(STR_POSITION_ASK_AGAIN));
+          renderer.drawCenteredText(UI_10_FONT_ID, top + height + 10,
+                                    choiceStayIsTheSetting ? tr(STR_POSITION_STAY_KEEPS) : tr(STR_POSITION_ASK_AGAIN));
         } else {
           renderer.drawCenteredText(UI_10_FONT_ID, top,
                                     direction == PositionDifferencePolicy::Direction::Ahead
