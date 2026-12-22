@@ -431,6 +431,14 @@ bool SleepActivity::renderX3EpubCover(Epub& epub, const bool cropped) const {
   spec.bookSize = bookFileSize(epub.getPath());
   spec.orientation = static_cast<uint8_t>(renderer.getOrientation());
   if (spec.bookSize == 0 || !renderer.getFrameBuffer()) return false;
+  // Portrait target, as JpegToBmpConverter::jpegFileToBmpStream() sizes the legacy cover.
+  const int width = display.getDisplayHeight();
+  const int height = display.getDisplayWidth();
+  uint8_t levels[4];
+  sleepCoverPanelLevels(levels);
+  const std::string coverPath = contrast ? epub.getContrastCoverBmpPath(cropped, width, height)
+                                         : epub.getPanelCoverBmpPath(cropped, width, height, levels);
+  spec.sourceTag = sourceTag(coverPath);
 
   const std::string framePath = path(epub.getCachePath(), spec.kind, cropped);
   Reader reader;
@@ -456,13 +464,6 @@ bool SleepActivity::renderX3EpubCover(Epub& epub, const bool cropped) const {
     if (state != State::Absent) Storage.remove(framePath.c_str());
   }
 
-  // Portrait target, as JpegToBmpConverter::jpegFileToBmpStream() sizes the legacy cover.
-  const int width = display.getDisplayHeight();
-  const int height = display.getDisplayWidth();
-  uint8_t levels[4];
-  sleepCoverPanelLevels(levels);
-  const std::string coverPath = contrast ? epub.getContrastCoverBmpPath(cropped, width, height)
-                                         : epub.getPanelCoverBmpPath(cropped, width, height, levels);
   // A frame of another book at this path: the cover drawn for it is that book's as well.
   if (state == State::OtherBook) Storage.remove(coverPath.c_str());
   const cover_thumb::Box box{width, height, cropped};

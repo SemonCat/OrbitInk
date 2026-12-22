@@ -20,7 +20,8 @@ uint32_t get32(const uint8_t* at) { return get16(at) | static_cast<uint32_t>(get
 
 bool sameLayout(const Spec& a, const Spec& b) {
   return a.kind == b.kind && a.crop == b.crop && a.planes == b.planes && a.planeBytes == b.planeBytes &&
-         a.panelWidth == b.panelWidth && a.panelHeight == b.panelHeight && a.orientation == b.orientation;
+         a.panelWidth == b.panelWidth && a.panelHeight == b.panelHeight && a.orientation == b.orientation &&
+         a.sourceTag == b.sourceTag;
 }
 }  // namespace
 
@@ -37,6 +38,7 @@ void encodeTrailer(const Spec& spec, const uint32_t planeCrc[MAX_PLANES], uint8_
   put32(out + 16, spec.bookSize);
   for (uint8_t i = 0; i < MAX_PLANES; ++i) put32(out + 20 + 4 * i, i < spec.planes ? planeCrc[i] : 0);
   out[32] = spec.orientation;  // out[33..35] reserved (0)
+  put32(out + 36, spec.sourceTag);
   put32(out + SIGNED_BYTES, crc32Update(0, out, SIGNED_BYTES));
 }
 
@@ -58,6 +60,7 @@ bool decodeTrailer(const uint8_t in[TRAILER_BYTES], Trailer& out) {
   out.spec.bookSize = get32(in + 16);
   for (uint8_t i = 0; i < MAX_PLANES; ++i) out.planeCrc[i] = get32(in + 20 + 4 * i);
   out.spec.orientation = in[32];
+  out.spec.sourceTag = get32(in + 36);
   return in[33] == 0 && in[34] == 0 && in[35] == 0;
 }
 

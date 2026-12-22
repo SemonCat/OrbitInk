@@ -28,7 +28,7 @@ enum class Kind : uint8_t {
 
 constexpr uint8_t VERSION = 1;
 constexpr uint8_t MAX_PLANES = 3;
-constexpr size_t TRAILER_BYTES = 40;
+constexpr size_t TRAILER_BYTES = 44;
 
 struct Spec {
   Kind kind = Kind::Panel;
@@ -39,6 +39,9 @@ struct Spec {
   uint16_t panelHeight = 0;
   uint32_t bookSize = 0;     // the EPUB file's size: a different book at the same path invalidates
   uint8_t orientation = 0;   // GfxRenderer::getOrientation() the cover was drawn in
+  // sourceTag() of the cover BMP's versioned file name (cover_p1_..., cover_c1_...), so a new cover
+  // format, size or panel level set never reuses a frame drawn from the old one.
+  uint32_t sourceTag = 0;
 };
 
 inline uint8_t planesFor(const Kind kind) { return kind == Kind::Panel ? 3 : 1; }
@@ -71,13 +74,19 @@ inline uint32_t crc32Update(uint32_t crc, const uint8_t* data, size_t size) {
   return ~crc;
 }
 
+inline uint32_t sourceTag(const std::string& coverPath) {
+  const size_t slash = coverPath.find_last_of('/');
+  const size_t from = slash == std::string::npos ? 0 : slash + 1;
+  return crc32Update(0, reinterpret_cast<const uint8_t*>(coverPath.data()) + from, coverPath.size() - from);
+}
+
 inline uint64_t fileBytes(const Spec& spec) {
   return static_cast<uint64_t>(spec.planes) * spec.planeBytes + TRAILER_BYTES;
 }
 
 // "OISF", version, kind, crop, planes, planeBytes, panel width and height, book size, the plane
-// CRCs (unused slots 0), the orientation (byte 32, 33..35 zero), then the CRC of the 36 bytes
-// before it. Little endian.
+// CRCs (unused slots 0), the orientation (byte 32, 33..35 zero), the source tag, then the CRC of
+// the 40 bytes before it. Little endian. Bump VERSION when the way a cover is drawn changes.
 void encodeTrailer(const Spec& spec, const uint32_t planeCrc[MAX_PLANES], uint8_t out[TRAILER_BYTES]);
 bool decodeTrailer(const uint8_t in[TRAILER_BYTES], Trailer& out);
 

@@ -428,6 +428,7 @@ Spec x3Spec(const Kind kind, const bool crop, const uint32_t bookSize = 123456) 
   s.panelWidth = 792;
   s.panelHeight = 528;
   s.bookSize = bookSize;
+  s.sourceTag = sleep_frame::sourceTag("/.crosspoint/epub_1/cover_c1_fit_528x792.bmp");
   return s;
 }
 
@@ -504,6 +505,9 @@ TEST(SleepFrame, OnlyTheExactLayoutAndBookAreValid) {
   };
   const uint64_t size = sleep_frame::fileBytes(expected);
   EXPECT_EQ(size, 52272u + sleep_frame::TRAILER_BYTES);
+  EXPECT_EQ(sleep_frame::sourceTag("/a/b/cover_c1_fit_528x792.bmp"), sleep_frame::sourceTag("cover_c1_fit_528x792.bmp"))
+      << "the file name, not the directory";
+  EXPECT_NE(sleep_frame::sourceTag("cover_c1_fit_528x792.bmp"), sleep_frame::sourceTag("cover_p1_fit_528x792_0055aaff.bmp"));
   EXPECT_EQ(sleep_frame::classify(false, 0, false, {}, expected), State::Absent);
   EXPECT_EQ(sleep_frame::classify(true, size, true, trailerFor(expected), expected), State::Valid);
   EXPECT_EQ(sleep_frame::classify(true, size - 1, true, trailerFor(expected), expected), State::Invalid) << "torn";
@@ -523,6 +527,9 @@ TEST(SleepFrame, OnlyTheExactLayoutAndBookAreValid) {
   EXPECT_EQ(differs([](Spec& s) { s.panelWidth = 800; }), State::Invalid);
   EXPECT_EQ(differs([](Spec& s) { s.panelHeight = 480; }), State::Invalid);
   EXPECT_EQ(differs([](Spec& s) { s.orientation = 1; }), State::Invalid) << "drawn in another orientation";
+  EXPECT_EQ(differs([](Spec& s) { s.sourceTag = sleep_frame::sourceTag("/x/cover_c2_fit_528x792.bmp"); }),
+            State::Invalid)
+      << "drawn from another cover format";
   EXPECT_EQ(differs([](Spec& s) { s.bookSize = 654321; }), State::OtherBook) << "another book at this path";
   Spec broken = expected;
   broken.planes = 0;
@@ -729,6 +736,8 @@ TEST(X3SleepCoverWiring, AFrameIsProbedFirstAndAMissNeverBuildsTheBookIndex) {
   EXPECT_NE(x3.find("spec.bookSize = bookFileSize(epub.getPath());"), std::string::npos);
   EXPECT_NE(x3.find("spec.planeBytes = static_cast<uint32_t>(renderer.getBufferSize());"), std::string::npos);
   EXPECT_NE(x3.find("spec.orientation = static_cast<uint8_t>(renderer.getOrientation());"), std::string::npos);
+  EXPECT_NE(x3.find("spec.sourceTag = sourceTag(coverPath);"), std::string::npos);
+  EXPECT_LT(x3.find("spec.sourceTag = sourceTag(coverPath);"), probe) << "the frame is keyed on its source cover";
 }
 
 TEST(X3SleepCoverWiring, PlanesAreCapturedAsDrawnAndShownInTheSameRefreshOrder) {
