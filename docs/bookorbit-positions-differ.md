@@ -83,6 +83,10 @@ instead of being kept without a word. It adds one line, "Set to Stay here; you c
 - Back: nothing changes. The screen says "Position not changed / Kept by your setting; it will not
   jump by itself" (位置未變更 / 依設定留在這裡，不會自動跳轉) and the next automatic sync keeps the place.
 
+A question (and so its answer) belongs to the staged record it was asked about: its path, time,
+anchor, account and document, and the current book file's document. Another record taking the slot,
+even with the same path, time and anchor, withdraws it.
+
 Opening the book, close, sleep, timer and boot resume syncs still keep under Stay: nothing ever jumps
 past Stay by itself, and no setting is rewritten or upload forced. This also covers settings that
 were reversed under the old labels: the reader sees the newer place on the next manual sync and can
