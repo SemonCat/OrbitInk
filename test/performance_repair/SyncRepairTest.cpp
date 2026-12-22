@@ -1780,6 +1780,83 @@ TEST_F(PositionsDiffer, ManualSyncKeepsJumpAskAndTheAccountGuardsAsBefore) {
   EXPECT_EQ(EpubReaderUtils::saves, 0);
 }
 
+// Review: the question is bound to the record it was asked about. Another account's or document's
+// record taking the slot at the same path, timestamp and xpath, with the live account and document
+// switched to match it, never inherits the answer, whether it arrived through stage() or not.
+TEST_F(PositionsDiffer, AQuestionNeverPassesToAnotherAccountsOrDocumentsRecord) {
+  const std::string accountA(32, 'c'), accountB(32, 'b'), documentA(32, 'a'), documentB(32, 'd');
+  struct Variant {
+    const char* name;
+    std::string owner, document;
+    bool throughStage;
+  };
+  const Variant variants[] = {{"owner, staged", accountB, documentA, true},
+                              {"owner, slot replaced", accountB, documentA, false},
+                              {"document, staged", accountA, documentB, true},
+                              {"document, slot replaced", accountA, documentB, false}};
+  for (const Variant& v : variants) {
+    SetUp();
+    g_testBookOrbitOwner = accountA;
+    KOReaderDocumentId::identity = documentA;
+    SETTINGS.bookOrbitWhenAhead = 1;  // Ask
+    localAt(0, 1, 2, 1800000000 - 600);
+    ASSERT_TRUE(ProgressSyncDeferred::stage(chapterStart(1))) << v.name;
+    EXPECT_FALSE(ProgressSyncDeferred::applyForBook("/book.epub", renderer));
+    ProgressSyncDeferred::PositionChoice choice;
+    ASSERT_TRUE(ProgressSyncDeferred::pendingChoice("/book.epub", choice)) << v.name;
+
+    // The replacement: same path, timestamp and xpath; the live account and document now match it.
+    DeferredProgress other = chapterStart(1);
+    other.owner = v.owner;
+    other.document = v.document;
+    g_testBookOrbitOwner = v.owner;
+    KOReaderDocumentId::identity = v.document;
+    if (v.throughStage) {
+      ASSERT_TRUE(ProgressSyncDeferred::stage(other)) << v.name;
+    } else {
+      APP_STATE.deferredProgress = other;
+    }
+    EXPECT_FALSE(ProgressSyncDeferred::pendingChoice("/book.epub", choice)) << v.name;
+    EXPECT_EQ(ProgressSyncDeferred::answer("/book.epub", true), ProgressSyncDeferred::AnswerResult::NotAwaiting)
+        << v.name;
+    EXPECT_EQ(ProgressSyncDeferred::answer("/book.epub", false), ProgressSyncDeferred::AnswerResult::NotAwaiting)
+        << v.name;
+    EXPECT_FALSE(APP_STATE.deferredProgress.userChoseJump) << v.name << ": no consent carried over";
+    EXPECT_EQ(EpubReaderUtils::saves, 0) << v.name;
+    EXPECT_FALSE(HalStorage::hasTestFile("/cache/bosync_kept_" + v.owner + "_" + v.document + ".json")) << v.name;
+
+    // Whatever the slot holds now is decided by the existing rules, never through the old answer.
+    // Same account: the record for the replaced book file is discarded, or a record that matches it
+    // is asked afresh under Ask; nothing moves. Another account: the account rules as before (the
+    // other account's local place is held, then this account's record applies).
+    const bool applied = ProgressSyncDeferred::applyForBook("/book.epub", renderer);
+    if (v.owner == accountA) {
+      EXPECT_FALSE(applied) << v.name;
+      EXPECT_EQ(EpubReaderUtils::saves, 0) << v.name;
+      const auto r = ProgressSyncDeferred::lastApplyResult();
+      EXPECT_TRUE(r == ProgressSyncDeferred::ApplyResult::AwaitingChoice ||
+                  r == ProgressSyncDeferred::ApplyResult::NotApplied)
+          << v.name;
+    } else {
+      EXPECT_TRUE(applied) << v.name;
+    }
+  }
+  g_testBookOrbitOwner = accountA;
+  KOReaderDocumentId::identity = documentA;
+}
+
+TEST_F(PositionsDiffer, TheSameRecordStagedAgainKeepsNothingStaleEither) {
+  // Re-staging the very same record replaces nothing: the open question stays answerable.
+  SETTINGS.bookOrbitWhenAhead = 1;
+  localAt(0, 1, 2, 1800000000 - 600);
+  ASSERT_TRUE(ProgressSyncDeferred::stage(chapterStart(1)));
+  EXPECT_FALSE(ProgressSyncDeferred::applyForBook("/book.epub", renderer));
+  ASSERT_TRUE(ProgressSyncDeferred::stage(chapterStart(1)));
+  ProgressSyncDeferred::PositionChoice choice;
+  EXPECT_TRUE(ProgressSyncDeferred::pendingChoice("/book.epub", choice));
+  EXPECT_EQ(ProgressSyncDeferred::answer("/book.epub", true), ProgressSyncDeferred::AnswerResult::Saved);
+}
+
 TEST(SyncReaderContract, OnlyTheManualSyncAsksOverAStaySetting) {
   const auto read = [](const char* path) {
     std::ifstream file(std::string(REPO_ROOT) + "/" + path);

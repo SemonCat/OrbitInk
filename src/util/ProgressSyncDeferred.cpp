@@ -139,6 +139,10 @@ const char* directionName(const Direction direction) {
 struct Awaiting {
   bool active = false;
   std::string path;
+  // The account and book identity of the staged event the question was asked about: the slot can be
+  // replaced by another account's or document's record at the same path, timestamp and xpath.
+  std::string owner;
+  std::string document;
   uint64_t timestamp = 0;
   std::string xpath;
   std::string cachePath;
@@ -177,6 +181,8 @@ void awaitChoice(const DeferredProgress& deferred, const std::shared_ptr<Epub>& 
                  const bool localLegacy, const int remoteSpine, const bool stayIsTheSetting = false) {
   awaiting.active = true;
   awaiting.path = deferred.path;
+  awaiting.owner = deferred.owner;
+  awaiting.document = deferred.document;
   awaiting.timestamp = deferred.timestamp;
   awaiting.xpath = deferred.xpath;
   awaiting.cachePath = epub->getCachePath();
@@ -244,6 +250,10 @@ bool stage(const DeferredProgress& candidate) {
   if (!APP_STATE.deferredProgress.consider(candidate)) {
     return APP_STATE.deferredProgress.covers(candidate);
   }
+
+  // The slot now holds another record: a question asked about the one it replaced is withdrawn (an
+  // answer can only be given about the very record that was on screen).
+  if (awaiting.active) awaiting = {};
 
   // The Quick Resume frame and its skip-render flag belong to the open book (the one the next
   // resume shows). A candidate for another book (a timer retry of a closed book) leaves them.
@@ -342,8 +352,11 @@ namespace {
 bool stillAwaiting(const std::string& path) {
   const DeferredProgress& deferred = APP_STATE.deferredProgress;
   if (!awaiting.active || awaiting.path != path || deferred.provider != 2 || !deferred.forBook(path) ||
-      !ownerMatches(deferred) || deferred.timestamp != awaiting.timestamp || deferred.xpath != awaiting.xpath ||
-      deferred.userChoseJump) {
+      !ownerMatches(deferred) || deferred.owner != awaiting.owner || deferred.document != awaiting.document ||
+      deferred.timestamp != awaiting.timestamp || deferred.xpath != awaiting.xpath || deferred.userChoseJump ||
+      expectedDocument(deferred) != awaiting.document) {
+    // The slot, the account or the book file is no longer the one asked about: that question is gone.
+    if (awaiting.active && awaiting.path == path) awaiting = {};
     return false;
   }
   int spine = 0, page = 0, pages = 0;
