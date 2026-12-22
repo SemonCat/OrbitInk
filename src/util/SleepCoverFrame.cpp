@@ -2,6 +2,8 @@
 
 #include <Logging.h>
 
+#include <cstdint>
+
 namespace sleep_frame {
 namespace {
 constexpr uint8_t MAGIC[4] = {'O', 'I', 'S', 'F'};
@@ -39,6 +41,7 @@ void encodeTrailer(const Spec& spec, const uint32_t planeCrc[MAX_PLANES], uint8_
   for (uint8_t i = 0; i < MAX_PLANES; ++i) put32(out + 20 + 4 * i, i < spec.planes ? planeCrc[i] : 0);
   out[32] = spec.orientation;  // out[33..35] reserved (0)
   put32(out + 36, spec.sourceTag);
+  put32(out + 40, spec.bookDigest);
   put32(out + SIGNED_BYTES, crc32Update(0, out, SIGNED_BYTES));
 }
 
@@ -61,6 +64,7 @@ bool decodeTrailer(const uint8_t in[TRAILER_BYTES], Trailer& out) {
   for (uint8_t i = 0; i < MAX_PLANES; ++i) out.planeCrc[i] = get32(in + 20 + 4 * i);
   out.spec.orientation = in[32];
   out.spec.sourceTag = get32(in + 36);
+  out.spec.bookDigest = get32(in + 40);
   return in[33] == 0 && in[34] == 0 && in[35] == 0;
 }
 
@@ -70,12 +74,162 @@ State classify(const bool exists, const uint64_t fileSize, const bool trailerDec
   if (expected.planes == 0 || expected.planes > MAX_PLANES || expected.planeBytes == 0) return State::Invalid;
   if (fileSize != fileBytes(expected) || !trailerDecoded) return State::Invalid;
   if (trailer.version != VERSION || !sameLayout(trailer.spec, expected)) return State::Invalid;
-  return trailer.spec.bookSize == expected.bookSize ? State::Valid : State::OtherBook;
+  return trailer.spec.bookSize == expected.bookSize && trailer.spec.bookDigest == expected.bookDigest
+             ? State::Valid
+             : State::OtherBook;
 }
 
 std::string path(const std::string& cacheDir, const Kind kind, const bool crop) {
   return cacheDir + "/sleep_frame_" + (kind == Kind::Panel ? "panel" : "contrast") + (crop ? "_crop" : "_fit") +
          ".bin";
+}
+
+std::string coverBookPath(const std::string& cacheDir) { return cacheDir + "/sleep_cover_book.bin"; }
+
+// --- book identity ---------------------------------------------------------------------------------
+namespace {
+constexpr uint32_t EOCD_SIGNATURE = 0x06054B50;
+constexpr size_t EOCD_BYTES = 22;
+constexpr size_t CHUNK = 1024;
+
+// CRC of [from, from + bytes) of the file, read CHUNK bytes at a time into a stack buffer.
+bool hashRange(HalFile& file, const uint64_t from, uint64_t bytes, uint32_t& crc) {
+  uint8_t buffer[CHUNK];
+  if (!file.seek(static_cast<size_t>(from))) return false;
+  while (bytes > 0) {
+    const size_t n = bytes < CHUNK ? static_cast<size_t>(bytes) : CHUNK;
+    if (file.read(buffer, n) != static_cast<int>(n)) return false;
+    crc = crc32Update(crc, buffer, n);
+    bytes -= n;
+  }
+  return true;
+}
+
+// The end record's offset: the last signature with room for the record, searched in the last
+// `window` bytes, read backwards CHUNK bytes at a time (overlapping by the record size).
+bool findEndRecord(HalFile& file, const uint64_t size, const size_t window, uint64_t& at) {
+  if (size < EOCD_BYTES) return false;
+  const uint64_t lowest = size > window ? size - window : 0;
+  uint8_t buffer[CHUNK + EOCD_BYTES];
+  uint64_t end = size;  // search [start, end) for a record start with EOCD_BYTES after it
+  while (end > lowest) {
+    const uint64_t start = end - lowest > CHUNK ? end - CHUNK : lowest;
+    const uint64_t readEnd = end + EOCD_BYTES < size ? end + EOCD_BYTES : size;
+    const size_t n = static_cast<size_t>(readEnd - start);
+    if (!file.seek(static_cast<size_t>(start)) || file.read(buffer, n) != static_cast<int>(n)) return false;
+    for (size_t i = static_cast<size_t>(end - start); i-- > 0;) {
+      if (start + i + EOCD_BYTES > size) continue;
+      if (get32(buffer + i) == EOCD_SIGNATURE) {
+        at = start + i;
+        return true;
+      }
+    }
+    end = start;
+  }
+  return false;
+}
+}  // namespace
+
+bool bookIdentity(HalFile& file, BookId& out) {
+  out = {};
+  if (!file) return false;
+  const uint64_t size = file.fileSize();
+  if (size == 0 || size > UINT32_MAX) return false;
+  uint8_t sizeBytes[4];
+  put32(sizeBytes, static_cast<uint32_t>(size));
+  uint32_t crc = crc32Update(0, sizeBytes, 4);
+  uint64_t eocd = 0;
+  const bool found = findEndRecord(file, size, TAIL_PROBE, eocd) ||
+                     (size > TAIL_PROBE && findEndRecord(file, size, EOCD_MAX_SEARCH, eocd));
+  if (!found) {
+    // Not a readable ZIP end: the last TAIL_PROBE bytes stand in for it.
+    const uint64_t n = size < TAIL_PROBE ? size : TAIL_PROBE;
+    if (!hashRange(file, size - n, n, crc)) return false;
+  } else {
+    uint8_t record[EOCD_BYTES];
+    if (!file.seek(static_cast<size_t>(eocd)) || file.read(record, EOCD_BYTES) != static_cast<int>(EOCD_BYTES)) {
+      return false;
+    }
+    crc = crc32Update(crc, record, EOCD_BYTES);
+    const uint64_t cdSize = get32(record + 12);
+    const uint64_t cdOffset = get32(record + 16);
+    // A directory that fits before the end record (ZIP64 markers and damaged values do not): hashed
+    // whole or by its two ends. Otherwise the end record alone, plus the bytes just before it.
+    if (cdOffset + cdSize <= eocd) {
+      if (cdSize <= CD_HASH_LIMIT) {
+        if (!hashRange(file, cdOffset, cdSize, crc)) return false;
+      } else {
+        const uint64_t half = CD_HASH_LIMIT / 2;
+        if (!hashRange(file, cdOffset, half, crc) || !hashRange(file, cdOffset + cdSize - half, half, crc)) {
+          return false;
+        }
+      }
+    } else {
+      const uint64_t n = eocd < CD_HASH_LIMIT ? eocd : CD_HASH_LIMIT;
+      if (!hashRange(file, eocd - n, n, crc)) return false;
+    }
+  }
+  out.size = static_cast<uint32_t>(size);
+  out.digest = crc;
+  return true;
+}
+
+bool bookIdentity(const std::string& epubPath, BookId& out) {
+  out = {};
+  HalFile file;
+  if (!Storage.openFileForRead("SLP", epubPath, file)) return false;
+  const bool ok = bookIdentity(file, out);
+  file.close();
+  return ok;
+}
+
+namespace {
+constexpr uint8_t BOOK_MAGIC[4] = {'O', 'I', 'S', 'B'};
+constexpr size_t BOOK_RECORD_BYTES = 16;  // magic, size, digest, CRC of the first 12
+}  // namespace
+
+bool loadCoverBook(const std::string& cacheDir, BookId& out) {
+  out = {};
+  HalFile file;
+  const std::string p = coverBookPath(cacheDir);
+  if (!Storage.exists(p.c_str()) || !Storage.openFileForRead("SLP", p, file)) return false;
+  uint8_t raw[BOOK_RECORD_BYTES];
+  const bool read = file.fileSize() == BOOK_RECORD_BYTES &&
+                    file.read(raw, BOOK_RECORD_BYTES) == static_cast<int>(BOOK_RECORD_BYTES);
+  file.close();
+  if (!read) return false;
+  for (int i = 0; i < 4; ++i) {
+    if (raw[i] != BOOK_MAGIC[i]) return false;
+  }
+  if (get32(raw + 12) != crc32Update(0, raw, 12)) return false;
+  out.size = get32(raw + 4);
+  out.digest = get32(raw + 8);
+  return true;
+}
+
+bool saveCoverBook(const std::string& cacheDir, const BookId& id) {
+  uint8_t raw[BOOK_RECORD_BYTES];
+  for (int i = 0; i < 4; ++i) raw[i] = BOOK_MAGIC[i];
+  put32(raw + 4, id.size);
+  put32(raw + 8, id.digest);
+  put32(raw + 12, crc32Update(0, raw, 12));
+  const std::string p = coverBookPath(cacheDir);
+  const std::string temp = p + ".tmp";
+  HalFile file;
+  Storage.remove(temp.c_str());
+  if (!Storage.openFileForWrite("SLP", temp, file)) return false;
+  const bool written = file.write(raw, BOOK_RECORD_BYTES) == BOOK_RECORD_BYTES;
+  const bool closed = file.close();
+  if (!written || !closed) {
+    Storage.remove(temp.c_str());
+    return false;
+  }
+  Storage.remove(p.c_str());
+  if (!Storage.rename(temp.c_str(), p.c_str())) {
+    Storage.remove(temp.c_str());
+    return false;
+  }
+  return true;
 }
 
 // --- Reader ----------------------------------------------------------------------------------------

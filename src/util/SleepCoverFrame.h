@@ -26,9 +26,27 @@ enum class Kind : uint8_t {
   Contrast = 2,  // the Contrast filters: the 1-bit Contrast cover, one BW plane (inverted at draw)
 };
 
-constexpr uint8_t VERSION = 1;
+constexpr uint8_t VERSION = 2;  // 2: the book digest (BookId) joined the trailer
 constexpr uint8_t MAX_PLANES = 3;
-constexpr size_t TRAILER_BYTES = 44;
+constexpr size_t TRAILER_BYTES = 48;
+
+// The EPUB file a cover was made from. Epub's cache directory is named after the path alone, so a
+// book replaced at the same path shares it: the frame and the X3 cover BMPs are tied to this instead.
+// `digest` is a CRC-32 over the file size, the ZIP end-of-central-directory record and the central
+// directory (every entry's name, sizes and CRC-32), read in bounded pieces: the whole directory up
+// to CD_HASH_LIMIT bytes, else its first and last CD_HASH_LIMIT / 2 bytes. No entry is parsed or
+// inflated. A file without an end record hashes its last TAIL_PROBE bytes. Limit: a replacement
+// that keeps the size and changes only entries in the unread middle of a directory larger than
+// CD_HASH_LIMIT (roughly 400 entries) is not told apart.
+struct BookId {
+  uint32_t size = 0;
+  uint32_t digest = 0;
+  bool operator==(const BookId& o) const { return size == o.size && digest == o.digest; }
+  bool operator!=(const BookId& o) const { return !(*this == o); }
+};
+constexpr size_t TAIL_PROBE = 1024;            // first look for the end record
+constexpr size_t EOCD_MAX_SEARCH = 22 + 65535;  // the end record plus the longest ZIP comment
+constexpr size_t CD_HASH_LIMIT = 32 * 1024;
 
 struct Spec {
   Kind kind = Kind::Panel;
@@ -37,7 +55,8 @@ struct Spec {
   uint32_t planeBytes = 0;   // GfxRenderer::getBufferSize()
   uint16_t panelWidth = 0;   // HalDisplay::getDisplayWidth()/getDisplayHeight(), physical
   uint16_t panelHeight = 0;
-  uint32_t bookSize = 0;     // the EPUB file's size: a different book at the same path invalidates
+  uint32_t bookSize = 0;     // BookId of the EPUB file: a different book at the same path invalidates
+  uint32_t bookDigest = 0;
   uint8_t orientation = 0;   // GfxRenderer::getOrientation() the cover was drawn in
   // sourceTag() of the cover BMP's versioned file name (cover_p1_..., cover_c1_...), so a new cover
   // format, size or panel level set never reuses a frame drawn from the old one.
@@ -85,8 +104,9 @@ inline uint64_t fileBytes(const Spec& spec) {
 }
 
 // "OISF", version, kind, crop, planes, planeBytes, panel width and height, book size, the plane
-// CRCs (unused slots 0), the orientation (byte 32, 33..35 zero), the source tag, then the CRC of
-// the 40 bytes before it. Little endian. Bump VERSION when the way a cover is drawn changes.
+// CRCs (unused slots 0), the orientation (byte 32, 33..35 zero), the source tag, the book digest,
+// then the CRC of the 44 bytes before it. Little endian. Bump VERSION when the way a cover is drawn
+// changes.
 void encodeTrailer(const Spec& spec, const uint32_t planeCrc[MAX_PLANES], uint8_t out[TRAILER_BYTES]);
 bool decodeTrailer(const uint8_t in[TRAILER_BYTES], Trailer& out);
 
@@ -95,6 +115,18 @@ State classify(bool exists, uint64_t fileSize, bool trailerDecoded, const Traile
 
 // <cacheDir>/sleep_frame_<panel|contrast>_<crop|fit>.bin
 std::string path(const std::string& cacheDir, Kind kind, bool crop);
+
+// <cacheDir>/sleep_cover_book.bin: the BookId the X3 cover BMPs in that directory were made for.
+std::string coverBookPath(const std::string& cacheDir);
+
+// --- book identity (SleepCoverFrame.cpp) ----------------------------------------------------------
+// The digest over an already open file (bounded reads, see BookId). False: unreadable.
+bool bookIdentity(HalFile& file, BookId& out);
+bool bookIdentity(const std::string& epubPath, BookId& out);
+// The recorded BookId of a cache directory's X3 covers (false: none, or damaged), and recording one
+// (a .tmp file renamed into place).
+bool loadCoverBook(const std::string& cacheDir, BookId& out);
+bool saveCoverBook(const std::string& cacheDir, const BookId& id);
 
 // --- SD side (SleepCoverFrame.cpp) ----------------------------------------------------------------
 

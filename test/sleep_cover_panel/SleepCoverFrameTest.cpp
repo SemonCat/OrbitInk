@@ -428,6 +428,7 @@ Spec x3Spec(const Kind kind, const bool crop, const uint32_t bookSize = 123456) 
   s.panelWidth = 792;
   s.panelHeight = 528;
   s.bookSize = bookSize;
+  s.bookDigest = 0x5EED1234;
   s.sourceTag = sleep_frame::sourceTag("/.crosspoint/epub_1/cover_c1_fit_528x792.bmp");
   return s;
 }
@@ -476,6 +477,8 @@ TEST(SleepFrame, TrailerRoundTripsAndAnyDamagedByteIsRejected) {
   EXPECT_EQ(t.spec.panelWidth, 792);
   EXPECT_EQ(t.spec.panelHeight, 528);
   EXPECT_EQ(t.spec.bookSize, 123456u);
+  EXPECT_EQ(t.spec.bookDigest, 0x5EED1234u);
+  EXPECT_EQ(t.version, 2) << "the digest is a new trailer layout";
   EXPECT_EQ(t.planeCrc[2], 0x33333333u);
   EXPECT_EQ(t.spec.orientation, 0);
   Spec turned = spec;
@@ -514,7 +517,7 @@ TEST(SleepFrame, OnlyTheExactLayoutAndBookAreValid) {
   EXPECT_EQ(sleep_frame::classify(true, size + 1, true, trailerFor(expected), expected), State::Invalid);
   EXPECT_EQ(sleep_frame::classify(true, 0, false, {}, expected), State::Invalid) << "empty or unreadable";
   EXPECT_EQ(sleep_frame::classify(true, size, false, {}, expected), State::Invalid) << "trailer damaged";
-  EXPECT_EQ(sleep_frame::classify(true, size, true, trailerFor(expected, 2), expected), State::Invalid)
+  EXPECT_EQ(sleep_frame::classify(true, size, true, trailerFor(expected, 1), expected), State::Invalid)
       << "another format version";
   const auto differs = [&](auto edit) {
     Spec s = expected;
@@ -531,6 +534,8 @@ TEST(SleepFrame, OnlyTheExactLayoutAndBookAreValid) {
             State::Invalid)
       << "drawn from another cover format";
   EXPECT_EQ(differs([](Spec& s) { s.bookSize = 654321; }), State::OtherBook) << "another book at this path";
+  EXPECT_EQ(differs([](Spec& s) { s.bookDigest = 0x5EED1235; }), State::OtherBook)
+      << "another book of the same size at this path";
   Spec broken = expected;
   broken.planes = 0;
   EXPECT_EQ(sleep_frame::classify(true, size, true, trailerFor(expected), broken), State::Invalid);
@@ -684,6 +689,117 @@ TEST(SleepFrame, NoPlaneBuffersOfItsOwn) {
   EXPECT_LT(sizeof(sleep_frame::Writer), 256u);
 }
 
+// --- book identity --------------------------------------------------------------------------------
+
+sleep_frame::BookId idOf(const std::vector<uint8_t>& bytes) {
+  HalStorage::registerTestFile("/books/b.epub", bytes);
+  sleep_frame::BookId id;
+  EXPECT_TRUE(sleep_frame::bookIdentity("/books/b.epub", id));
+  return id;
+}
+
+class BookIdentity : public testing::Test {
+ protected:
+  void SetUp() override { HalStorage::resetTestFiles(); }
+};
+
+TEST_F(BookIdentity, AnEqualLengthBookWithOtherCoverBytesIsAnotherBook) {
+  // The review case: same path, same length, only the cover image bytes (and so its CRC) differ.
+  const auto a = epubWithCover("cover.png", "image/png", grayPng(16, 16, std::vector<uint8_t>(256, 40)));
+  const auto b = epubWithCover("cover.png", "image/png", grayPng(16, 16, std::vector<uint8_t>(256, 200)));
+  ASSERT_EQ(a.size(), b.size());
+  ASSERT_NE(a, b);
+  const auto idA = idOf(a), idB = idOf(b);
+  EXPECT_EQ(idA.size, idB.size);
+  EXPECT_NE(idA, idB);
+  EXPECT_EQ(idOf(a), idA) << "deterministic";
+}
+
+TEST_F(BookIdentity, OtherSizesCommentsAndTailsAreAllDistinctAndBounded) {
+  const auto a = epubWithCover("cover.png", "image/png", grayPng(8, 8, std::vector<uint8_t>(64, 40)));
+  auto commented = a;
+  commented[commented.size() - 2] = 5;  // EOCD comment length 5
+  for (const char c : {'h', 'e', 'l', 'l', 'o'}) commented.push_back(static_cast<uint8_t>(c));
+  auto notZip = std::vector<uint8_t>(5000, 0x41);
+  const auto idA = idOf(a), idC = idOf(commented), idN = idOf(notZip);
+  EXPECT_NE(idA, idC);
+  EXPECT_NE(idA.size, idC.size);
+  notZip[4999] = 0x42;  // a non-ZIP still has an identity from its tail
+  EXPECT_NE(idOf(notZip), idN);
+  sleep_frame::BookId none;
+  EXPECT_FALSE(sleep_frame::bookIdentity("/books/missing.epub", none));
+  HalStorage::registerTestFile("/books/empty.epub", {});
+  EXPECT_FALSE(sleep_frame::bookIdentity("/books/empty.epub", none));
+}
+
+TEST_F(BookIdentity, ALargeDirectoryIsReadInBoundedPiecesAndItsEndsCount) {
+  // 1200 entries: a central directory of about 70 KB, more than CD_HASH_LIMIT.
+  std::vector<std::pair<std::string, std::string>> files;
+  for (int i = 0; i < 1200; ++i) files.push_back({"OEBPS/chapter" + std::to_string(i) + ".xhtml", "x" + std::to_string(i)});
+  const auto big = zip(files);
+  HalStorage::registerTestFile("/books/b.epub", big);
+  sleep_frame::BookId id;
+  ASSERT_TRUE(sleep_frame::bookIdentity("/books/b.epub", id));
+  const size_t read = HalStorage::bytesRead("/books/b.epub");
+  EXPECT_LE(read, sleep_frame::CD_HASH_LIMIT + 2 * sleep_frame::TAIL_PROBE + 256) << "bounded";
+  // The first and the last entries are in the digest.
+  auto firstChanged = files;
+  firstChanged.front().second = "y0";
+  auto lastChanged = files;
+  lastChanged.back().second = "y1199";
+  EXPECT_NE(idOf(zip(firstChanged)), id);
+  EXPECT_NE(idOf(zip(lastChanged)), id);
+}
+
+TEST_F(BookIdentity, AnOrdinaryBookIsReadInAFewSmallPieces) {
+  const auto a = epubWithCover("cover.png", "image/png", grayPng(64, 64, std::vector<uint8_t>(4096, 40)));
+  HalStorage::registerTestFile("/books/b.epub", a);
+  sleep_frame::BookId id;
+  ASSERT_TRUE(sleep_frame::bookIdentity("/books/b.epub", id));
+  EXPECT_LE(HalStorage::bytesRead("/books/b.epub"), sleep_frame::TAIL_PROBE + 1024u)
+      << "the end record and a few hundred bytes of directory, no entry data";
+}
+
+TEST_F(BookIdentity, TheDirectoryRecordOfTheBookRoundTripsAndRejectsDamage) {
+  const std::string dir = "/.crosspoint/epub_1";
+  sleep_frame::BookId out;
+  EXPECT_FALSE(sleep_frame::loadCoverBook(dir, out)) << "none recorded yet";
+  const sleep_frame::BookId id{37882, 0xABCDEF01};
+  ASSERT_TRUE(sleep_frame::saveCoverBook(dir, id));
+  ASSERT_TRUE(sleep_frame::loadCoverBook(dir, out));
+  EXPECT_EQ(out, id);
+  EXPECT_FALSE(HalStorage::hasTestFile(sleep_frame::coverBookPath(dir) + ".tmp"));
+  auto bytes = HalStorage::readTestFile(sleep_frame::coverBookPath(dir));
+  for (size_t i = 0; i < bytes.size(); ++i) {
+    auto damaged = bytes;
+    damaged[i] ^= 0x01;
+    HalStorage::registerTestFile(sleep_frame::coverBookPath(dir), damaged);
+    EXPECT_FALSE(sleep_frame::loadCoverBook(dir, out)) << "byte " << i;
+  }
+  HalStorage::registerTestFile(sleep_frame::coverBookPath(dir), std::vector<uint8_t>(bytes.begin(), bytes.end() - 1));
+  EXPECT_FALSE(sleep_frame::loadCoverBook(dir, out)) << "truncated";
+  HalStorage::setWriteFailure(sleep_frame::coverBookPath(dir) + ".tmp", 4);
+  EXPECT_FALSE(sleep_frame::saveCoverBook(dir, id)) << "a short write records nothing";
+  EXPECT_FALSE(HalStorage::hasTestFile(sleep_frame::coverBookPath(dir) + ".tmp"));
+}
+
+TEST_F(SleepFrameIo, AFrameOfAnEqualLengthReplacementIsNotShown) {
+  const auto a = epubWithCover("cover.png", "image/png", grayPng(16, 16, std::vector<uint8_t>(256, 40)));
+  const auto b = epubWithCover("cover.png", "image/png", grayPng(16, 16, std::vector<uint8_t>(256, 200)));
+  Spec spec = x3Spec(Kind::Contrast, true);
+  const auto idA = idOf(a);
+  spec.bookSize = idA.size;
+  spec.bookDigest = idA.digest;
+  ASSERT_TRUE(writeFrame(FRAME, spec));
+  const auto idB = idOf(b);
+  Spec now = spec;
+  now.bookSize = idB.size;
+  now.bookDigest = idB.digest;
+  sleep_frame::Reader reader;
+  EXPECT_EQ(reader.open(FRAME, now), State::OtherBook);
+  EXPECT_EQ(reader.open(FRAME, spec), State::Valid) << "the book it was drawn for still matches";
+}
+
 // --- SleepActivity wiring (needs the renderer and the panel; checked against the source) ----------
 
 std::string body(const std::string& text, const char* signature) {
@@ -695,8 +811,8 @@ std::string body(const std::string& text, const char* signature) {
 TEST(X3SleepCoverWiring, OnlyTheX3TakesTheFrameCacheAndTheLegacyCoverStaysTheFallback) {
   const std::string sleep = source("/src/activities/boot_sleep/SleepActivity.cpp");
   const auto x3 = sleep.find("const bool x3Cover = gpio.deviceIsX3();");
-  const auto tried = sleep.find("if (x3Cover && renderX3EpubCover(lastEpub, cropped)) return;");
-  const auto load = sleep.find("lastEpub.load(true, true)");
+  const auto tried = sleep.find("const X3Cover x3 = renderX3EpubCover(lastEpub, cropped);");
+  const auto load = sleep.find("if (!(x3Cover ? lastEpub.loadMetadataOnly() : lastEpub.load(true, true))) {");
   const auto panel = sleep.find("if (!x3Cover && SETTINGS.sleepScreenCoverFilter == "
                                 "CrossPointSettings::SLEEP_SCREEN_COVER_FILTER::NO_FILTER &&");
   const auto legacy = sleep.find("lastEpub.generateCoverBmp(cropped)");
@@ -705,6 +821,9 @@ TEST(X3SleepCoverWiring, OnlyTheX3TakesTheFrameCacheAndTheLegacyCoverStaysTheFal
   EXPECT_LT(tried, load) << "a frame hit never loads the book's metadata";
   EXPECT_LT(load, panel);
   EXPECT_LT(panel, legacy) << "the legacy cover is still the fallback";
+  // An unconfirmed book gets no cached cover; the X3 fallback reads the book's own OPF, not book.bin.
+  EXPECT_NE(sleep.find("if (x3 == X3Cover::NoCover) return (this->*renderNoCoverSleepScreen)();", tried),
+            std::string::npos);
   // The X4C build has no X3 at all; the combined C3 build decides from the fingerprinted board.
   const std::string hal = source("/lib/hal/HalGPIO.h");
   EXPECT_NE(hal.find("#if defined(ORBITINK_TARGET_X4C) && ORBITINK_TARGET_X4C\n  static constexpr bool deviceIsX3() { "
@@ -714,26 +833,52 @@ TEST(X3SleepCoverWiring, OnlyTheX3TakesTheFrameCacheAndTheLegacyCoverStaysTheFal
 
 TEST(X3SleepCoverWiring, AFrameIsProbedFirstAndAMissNeverBuildsTheBookIndex) {
   const std::string sleep = source("/src/activities/boot_sleep/SleepActivity.cpp");
-  const std::string x3 = body(sleep, "bool SleepActivity::renderX3EpubCover(");
+  const std::string x3 = body(sleep, "SleepActivity::X3Cover SleepActivity::renderX3EpubCover(");
   ASSERT_FALSE(x3.empty());
   const auto probe = x3.find("const State state = reader.open(framePath, spec);");
   const auto shown = x3.find("renderSleepFrame(reader, spec, framePath, shown)");
-  const auto metadata = x3.find("epub.load(/*buildIfMissing=*/false, /*skipLoadingCss=*/true)");
+  const auto identity = x3.find("!bookIdentity(epub.getPath(), book)");
   const auto opfOnly = x3.find("epub.loadMetadataOnly()");
+  const auto metadata = opfOnly;
   const auto capture = x3.find("renderBitmapSleepScreen(bitmap, false, writer.active() ? &writer : nullptr);");
   const auto commit = x3.find("writer.commit()");
-  for (const auto at : {probe, shown, metadata, opfOnly, capture, commit}) ASSERT_NE(at, std::string::npos);
+  for (const auto at : {identity, probe, shown, metadata, opfOnly, capture, commit}) ASSERT_NE(at, std::string::npos);
+  EXPECT_LT(identity, probe) << "the book identity keys the frame";
   EXPECT_LT(probe, shown);
   EXPECT_LT(shown, metadata);
   EXPECT_LT(metadata, capture);
   EXPECT_LT(capture, commit);
   EXPECT_EQ(x3.find("load(true"), std::string::npos) << "never a full book.bin build for a cover";
-  EXPECT_EQ(x3.find("buildIfMissing=*/true"), std::string::npos);
-  // A frame of another book also drops that book's cover; a broken frame is removed.
-  EXPECT_NE(x3.find("if (state == State::OtherBook) Storage.remove(coverPath.c_str());"), std::string::npos);
+  EXPECT_EQ(x3.find("epub.load("), std::string::npos) << "never book.bin: it may describe a replaced book";
   EXPECT_NE(x3.find("if (state != State::Absent) Storage.remove(framePath.c_str());"), std::string::npos);
-  // Identity: the book file's size, read for every X3 cover.
-  EXPECT_NE(x3.find("spec.bookSize = bookFileSize(epub.getPath());"), std::string::npos);
+  // Identity: size and the bounded ZIP digest, read for every X3 cover, in the frame trailer.
+  EXPECT_NE(x3.find("spec.bookSize = book.size;"), std::string::npos);
+  EXPECT_NE(x3.find("spec.bookDigest = book.digest;"), std::string::npos);
+  // The cover BMPs are trusted only after the directory records this book; otherwise every sleep
+  // cover there is removed first (and nothing else).
+  const auto check = x3.find("if (!loadCoverBook(dir, recorded) || recorded != book) {");
+  const auto record = x3.find("!saveCoverBook(dir, book)");
+  const auto coverProbe = x3.find("auto coverState = cover_thumb::probe(coverPath, box);");
+  ASSERT_NE(check, std::string::npos);
+  ASSERT_NE(record, std::string::npos);
+  ASSERT_NE(coverProbe, std::string::npos);
+  EXPECT_LT(probe, check) << "a frame of this book needs no cover check";
+  EXPECT_LT(check, record);
+  EXPECT_LT(record, coverProbe) << "no cover BMP is probed before the book is confirmed";
+  const std::string reset = x3.substr(check, record - check);
+  for (const char* gone : {"path(dir, Kind::Panel, true)", "path(dir, Kind::Panel, false)",
+                           "path(dir, Kind::Contrast, true)", "path(dir, Kind::Contrast, false)",
+                           "epub.getContrastCoverBmpPath(true, width, height)",
+                           "epub.getContrastCoverBmpPath(false, width, height)",
+                           "epub.getPanelCoverBmpPath(true, width, height, levels)",
+                           "epub.getPanelCoverBmpPath(false, width, height, levels)", "epub.getCoverBmpPath(true)",
+                           "epub.getCoverBmpPath(false)"}) {
+    EXPECT_NE(reset.find(gone), std::string::npos) << gone;
+  }
+  for (const char* kept : {"progress", "section", "book.bin", "removeDir", "clearCache"}) {
+    EXPECT_EQ(reset.find(kept), std::string::npos) << kept << " is never removed here";
+  }
+  EXPECT_NE(x3.find("return X3Cover::NoCover;", check), std::string::npos) << "an uncleared directory trusts nothing";
   EXPECT_NE(x3.find("spec.planeBytes = static_cast<uint32_t>(renderer.getBufferSize());"), std::string::npos);
   EXPECT_NE(x3.find("spec.orientation = static_cast<uint8_t>(renderer.getOrientation());"), std::string::npos);
   EXPECT_NE(x3.find("spec.sourceTag = sourceTag(coverPath);"), std::string::npos);

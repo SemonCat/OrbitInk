@@ -23,8 +23,13 @@ class SleepActivity final : public Activity {
   void renderCoverSleepScreen() const;
   bool renderPanelCoverSleepScreen(const Epub& epub, bool cropped) const;
   // X3 EPUB cover: the frame cache, else the X3 cover kind (panel or Contrast) drawn from its BMP
-  // and saved as a frame. False leaves the cover to the shared path below it (legacy fallback).
-  bool renderX3EpubCover(Epub& epub, bool cropped) const;
+  // and saved as a frame, all tied to the book file's identity (SleepCoverFrame.h).
+  enum class X3Cover : uint8_t {
+    Shown,     // the cover is on screen
+    Fallback,  // not shown; the directory's covers are this book's (or gone): legacy cover from the OPF
+    NoCover,   // the book file or its cache could not be confirmed: no cached cover at all
+  };
+  X3Cover renderX3EpubCover(Epub& epub, bool cropped) const;
   bool renderSleepFrame(sleep_frame::Reader& reader, const sleep_frame::Spec& spec, const std::string& framePath,
                         bool& shown) const;
   // `capture`: the X3 frame-cache miss saves each plane it draws (before any invert or refresh).
