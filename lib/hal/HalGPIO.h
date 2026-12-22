@@ -113,6 +113,21 @@ class HalGPIO {
   // reset is false. Raw reset/wake reads, no I/O.
   bool isDeepSleepButtonWake() const;
 
+  // The boot keys as the hardware reads them right now, before any debounce: both Xteink ADC ladder
+  // readings (InputManager::readButtonAdc(), -1 when unavailable) and the power pin. C3 Xteink
+  // ADC-ladder boards only (the X3 boot-key settle, src/util/WakeChordSettle.h); false elsewhere,
+  // with the fields left at -1 / false.
+  struct BootKeyRaw {
+    int ladder1 = -1;    // Back / Confirm / Left / Right
+    int ladder2 = -1;    // Up / Down
+    bool power = false;  // the power pin at its active level
+  };
+  bool readBootKeyRaw(BootKeyRaw& out);
+  // update(), with the SDK's own sample bracketed by readBootKeyRaw() just before and just after it
+  // (before the USB check), so a boot key down at that sample is in at least one raw reading. Returns
+  // readBootKeyRaw()'s result (both readings).
+  bool updateBracketed(BootKeyRaw& before, BootKeyRaw& after);
+
   // Button indices
   static constexpr uint8_t BTN_BACK = 0;
   static constexpr uint8_t BTN_CONFIRM = 1;

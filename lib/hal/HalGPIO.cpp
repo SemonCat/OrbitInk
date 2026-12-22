@@ -237,6 +237,35 @@ bool HalGPIO::wasAnyReleased() const { return inputMgr.wasAnyReleased(); }
 
 bool HalGPIO::isDebouncePending() const { return inputMgr.isDebouncePending(); }
 
+bool HalGPIO::updateBracketed(BootKeyRaw& before, BootKeyRaw& after) {
+  const bool readBefore = readBootKeyRaw(before);
+  inputMgr.update();
+  const bool readAfter = readBootKeyRaw(after);
+  const bool connected = isUsbConnected();
+  usbStateChanged = (connected != lastUsbConnected);
+  lastUsbConnected = connected;
+  return readBefore && readAfter;
+}
+
+bool HalGPIO::readBootKeyRaw(BootKeyRaw& out) {
+  out = {};
+#if FREEINK_MCU_C3
+  if (BoardConfig::ACTIVE.inputStyle != BoardConfig::InputStyle::XteinkAdcLadder) return false;
+  InputManager::ButtonAdcSample group1;
+  InputManager::ButtonAdcSample group2;
+  inputMgr.readButtonAdc(group1, group2);
+  out.ladder1 = group1.raw;
+  out.ladder2 = group2.raw;
+  const int powerPin = BoardConfig::ACTIVE.input.power;
+  if (powerPin >= 0) {
+    out.power = digitalRead(powerPin) == (BoardConfig::ACTIVE.input.powerActiveHigh ? HIGH : LOW);
+  }
+  return true;
+#else
+  return false;
+#endif
+}
+
 unsigned long HalGPIO::getHeldTime() const { return inputMgr.getHeldTime(); }
 
 unsigned long HalGPIO::getPowerButtonHeldTime() const { return inputMgr.getPowerButtonHeldTime(); }

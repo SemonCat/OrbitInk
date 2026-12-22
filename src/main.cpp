@@ -730,8 +730,18 @@ namespace {
 // wake_chord::settleEarly()/settleEarlyX3()'s view of the real buttons: the same reads setup()
 // decides with.
 struct WakeChordGpio {
+  // The raw readings around the last refresh's SDK sample (HalGPIO::updateBracketed()).
+  mutable HalGPIO::BootKeyRaw before;
+  mutable HalGPIO::BootKeyRaw after;
+  mutable bool rawRead = false;
   uint32_t now() const { return millis(); }
-  void refresh() const { gpio.update(); }
+  void refresh() const {
+    if (device_target::X4C) {
+      gpio.update();  // the X4C path, unchanged: it reads no raw ladders
+    } else {
+      rawRead = gpio.updateBracketed(before, after);
+    }
+  }
   void wait(const uint32_t ms) const { delay(ms); }
   wake_chord::Keys keys() const {
     wake_chord::Keys k;
@@ -742,6 +752,15 @@ struct WakeChordGpio {
     for (uint8_t button = HalGPIO::BTN_BACK; button <= HalGPIO::BTN_DOWN; ++button) {
       k.anyFrontOrSideKey = k.anyFrontOrSideKey || gpio.isPressed(button);
     }
+    // The X3 decision needs both ladders positively idle on both sides of the SDK's sample.
+    k.rawRead = rawRead;
+    k.ladder1Before = before.ladder1;
+    k.ladder2Before = before.ladder2;
+    k.ladder1After = after.ladder1;
+    k.ladder2After = after.ladder2;
+    k.powerBefore = before.power;
+    k.powerAfter = after.power;
+    k.powerCommitted = gpio.isPressed(HalGPIO::BTN_POWER);
     return k;
   }
 };
@@ -922,7 +941,8 @@ void setup() {
     // Back or a pending debounce keeps the full window below, still counted from the first sample.
     // Back therefore has to be held from the POWER press: one pressed after this point is not seen.
     // X3: only a known deep-sleep button wake of a fingerprinted X3 decides early, after three
-    // refreshes >= 10 ms apart that all find no front or side key held and no debounce pending
+    // refreshes >= 10 ms apart that are all clean, the first included: both ADC ladders read idle,
+    // no front or side key committed, and no debounce pending except the power pin's own
     // (the keys share ADC ladders, see WakeChordSettle.h). A cold power-on, the combined
     // build's X4 or an unidentified board, any held key (UP for recovery, Back for Safe Home or a
     // mapped Back) or a pending debounce keeps the full window, counted from the first sample.

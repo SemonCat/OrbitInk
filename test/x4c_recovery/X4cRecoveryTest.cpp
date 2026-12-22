@@ -1180,13 +1180,18 @@ struct X3WakeBoot {
   uint8_t mappedBackKey = KEY_BACK;
   uint32_t refreshCost = 0;   // one gpio.update(): two analogRead()s and a digitalRead()
   uint32_t delayShortBy = 0;  // delay() may return up to one FreeRTOS tick early
+  bool rawAvailable = true;   // HalGPIO::readBootKeyRaw() succeeds (C3 ADC-ladder board)
   std::vector<uint32_t> samples;
+  Ladders before, after;      // HalGPIO::updateBracketed(): raw reads around the SDK's sample
 
   uint32_t now() const { return t; }
+  // main.cpp's refresh(): a raw read, the SDK's update() sampling midway through its cost, a raw read.
   void refresh() {
     samples.push_back(t);
-    sdk.update(t, ladderState(raw(t - start)));
+    before = raw(t - start);
+    sdk.update(t + refreshCost / 2, ladderState(raw(t + refreshCost / 2 - start)));
     t += refreshCost;
+    after = raw(t - start);
   }
   void wait(const uint32_t ms) { t += ms > delayShortBy ? ms - delayShortBy : 1; }
   wake_chord::Keys keys() const {  // main.cpp's WakeChordGpio::keys()
@@ -1196,6 +1201,16 @@ struct X3WakeBoot {
     k.debouncePending = sdk.debouncePending();
     k.up = sdk.currentState & KEY_UP;
     k.anyFrontOrSideKey = sdk.currentState & 0x3F;
+    k.rawRead = rawAvailable;
+    if (rawAvailable) {
+      k.ladder1Before = before.adc1;
+      k.ladder2Before = before.adc2;
+      k.ladder1After = after.adc1;
+      k.ladder2After = after.adc2;
+      k.powerBefore = before.power;
+      k.powerAfter = after.power;
+    }
+    k.powerCommitted = sdk.currentState & KEY_POWER;
     return k;
   }
 };
@@ -1451,22 +1466,149 @@ TEST(X3WakeSettle, RefreshesAreAtLeastTheGapApartHoweverLongAnUpdateTakes) {
       }
     }
   }
-  wake_chord::Keys k;
+  wake_chord::Keys clean;  // both ladders read idle around the sample, nothing committed
+  clean.rawRead = true;
+  clean.ladder1Before = clean.ladder2Before = clean.ladder1After = clean.ladder2After = 4095;
+  wake_chord::Keys k = clean;
   EXPECT_TRUE(wake_chord::decidesEarlyX3(k));
+  EXPECT_FALSE(wake_chord::decidesEarlyX3(wake_chord::Keys{})) << "no raw reading: never early";
+  EXPECT_TRUE(wake_chord::decidesEarly(wake_chord::Keys{})) << "the X4C decision never reads the raw fields";
   k.up = true;
   EXPECT_FALSE(wake_chord::decidesEarlyX3(k));
   EXPECT_TRUE(wake_chord::decidesEarly(k)) << "the X4C decision never reads the X3-only fields";
-  k = {};
+  k = clean;
   k.anyFrontOrSideKey = true;
   EXPECT_FALSE(wake_chord::decidesEarlyX3(k));
   EXPECT_TRUE(wake_chord::decidesEarly(k));
   for (const auto field : {&wake_chord::Keys::physicalBack, &wake_chord::Keys::mappedBack,
                            &wake_chord::Keys::debouncePending}) {
-    k = {};
+    k = clean;
     k.*field = true;
     EXPECT_FALSE(wake_chord::decidesEarlyX3(k));
   }
   EXPECT_EQ(wake_chord::X3_REFRESHES, 3u);
+}
+
+// Review regression (4901 replay): a key down at the first sample, up at the next two, then held
+// from 30 ms. The first sample's pending change must count: the full settle runs and the boot is
+// recovery (UP) or Safe Home (Back), as on 4901.
+Ladders upFirstSampleThenHeldFrom30(const uint32_t ms) { return {IDLE_ADC, ms < 3 || ms >= 30 ? ADC_UP : IDLE_ADC, true}; }
+Ladders backFirstSampleThenHeldFrom30(const uint32_t ms) { return {ms < 3 || ms >= 30 ? ADC_BACK : IDLE_ADC, IDLE_ADC, true}; }
+Ladders confirmFirstSampleOnly(const uint32_t ms) { return {ms < 3 ? ADC_CONFIRM : IDLE_ADC, IDLE_ADC, true}; }
+
+TEST(X3WakeSettle, AKeySeenOnlyAtTheFirstSampleKeepsTheFullSettle) {
+  int i = 0;
+  for (const WakeRun& run : WAKE_RUNS) {  // includes the millis() wrap
+    for (const uint8_t cached : {static_cast<uint8_t>(0), KEY_POWER}) {
+      const auto upLegacy = legacyX3(x3Boot(run, upFirstSampleThenHeldFrom30, cached));
+      const auto up = candidateX3(x3Boot(run, upFirstSampleThenHeldFrom30, cached));
+      expectSameX3Boot(upLegacy, up, i);
+      EXPECT_TRUE(upLegacy.recovery) << "4901 enters recovery, run " << i;
+      EXPECT_TRUE(up.recovery) << "run " << i;
+      EXPECT_FALSE(up.settledEarly) << "run " << i;
+      EXPECT_GE(up.chordWaitMs, wake_chord::FULL_SETTLE_MS) << "counted from the first sample";
+
+      const auto backLegacy = legacyX3(x3Boot(run, backFirstSampleThenHeldFrom30, cached));
+      const auto back = candidateX3(x3Boot(run, backFirstSampleThenHeldFrom30, cached));
+      expectSameX3Boot(backLegacy, back, i);
+      EXPECT_TRUE(backLegacy.safeHome) << "run " << i;
+      EXPECT_TRUE(back.safeHome) << "run " << i;
+      EXPECT_FALSE(back.settledEarly) << "run " << i;
+      EXPECT_GE(back.chordWaitMs, wake_chord::FULL_SETTLE_MS);
+
+      // A transient at the first sample alone also waits it out (and boots normally).
+      const auto pulse = candidateX3(x3Boot(run, confirmFirstSampleOnly, cached));
+      expectSameX3Boot(legacyX3(x3Boot(run, confirmFirstSampleOnly, cached)), pulse, i);
+      EXPECT_FALSE(pulse.settledEarly) << "run " << i;
+      EXPECT_FALSE(pulse.recovery || pulse.safeHome || pulse.mappedBack);
+    }
+    ++i;
+  }
+}
+
+int g_ladder1 = IDLE_ADC, g_ladder2 = IDLE_ADC;
+Ladders fixedLadders(uint32_t) { return {g_ladder1, g_ladder2, true}; }
+
+TEST(X3WakeSettle, OnlyAPositivelyIdleReadingOfBothLaddersDecidesEarly) {
+  // The SDK reads a value at or below 3900 as a key (getButtonFromADC()); 3901..4095 is idle. A
+  // missing reading (-1, readButtonAdc() without a ladder), an out-of-range one, or a failed raw read
+  // never decides early, even when the debounced state shows nothing.
+  struct Case {
+    int ladder1, ladder2;
+    bool early;
+  };
+  const Case cases[] = {{4095, 4095, true}, {3901, 3901, true},  {3901, 4095, true},  {3900, 4095, false},
+                        {4095, 3900, false}, {-1, 4095, false},  {4095, -1, false},   {4096, 4095, false},
+                        {0, 4095, false},    {3899, 3899, false}};
+  for (const WakeRun& run : WAKE_RUNS) {
+    for (const Case& c : cases) {
+      g_ladder1 = c.ladder1;
+      g_ladder2 = c.ladder2;
+      const auto o = candidateX3(x3Boot(run, fixedLadders, KEY_POWER));
+      EXPECT_EQ(o.settledEarly, c.early) << c.ladder1 << "/" << c.ladder2;
+      if (!c.early) EXPECT_GE(o.chordWaitMs, wake_chord::FULL_SETTLE_MS);
+    }
+    X3WakeBoot noRaw = x3Boot(run, idle, KEY_POWER);
+    noRaw.rawAvailable = false;
+    const auto o = candidateX3(noRaw);
+    EXPECT_FALSE(o.settledEarly) << "no raw reading: never early";
+    EXPECT_GE(o.chordWaitMs, wake_chord::FULL_SETTLE_MS);
+  }
+  g_ladder1 = g_ladder2 = IDLE_ADC;
+  wake_chord::Keys k;
+  k.rawRead = true;
+  k.ladder1Before = k.ladder2Before = k.ladder1After = k.ladder2After = 4095;
+  EXPECT_TRUE(wake_chord::decidesEarlyX3(k));
+  for (int* field : {&k.ladder1Before, &k.ladder2Before, &k.ladder1After, &k.ladder2After}) {
+    *field = 3900;
+    EXPECT_FALSE(wake_chord::decidesEarlyX3(k)) << "a key in either reading";
+    *field = 4095;
+  }
+  k.debouncePending = true;  // pending, POWER committed and raw alike: not explained by the power pin
+  EXPECT_FALSE(wake_chord::decidesEarlyX3(k));
+  k.powerBefore = k.powerAfter = true;  // the power pin differs from its committed state, steadily
+  EXPECT_TRUE(wake_chord::decidesEarlyX3(k));
+  k.powerBefore = false;  // the power pin itself changed across the sample: not a clean read
+  EXPECT_FALSE(wake_chord::decidesEarlyX3(k));
+  EXPECT_TRUE(wake_chord::ladderIdle(wake_chord::LADDER_IDLE_MIN));
+  EXPECT_FALSE(wake_chord::ladderIdle(wake_chord::LADDER_IDLE_MIN - 1));
+  EXPECT_EQ(wake_chord::LADDER_IDLE_MIN, ADC_NO_BUTTON + 1);
+}
+
+// The power pin alone in flight (pressed, or released, but not yet committed): still an ordinary,
+// early wake. The release that follows is the same one 4901 saw.
+Ladders powerReleasedAt4(const uint32_t ms) { return {IDLE_ADC, IDLE_ADC, ms < 4}; }
+Ladders powerPressedAt15(const uint32_t ms) { return {IDLE_ADC, IDLE_ADC, ms >= 15}; }
+
+TEST(X3WakeSettle, OnlyThePowerPinInFlightStillDecidesEarly) {
+  int i = 0;
+  for (const WakeRun& run : WAKE_RUNS) {
+    for (const auto raw : {powerOnly, idle, powerReleasedAt4, powerPressedAt15}) {
+      for (const uint8_t cached : {static_cast<uint8_t>(0), KEY_POWER}) {
+        const auto legacy = legacyX3(x3Boot(run, raw, cached));
+        const auto candidate = candidateX3(x3Boot(run, raw, cached));
+        EXPECT_TRUE(candidate.settledEarly) << "run " << i << " cached " << int(cached);
+        EXPECT_FALSE(candidate.recovery || candidate.safeHome || candidate.mappedBack);
+        EXPECT_EQ(candidate.recovery, legacy.recovery);
+        EXPECT_EQ(candidate.safeHome, legacy.safeHome);
+        EXPECT_EQ(candidate.laterEdges & 0x3F, 0u) << "no front or side edge reaches the first loop()";
+        EXPECT_LE(candidate.chordWaitMs, 2 * wake_chord::REFRESH_GAP_MS + 3 * run.refreshCost);
+      }
+    }
+    ++i;
+  }
+}
+
+TEST(X3WakeSettle, AStaleCommittedKeyKeepsTheFullSettleThoughTheLadderIsIdle) {
+  for (const WakeRun& run : WAKE_RUNS) {
+    for (const uint8_t key : {KEY_BACK, KEY_UP, KEY_CONFIRM, KEY_DOWN}) {
+      const auto legacy = legacyX3(x3Boot(run, idle, static_cast<uint8_t>(key | KEY_POWER)));
+      const auto candidate = candidateX3(x3Boot(run, idle, static_cast<uint8_t>(key | KEY_POWER)));
+      expectSameX3Boot(legacy, candidate, 0);
+      EXPECT_FALSE(candidate.settledEarly) << int(key);
+      EXPECT_FALSE(candidate.recovery || candidate.safeHome) << "released by the end, as on 4901";
+    }
+  }
 }
 
 TEST(X3WakeSettle, MainCppDecidesEarlyOnlyOnAKnownX3DeepSleepWake) {
@@ -1488,6 +1630,13 @@ TEST(X3WakeSettle, MainCppDecidesEarlyOnlyOnAKnownX3DeepSleepWake) {
   const auto main = source("/src/main.cpp");
   const auto adapter = braced(main, main.find("struct WakeChordGpio {"));
   EXPECT_NE(adapter.find("k.up = gpio.isPressed(HalGPIO::BTN_UP);"), std::string::npos);
+  for (const char* need : {"if (device_target::X4C) {\n      gpio.update();", "rawRead = gpio.updateBracketed(before, after);",
+                           "k.rawRead = rawRead;", "k.ladder1Before = before.ladder1;",
+                           "k.ladder2Before = before.ladder2;", "k.ladder1After = after.ladder1;",
+                           "k.ladder2After = after.ladder2;", "k.powerBefore = before.power;",
+                           "k.powerAfter = after.power;", "k.powerCommitted = gpio.isPressed(HalGPIO::BTN_POWER);"}) {
+    EXPECT_NE(adapter.find(need), std::string::npos) << need;
+  }
   EXPECT_NE(adapter.find("for (uint8_t button = HalGPIO::BTN_BACK; button <= HalGPIO::BTN_DOWN; ++button) {\n"
                          "      k.anyFrontOrSideKey = k.anyFrontOrSideKey || gpio.isPressed(button);"),
             std::string::npos);
@@ -1500,6 +1649,25 @@ TEST(X3WakeSettle, MainCppDecidesEarlyOnlyOnAKnownX3DeepSleepWake) {
             std::string::npos);
   EXPECT_NE(source("/sim/CrossFadeSimHal/HalGPIO.h").find("bool isDeepSleepButtonWake() const { return false; }"),
             std::string::npos);
+  // The raw read is the SDK's own ladder sample and the board's power pin, C3 ADC-ladder boards only.
+  const auto bracket = braced(hal, hal.find("bool HalGPIO::updateBracketed(BootKeyRaw& before, BootKeyRaw& after) {"));
+  const auto b0 = bracket.find("readBootKeyRaw(before);");
+  const auto b1 = bracket.find("inputMgr.update();");
+  const auto b2 = bracket.find("readBootKeyRaw(after);");
+  ASSERT_NE(b0, std::string::npos);
+  ASSERT_NE(b1, std::string::npos);
+  ASSERT_NE(b2, std::string::npos);
+  EXPECT_LT(b0, b1);
+  EXPECT_LT(b1, b2);
+  EXPECT_NE(bracket.find("usbStateChanged = (connected != lastUsbConnected);"), std::string::npos)
+      << "the same USB edge bookkeeping as update()";
+  const auto raw = braced(hal, hal.find("bool HalGPIO::readBootKeyRaw(BootKeyRaw& out) {"));
+  for (const char* need : {"#if FREEINK_MCU_C3", "BoardConfig::InputStyle::XteinkAdcLadder) return false;",
+                           "inputMgr.readButtonAdc(group1, group2);", "out.ladder1 = group1.raw;",
+                           "out.ladder2 = group2.raw;",
+                           "digitalRead(powerPin) == (BoardConfig::ACTIVE.input.powerActiveHigh ? HIGH : LOW);"}) {
+    EXPECT_NE(raw.find(need), std::string::npos) << need;
+  }
 }
 
 // The ladder ranges and the debounce the model uses, against the pinned X3/X4 SDK (registered only
@@ -1520,6 +1688,10 @@ TEST(X3WakeSettle, LadderModelMatchesThePinnedSdk) {
   EXPECT_NE(impl.find("if (ranges[i + 1] < adcValue && adcValue <= ranges[i]) {\n      return i;"),
             std::string::npos);
   EXPECT_NE(impl.find("state |= (1 << (button2 + 4));"), std::string::npos);
+  const auto adc = braced(impl, impl.find("void InputManager::readButtonAdc("));
+  EXPECT_NE(adc.find("group1.raw = analogRead(BUTTON_ADC_PIN_1);"), std::string::npos);
+  EXPECT_NE(adc.find("group2.raw = analogRead(BUTTON_ADC_PIN_2);"), std::string::npos);
+  EXPECT_NE(adc.find("group1 = {BUTTON_ADC_PIN_1, -1, -1};"), std::string::npos) << "-1 without a ladder";
   const auto update = braced(impl, impl.find("void InputManager::update() {"));
   EXPECT_NE(update.find("if (state != lastState) {\n    lastDebounceTime = currentTime;\n    lastState = state;\n  }"),
             std::string::npos);
