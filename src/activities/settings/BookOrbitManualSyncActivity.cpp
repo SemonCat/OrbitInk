@@ -164,9 +164,20 @@ void BookOrbitManualSyncActivity::render(RenderLock&&) {
         DeferredProgress pending;
         const bool chosen = ProgressSyncDeferred::pendingForBook(APP_STATE.openEpubPath, pending) &&
                             pending.userChoseJump;
+        // Not chosen: its chapter is not laid out here, so the side is not known and nothing was
+        // asked. Say what the open will do: a Stay on either side may keep it silently, then only a
+        // manual sync after opening offers the choice.
+        using PositionDifferencePolicy::PendingAtOpen;
+        const PendingAtOpen atOpen = PositionDifferencePolicy::pendingAtOpen(
+            PositionDifferencePolicy::fromStored(SETTINGS.bookOrbitWhenAhead, true,
+                                                 PositionDifferencePolicy::DEFAULT_AHEAD),
+            PositionDifferencePolicy::fromStored(SETTINGS.bookOrbitWhenBehind, true,
+                                                 PositionDifferencePolicy::DEFAULT_BEHIND));
+        const char* detail = chosen || atOpen == PendingAtOpen::Applied ? tr(STR_POSITION_PENDING_JUMP)
+                             : atOpen == PendingAtOpen::MayKeep         ? tr(STR_POSITION_PENDING_SYNC_AGAIN)
+                                                                        : tr(STR_POSITION_PENDING_DECIDE);
         renderer.drawCenteredText(UI_10_FONT_ID, top, tr(STR_POSITION_PENDING), true, EpdFontFamily::BOLD);
-        renderer.drawCenteredText(UI_10_FONT_ID, top + height + 10,
-                                  chosen ? tr(STR_POSITION_PENDING_JUMP) : tr(STR_POSITION_PENDING_DECIDE));
+        renderer.drawCenteredText(UI_10_FONT_ID, top + height + 10, detail);
         break;
       }
       case Result::CHOICE_SAVE_FAILED:

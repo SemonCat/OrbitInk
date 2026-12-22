@@ -89,6 +89,18 @@ constexpr Step decideOnManualSync(const Direction direction, const Action ahead,
   return step == Step::Keep ? Step::AwaitChoice : step;
 }
 
+// A staged event in this device's own chapter whose page could not be laid out here (the direction
+// is not known yet, Step::NeedLayout): what opening the book will do with it, from the two settings.
+// The reader lays the chapter out and then follows the side the page turns out to be on, so a Stay
+// on either side may keep it without a word (a manual "Sync now" after opening can then offer the
+// choice), a Jump on both sides applies it, anything else asks or applies.
+enum class PendingAtOpen : uint8_t { Applied, AskedOrApplied, MayKeep };
+constexpr PendingAtOpen pendingAtOpen(const Action ahead, const Action behind) {
+  if (ahead == Action::Stay || behind == Action::Stay) return PendingAtOpen::MayKeep;
+  if (ahead == Action::Jump && behind == Action::Jump) return PendingAtOpen::Applied;
+  return PendingAtOpen::AskedOrApplied;
+}
+
 // A remote event this device did not apply for this book and account (per-account file next to
 // the book's sync state), with how it was kept. It only spares the background from redoing the
 // same decision: it never locks a position out.

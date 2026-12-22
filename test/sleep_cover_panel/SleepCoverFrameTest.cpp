@@ -800,13 +800,201 @@ TEST_F(SleepFrameIo, AFrameOfAnEqualLengthReplacementIsNotShown) {
   EXPECT_EQ(reader.open(FRAME, spec), State::Valid) << "the book it was drawn for still matches";
 }
 
-// --- SleepActivity wiring (needs the renderer and the panel; checked against the source) ----------
-
 std::string body(const std::string& text, const char* signature) {
   const auto start = text.find(signature);
   if (start == std::string::npos) return {};
   return text.substr(start, text.find("\n}\n", start) - start);
 }
+
+// --- why a cover was not built (Epub::CoverBuildFailure) ----------------------------------------
+
+std::vector<uint8_t> epubWithoutCover() {
+  return zip({{"META-INF/container.xml", "<container><rootfiles><rootfile full-path=\"content.opf\" "
+                                         "media-type=\"application/oebps-package+xml\"/></rootfiles></container>"},
+              {"content.opf",
+               "<package xmlns:dc=\"http://purl.org/dc/elements/1.1/\"><metadata><dc:title>No cover</dc:title>"
+               "</metadata><manifest><item id=\"c\" href=\"chapter.xhtml\" media-type=\"application/xhtml+xml\"/>"
+               "</manifest><spine><itemref idref=\"c\"/></spine></package>"},
+              {"chapter.xhtml", "<html><body>hello</body></html>"}});
+}
+
+TEST_F(ContrastCover, ACorruptAnAbsentAndAnUnsupportedCoverAreTellApartFromCardTrouble) {
+  using F = Epub::CoverBuildFailure;
+  F why = F::None;
+  // The review's 20-byte PNG.
+  const std::string png = grayPng(16, 16, std::vector<uint8_t>(256, 90));
+  auto corrupt = open(epubWithCover("cover.png", "image/png", png.substr(0, 20)));
+  EXPECT_FALSE(corrupt->generateContrastCoverBmp(true, 16, 16, &why));
+  EXPECT_EQ(why, F::Decode);
+  EXPECT_FALSE(corrupt->generatePanelCoverBmp(true, 16, 16, EVEN, &why));
+  EXPECT_EQ(why, F::Decode);
+
+  SetUp();
+  auto none = open(epubWithoutCover());
+  EXPECT_FALSE(none->generateContrastCoverBmp(true, 16, 16, &why));
+  EXPECT_EQ(why, F::NoSource);
+  SetUp();
+  auto gif = open(epubWithCover("cover.gif", "image/gif", "GIF89a"));
+  EXPECT_FALSE(gif->generateContrastCoverBmp(true, 16, 16, &why));
+  EXPECT_EQ(why, F::NoSource) << "an unsupported format is no usable image";
+
+  // Card trouble around a healthy image is never a property of the book.
+  SetUp();
+  auto healthy = open(epubWithCover("cover.png", "image/png", png));
+  const std::string out = healthy->getContrastCoverBmpPath(true, 16, 16);
+  HalStorage::setWriteFailure(out + ".tmp", 40);
+  EXPECT_FALSE(healthy->generateContrastCoverBmp(true, 16, 16, &why));
+  EXPECT_EQ(why, F::Transient) << "short write";
+  SetUp();
+  healthy = open(epubWithCover("cover.png", "image/png", png));
+  HalStorage::setCloseFailure(out + ".tmp", true);
+  EXPECT_FALSE(healthy->generateContrastCoverBmp(true, 16, 16, &why));
+  EXPECT_EQ(why, F::Transient) << "failed close";
+  SetUp();
+  healthy = open(epubWithCover("cover.png", "image/png", png));
+  HalStorage::failWriteOpen(healthy->getCachePath() + "/.cover.png");
+  EXPECT_FALSE(healthy->generateContrastCoverBmp(true, 16, 16, &why));
+  EXPECT_EQ(why, F::Transient) << "the extraction file cannot be opened";
+  SetUp();
+  healthy = open(epubWithCover("cover.png", "image/png", png));
+  HalStorage::setWriteFailure(healthy->getCachePath() + "/.cover.png", 10);
+  EXPECT_FALSE(healthy->generateContrastCoverBmp(true, 16, 16, &why));
+  EXPECT_EQ(why, F::Transient) << "the extraction write fell short";
+  const Epub unloaded("/book.epub", "/.crosspoint");
+  EXPECT_FALSE(unloaded.generateContrastCoverBmp(true, 4, 4, &why));
+  EXPECT_EQ(why, F::Transient) << "metadata not loaded";
+
+  // And a healthy build reports None (an existing cover too).
+  SetUp();
+  healthy = open(epubWithCover("cover.png", "image/png", png));
+  EXPECT_TRUE(healthy->generateContrastCoverBmp(true, 16, 16, &why));
+  EXPECT_EQ(why, F::None);
+  EXPECT_TRUE(healthy->generateContrastCoverBmp(true, 16, 16, &why));
+  EXPECT_EQ(why, F::None);
+}
+
+// --- cover misses (SleepCoverFrame.h CoverMiss) ----------------------------------------------------
+
+using sleep_frame::CoverMiss;
+using sleep_frame::MissReason;
+using sleep_frame::MissStep;
+
+TEST(CoverMissPolicy, NoImageIsSkippedAtOnceForThatBookOnly) {
+  const sleep_frame::BookId book{37882, 1}, other{37882, 2};
+  const CoverMiss none = sleep_frame::afterFailure(false, {}, book, MissReason::NoSource);
+  CoverMiss next;
+  EXPECT_EQ(sleep_frame::missStep(true, none, book, next), MissStep::Skip);
+  for (int i = 0; i < 50; ++i) EXPECT_EQ(sleep_frame::missStep(true, next, book, next), MissStep::Skip);
+  EXPECT_EQ(sleep_frame::missStep(true, none, other, next), MissStep::Build) << "another book at this path";
+  EXPECT_EQ(sleep_frame::missStep(false, none, book, next), MissStep::Build) << "no record";
+}
+
+TEST(CoverMissPolicy, DecodeFailuresAreTrustedOnlyAfterRepeatsAndAlwaysRetried) {
+  const sleep_frame::BookId book{37882, 1};
+  CoverMiss miss = sleep_frame::afterFailure(false, {}, book, MissReason::Decode);
+  EXPECT_EQ(miss.failures, 1);
+  CoverMiss next;
+  EXPECT_EQ(sleep_frame::missStep(true, miss, book, next), MissStep::Build) << "one failure is not trusted";
+  miss = sleep_frame::afterFailure(true, miss, book, MissReason::Decode);
+  EXPECT_EQ(miss.failures, sleep_frame::DECODE_FAILURES_TRUSTED);
+  // Then: skipped DECODE_RETRY_EVERY - 1 sleeps, retried on the next, and so on.
+  int builds = 0, skips = 0;
+  for (int sleep = 0; sleep < 4 * sleep_frame::DECODE_RETRY_EVERY; ++sleep) {
+    if (sleep_frame::missStep(true, miss, book, next) == MissStep::Skip) {
+      ++skips;
+      miss = next;
+    } else {
+      ++builds;
+      miss = sleep_frame::afterFailure(true, miss, book, MissReason::Decode);  // still fails
+    }
+  }
+  EXPECT_EQ(builds, 4) << "one retry every " << int(sleep_frame::DECODE_RETRY_EVERY) << " sleeps";
+  EXPECT_EQ(skips, 4 * (sleep_frame::DECODE_RETRY_EVERY - 1));
+  // A different reason or book starts over.
+  const auto restarted = sleep_frame::afterFailure(true, miss, {1, 2}, MissReason::Decode);
+  EXPECT_EQ(restarted.failures, 1);
+}
+
+class CoverMissIo : public testing::Test {
+ protected:
+  void SetUp() override { HalStorage::resetTestFiles(); }
+};
+
+TEST_F(CoverMissIo, TheRecordRoundTripsAndAnyDamageMeansNoRecord) {
+  const std::string cover = "/.crosspoint/epub_1/cover_c1_crop_528x792.bmp";
+  CoverMiss out;
+  EXPECT_FALSE(sleep_frame::loadMiss(cover, out));
+  CoverMiss miss;
+  miss.book = {37882, 0xABCD};
+  miss.reason = MissReason::Decode;
+  miss.failures = 3;
+  miss.skipped = 5;
+  ASSERT_TRUE(sleep_frame::saveMiss(cover, miss));
+  EXPECT_EQ(sleep_frame::missPath(cover), cover + ".miss");
+  ASSERT_TRUE(sleep_frame::loadMiss(cover, out));
+  EXPECT_EQ(out.book, miss.book);
+  EXPECT_EQ(out.reason, MissReason::Decode);
+  EXPECT_EQ(out.failures, 3);
+  EXPECT_EQ(out.skipped, 5);
+  EXPECT_FALSE(HalStorage::hasTestFile(cover + ".miss.tmp"));
+  const auto bytes = HalStorage::readTestFile(cover + ".miss");
+  for (size_t i = 0; i < bytes.size(); ++i) {
+    auto damaged = bytes;
+    damaged[i] ^= 0x04;
+    HalStorage::registerTestFile(cover + ".miss", damaged);
+    EXPECT_FALSE(sleep_frame::loadMiss(cover, out)) << "byte " << i;
+  }
+  HalStorage::setWriteFailure(cover + ".miss.tmp", 6);
+  EXPECT_FALSE(sleep_frame::saveMiss(cover, miss)) << "a short write records nothing";
+  EXPECT_FALSE(HalStorage::hasTestFile(cover + ".miss.tmp"));
+}
+
+TEST(X3SleepCoverWiring, AKnownMissSkipsTheOpfTheDecodeAndTheLegacyCover) {
+  const std::string sleep = source("/src/activities/boot_sleep/SleepActivity.cpp");
+  const std::string x3 = body(sleep, "SleepActivity::X3Cover SleepActivity::renderX3EpubCover(");
+  ASSERT_FALSE(x3.empty());
+  const auto coverProbe = x3.find("auto coverState = cover_thumb::probe(coverPath, box);");
+  const auto missRead = x3.find("const bool missPresent = loadMiss(coverPath, miss);");
+  const auto skip = x3.find("if (missStep(missPresent, miss, book, next) == MissStep::Skip) {");
+  const auto opf = x3.find("if (!epub.loadMetadataOnly()) {");
+  const auto build = x3.find("epub.generateContrastCoverBmp(cropped, width, height, &why);");
+  for (const auto at : {coverProbe, missRead, skip, opf, build}) ASSERT_NE(at, std::string::npos);
+  EXPECT_LT(coverProbe, missRead) << "a valid cover never reads the record";
+  EXPECT_LT(skip, opf) << "a recorded miss parses no OPF";
+  EXPECT_LT(opf, build);
+  const std::string skipped = x3.substr(skip, opf - skip);
+  EXPECT_NE(skipped.find("return X3Cover::NoCover;"), std::string::npos) << "the configured no-cover screen";
+  // After the build: no image or no decode goes to NoCover (no legacy decode), recorded; card trouble
+  // keeps the legacy fallback and records nothing.
+  const std::string after = x3.substr(build);
+  const auto definitive = after.find("if (why == Epub::CoverBuildFailure::NoSource || why == Epub::CoverBuildFailure::Decode) {");
+  ASSERT_NE(definitive, std::string::npos);
+  const auto record = after.find("saveMiss(coverPath, afterFailure(missPresent, miss, book, reason));", definitive);
+  const auto noCover = after.find("return X3Cover::NoCover;", definitive);
+  const auto fallback = after.find("return X3Cover::Fallback;", definitive);
+  ASSERT_NE(record, std::string::npos);
+  ASSERT_NE(noCover, std::string::npos);
+  ASSERT_NE(fallback, std::string::npos);
+  EXPECT_LT(record, noCover);
+  EXPECT_LT(noCover, fallback);
+  EXPECT_NE(after.find("if (missPresent) Storage.remove(missPath(coverPath).c_str());"), std::string::npos)
+      << "a cover that builds clears the record";
+  // The book reset removes the X3 records with the covers.
+  for (const char* gone : {"missPath(epub.getContrastCoverBmpPath(true, width, height))",
+                           "missPath(epub.getContrastCoverBmpPath(false, width, height))",
+                           "missPath(epub.getPanelCoverBmpPath(true, width, height, levels))",
+                           "missPath(epub.getPanelCoverBmpPath(false, width, height, levels))"}) {
+    EXPECT_NE(x3.find(gone), std::string::npos) << gone;
+  }
+  // The caller sends NoCover to the configured no-cover screen (Custom for Cover + Custom).
+  EXPECT_NE(sleep.find("if (x3 == X3Cover::NoCover) return (this->*renderNoCoverSleepScreen)();"), std::string::npos);
+  EXPECT_NE(sleep.find("case (CrossPointSettings::SLEEP_SCREEN_MODE::COVER_CUSTOM):\n"
+                       "      renderNoCoverSleepScreen = &SleepActivity::renderCustomSleepScreen;"),
+            std::string::npos);
+}
+
+// --- SleepActivity wiring (needs the renderer and the panel; checked against the source) ----------
+
 
 TEST(X3SleepCoverWiring, OnlyTheX3TakesTheFrameCacheAndTheLegacyCoverStaysTheFallback) {
   const std::string sleep = source("/src/activities/boot_sleep/SleepActivity.cpp");
@@ -888,13 +1076,33 @@ TEST(X3SleepCoverWiring, AFrameIsProbedFirstAndAMissNeverBuildsTheBookIndex) {
 TEST(X3SleepCoverWiring, PlanesAreCapturedAsDrawnAndShownInTheSameRefreshOrder) {
   const std::string sleep = source("/src/activities/boot_sleep/SleepActivity.cpp");
   const std::string draw = body(sleep, "void SleepActivity::renderBitmapSleepScreen(");
-  const std::string capture =
-      "if (capture) capture->addPlane(renderer.getFrameBuffer(), renderer.lastBitmapDrawComplete());";
-  size_t count = 0;
-  for (auto at = draw.find(capture); at != std::string::npos; at = draw.find(capture, at + 1)) ++count;
-  EXPECT_EQ(count, 3u) << "BW, LSB and MSB";
-  EXPECT_LT(draw.find(capture), draw.find("renderer.invertScreen();")) << "saved before the inverted filter";
-  EXPECT_LT(draw.find(capture), draw.find("renderer.displayGrayscaleBase(HalDisplay::HALF_REFRESH);"));
+  // Superseded order (the card write no longer delays the first visible refresh): each plane is
+  // saved after its own refresh or copy, from its own draw's completeness, and the BW plane without
+  // the inverted filter (undone around the write, redone after).
+  const auto bwDraw = draw.find("const bool bwComplete = renderer.lastBitmapDrawComplete();");
+  const auto invert = draw.find("renderer.invertScreen();");
+  const auto base = draw.find("renderer.displayGrayscaleBase(HalDisplay::HALF_REFRESH);");
+  const auto bwOnly = draw.find("renderer.displayBuffer(HalDisplay::HALF_REFRESH);");
+  const auto bw = draw.find("  if (capture) {\n    if (inverted) renderer.invertScreen();\n"
+                            "    capture->addPlane(renderer.getFrameBuffer(), bwComplete);\n"
+                            "    if (inverted) renderer.invertScreen();\n  }");
+  const auto lsbCopy = draw.find("renderer.copyGrayscaleLsbBuffers();");
+  const auto lsb = draw.find("if (capture) capture->addPlane(renderer.getFrameBuffer(), lsbComplete);");
+  const auto msbDraw = draw.find("const bool msbComplete = renderer.lastBitmapDrawComplete();");
+  const auto gray = draw.find("renderer.displayGrayBuffer();");
+  const auto msb = draw.find("if (capture) capture->addPlane(renderer.getFrameBuffer(), msbComplete);");
+  for (const auto at : {bwDraw, invert, base, bwOnly, bw, lsbCopy, lsb, msbDraw, gray, msb}) {
+    ASSERT_NE(at, std::string::npos);
+  }
+  EXPECT_LT(bwDraw, invert) << "completeness is read right after the BW draw";
+  EXPECT_LT(base, bw) << "saved after the first visible refresh";
+  EXPECT_LT(bwOnly, bw);
+  EXPECT_LT(lsbCopy, lsb);
+  EXPECT_LT(lsb, msbDraw) << "the LSB plane is saved before the MSB draw replaces it";
+  EXPECT_LT(gray, msb) << "the MSB plane after the gray refresh";
+  size_t adds = 0;
+  for (auto at = draw.find("capture->addPlane("); at != std::string::npos; at = draw.find("capture->addPlane(", at + 1)) ++adds;
+  EXPECT_EQ(adds, 3u) << "BW, LSB and MSB";
 
   const std::string frame = body(sleep, "bool SleepActivity::renderSleepFrame(");
   ASSERT_FALSE(frame.empty());

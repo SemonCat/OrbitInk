@@ -101,6 +101,15 @@ Manual "Sync now" reports what actually happened on this device:
   the position stays staged; the reader lays the chapter out on open and then follows the
   setting (Jump, Ask, Stay). After answering Jump in that state it shows "Not applied yet /
   Applied when you open the book" (開啟這本書時套用), and the open applies it without asking again.
+- Without an answer, the side of BookOrbit's place is not known yet, so nothing is asked on this
+  screen. The second line says what the open will do with the two settings:
+  - Jump on both sides: "Applied when you open the book" (開啟這本書時套用).
+  - Stay on either side: the open may keep it without a word, so the screen says "Open the book,
+    then Sync Now to choose" (開書後可再按立即同步選擇). After the book is open and the chapter laid
+    out, a manual sync knows the side and asks as described under "Stay on a manual Sync now".
+  - Otherwise: "Decided when you open the book" (開啟這本書時再決定), asked or applied by the setting.
+- A Jump answer belongs to the staged record it answered. A newer BookOrbit record replacing it
+  before it was applied starts without the answer and is decided again.
 - An answer that cannot be saved is reported ("Could not save your choice" / 無法儲存你的選擇):
   Stay then changed nothing (still staged, asked again); Jump still applies if this session
   reaches the book, otherwise it is asked again.

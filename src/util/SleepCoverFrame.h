@@ -105,8 +105,9 @@ inline uint64_t fileBytes(const Spec& spec) {
 
 // "OISF", version, kind, crop, planes, planeBytes, panel width and height, book size, the plane
 // CRCs (unused slots 0), the orientation (byte 32, 33..35 zero), the source tag, the book digest,
-// then the CRC of the 44 bytes before it. Little endian. Bump VERSION when the way a cover is drawn
-// changes.
+// then the CRC of the 44 bytes before it. Little endian. VERSION is keyed to rendering only: bump it
+// when this layout or the way a cover BMP is put on screen (placement, planes, refresh order) changes.
+// A new cover BMP format is covered by its versioned file name (sourceTag); a build alone never is.
 void encodeTrailer(const Spec& spec, const uint32_t planeCrc[MAX_PLANES], uint8_t out[TRAILER_BYTES]);
 bool decodeTrailer(const uint8_t in[TRAILER_BYTES], Trailer& out);
 
@@ -127,6 +128,41 @@ bool bookIdentity(const std::string& epubPath, BookId& out);
 // (a .tmp file renamed into place).
 bool loadCoverBook(const std::string& cacheDir, BookId& out);
 bool saveCoverBook(const std::string& cacheDir, const BookId& id);
+
+// --- cover misses ---------------------------------------------------------------------------------
+// A cover that could not be built for this book file, recorded next to the cover BMP it stands for
+// (<cover>.miss, so it is scoped to the same cover format version, crop, size and panel levels), so
+// repeat sleeps go straight to the configured no-cover screen without parsing the OPF or decoding.
+//   NoSource: the book names no JPG/PNG cover. Definitive for this BookId.
+//   Decode: the image did not read or convert while the card took every write. Trusted only after
+//     DECODE_FAILURES_TRUSTED consecutive failures (so a one-off allocation failure never hides a
+//     healthy cover), and even then retried every DECODE_RETRY_EVERY sleeps.
+// Card trouble (open, write, close, rename) is never recorded. Another BookId, a damaged record or a
+// cover that builds removes it.
+enum class MissReason : uint8_t { NoSource = 1, Decode = 2 };
+struct CoverMiss {
+  BookId book;
+  MissReason reason = MissReason::NoSource;
+  uint8_t failures = 0;  // consecutive Decode failures (NoSource: 1)
+  uint8_t skipped = 0;   // sleeps skipped since the last Decode retry
+};
+constexpr uint8_t DECODE_FAILURES_TRUSTED = 2;
+constexpr uint8_t DECODE_RETRY_EVERY = 8;
+
+std::string missPath(const std::string& coverPath);
+bool loadMiss(const std::string& coverPath, CoverMiss& out);
+bool saveMiss(const std::string& coverPath, const CoverMiss& miss);
+
+enum class MissStep : uint8_t {
+  Build,     // try to build the cover (no record, another book, or a bounded Decode retry)
+  Skip,      // go straight to the no-cover screen; `next` is the record to save (Decode: skip count)
+};
+// What to do with the record `miss` (when `present`) for the book `book`. `next` is what to save on
+// Skip (unchanged for NoSource).
+MissStep missStep(bool present, const CoverMiss& miss, const BookId& book, CoverMiss& next);
+// The record after a failed build of kind `reason` (Decode counts on from a Decode record of the same
+// book; anything else starts at 1).
+CoverMiss afterFailure(bool present, const CoverMiss& previous, const BookId& book, MissReason reason);
 
 // --- SD side (SleepCoverFrame.cpp) ----------------------------------------------------------------
 

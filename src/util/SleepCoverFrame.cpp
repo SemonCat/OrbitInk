@@ -232,6 +232,88 @@ bool saveCoverBook(const std::string& cacheDir, const BookId& id) {
   return true;
 }
 
+// --- cover misses ----------------------------------------------------------------------------------
+namespace {
+constexpr uint8_t MISS_MAGIC[4] = {'O', 'I', 'S', 'M'};
+constexpr size_t MISS_BYTES = 20;  // magic, size, digest, reason, failures, skipped, pad, CRC
+}  // namespace
+
+std::string missPath(const std::string& coverPath) { return coverPath + ".miss"; }
+
+bool loadMiss(const std::string& coverPath, CoverMiss& out) {
+  out = {};
+  const std::string p = missPath(coverPath);
+  HalFile file;
+  if (!Storage.exists(p.c_str()) || !Storage.openFileForRead("SLP", p, file)) return false;
+  uint8_t raw[MISS_BYTES];
+  const bool read = file.fileSize() == MISS_BYTES && file.read(raw, MISS_BYTES) == static_cast<int>(MISS_BYTES);
+  file.close();
+  if (!read) return false;
+  for (int i = 0; i < 4; ++i) {
+    if (raw[i] != MISS_MAGIC[i]) return false;
+  }
+  if (get32(raw + 16) != crc32Update(0, raw, 16)) return false;
+  if (raw[12] != static_cast<uint8_t>(MissReason::NoSource) && raw[12] != static_cast<uint8_t>(MissReason::Decode)) {
+    return false;
+  }
+  out.book.size = get32(raw + 4);
+  out.book.digest = get32(raw + 8);
+  out.reason = static_cast<MissReason>(raw[12]);
+  out.failures = raw[13];
+  out.skipped = raw[14];
+  return true;
+}
+
+bool saveMiss(const std::string& coverPath, const CoverMiss& miss) {
+  uint8_t raw[MISS_BYTES] = {};
+  for (int i = 0; i < 4; ++i) raw[i] = MISS_MAGIC[i];
+  put32(raw + 4, miss.book.size);
+  put32(raw + 8, miss.book.digest);
+  raw[12] = static_cast<uint8_t>(miss.reason);
+  raw[13] = miss.failures;
+  raw[14] = miss.skipped;
+  put32(raw + 16, crc32Update(0, raw, 16));
+  const std::string p = missPath(coverPath);
+  const std::string temp = p + ".tmp";
+  HalFile file;
+  Storage.remove(temp.c_str());
+  if (!Storage.openFileForWrite("SLP", temp, file)) return false;
+  const bool written = file.write(raw, MISS_BYTES) == MISS_BYTES;
+  const bool closed = file.close();
+  if (!written || !closed) {
+    Storage.remove(temp.c_str());
+    return false;
+  }
+  Storage.remove(p.c_str());
+  if (!Storage.rename(temp.c_str(), p.c_str())) {
+    Storage.remove(temp.c_str());
+    return false;
+  }
+  return true;
+}
+
+MissStep missStep(const bool present, const CoverMiss& miss, const BookId& book, CoverMiss& next) {
+  next = miss;
+  if (!present || miss.book != book) return MissStep::Build;
+  if (miss.reason == MissReason::NoSource) return MissStep::Skip;
+  if (miss.failures < DECODE_FAILURES_TRUSTED) return MissStep::Build;
+  if (miss.skipped + 1 >= DECODE_RETRY_EVERY) return MissStep::Build;  // the bounded retry
+  next.skipped = static_cast<uint8_t>(miss.skipped + 1);
+  return MissStep::Skip;
+}
+
+CoverMiss afterFailure(const bool present, const CoverMiss& previous, const BookId& book, const MissReason reason) {
+  CoverMiss next;
+  next.book = book;
+  next.reason = reason;
+  next.failures = 1;
+  next.skipped = 0;
+  if (reason == MissReason::Decode && present && previous.book == book && previous.reason == MissReason::Decode) {
+    next.failures = previous.failures < UINT8_MAX ? static_cast<uint8_t>(previous.failures + 1) : UINT8_MAX;
+  }
+  return next;
+}
+
 // --- Reader ----------------------------------------------------------------------------------------
 
 State Reader::open(const std::string& framePath, const Spec& expected) {

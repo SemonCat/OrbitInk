@@ -1857,6 +1857,78 @@ TEST_F(PositionsDiffer, TheSameRecordStagedAgainKeepsNothingStaleEither) {
   EXPECT_EQ(ProgressSyncDeferred::answer("/book.epub", true), ProgressSyncDeferred::AnswerResult::Saved);
 }
 
+// The uncovered case: BookOrbit's newer place is in this device's chapter, which is not laid out
+// here. A manual sync (Stay on both sides) cannot tell the side, so it neither asks nor keeps: the
+// record stays staged and unapplied (PULL_PENDING on the screen, with the "open, then sync again"
+// hint since Stay may keep it at open).
+TEST_F(PositionsDiffer, AnUnlaidSameChapterPlaceIsNeitherAskedNorKeptByAManualSync) {
+  SETTINGS.bookOrbitWhenAhead = 2;
+  SETTINGS.bookOrbitWhenBehind = 2;
+  localAt(1, 0, 2, 1800000000 - 600);
+  auto interior = chapterStart(1);
+  interior.xpath = "/body/DocFragment[2]/body/p[2]/text().1";  // an interior anchor of the same chapter
+  ASSERT_TRUE(ProgressSyncDeferred::stage(interior));
+  Epub::partialLayout = true;  // the chapter is not laid out here
+  {
+    const ProgressSyncDeferred::ManualSyncChoice manual;
+    EXPECT_FALSE(ProgressSyncDeferred::applyForBook("/book.epub", renderer));
+  }
+  Epub::partialLayout = false;
+  EXPECT_EQ(ProgressSyncDeferred::lastApplyResult(), ProgressSyncDeferred::ApplyResult::NotApplied);
+  ProgressSyncDeferred::PositionChoice choice;
+  EXPECT_FALSE(ProgressSyncDeferred::pendingChoice("/book.epub", choice)) << "no question without a side";
+  EXPECT_TRUE(APP_STATE.deferredProgress.valid()) << "still staged";
+  EXPECT_FALSE(HalStorage::hasTestFile(kKeptFile)) << "not kept either";
+  EXPECT_EQ(EpubReaderUtils::saves, 0);
+}
+
+// A Jump answer belongs to the record it answered: a newer BookOrbit record replacing it (still
+// unapplied, its chapter not laid out) starts without it and is decided afresh.
+TEST_F(PositionsDiffer, APendingJumpAnswerIsDroppedWhenANewerRecordReplacesIt) {
+  SETTINGS.bookOrbitWhenAhead = 1;  // Ask
+  localAt(0, 1, 2, 1800000000 - 600);
+  ASSERT_TRUE(ProgressSyncDeferred::stage(chapterStart(1)));
+  EXPECT_FALSE(ProgressSyncDeferred::applyForBook("/book.epub", renderer));
+  ASSERT_EQ(ProgressSyncDeferred::answer("/book.epub", true), ProgressSyncDeferred::AnswerResult::Saved);
+  ASSERT_TRUE(APP_STATE.deferredProgress.userChoseJump);
+  // The newer record arrives before the jump was applied.
+  auto newer = chapterStart(1);
+  newer.timestamp += 60;
+  newer.xpath = "/body/DocFragment[2]/body/p[3]/text().0";
+  ASSERT_TRUE(ProgressSyncDeferred::stage(newer));
+  EXPECT_FALSE(APP_STATE.deferredProgress.userChoseJump) << "the old answer does not carry over";
+  ProgressSyncDeferred::PositionChoice choice;
+  EXPECT_FALSE(ProgressSyncDeferred::pendingChoice("/book.epub", choice));
+  EXPECT_FALSE(ProgressSyncDeferred::applyForBook("/book.epub", renderer));
+  EXPECT_EQ(ProgressSyncDeferred::lastApplyResult(), ProgressSyncDeferred::ApplyResult::AwaitingChoice)
+      << "asked afresh under Ask";
+  EXPECT_EQ(EpubReaderUtils::saves, 0) << "no jump without a new answer";
+  // An older or equal record never replaces the answered one.
+  SetUp();
+  SETTINGS.bookOrbitWhenAhead = 1;
+  localAt(0, 1, 2, 1800000000 - 600);
+  ASSERT_TRUE(ProgressSyncDeferred::stage(chapterStart(1)));
+  EXPECT_FALSE(ProgressSyncDeferred::applyForBook("/book.epub", renderer));
+  ASSERT_EQ(ProgressSyncDeferred::answer("/book.epub", true), ProgressSyncDeferred::AnswerResult::Saved);
+  auto older = chapterStart(1);
+  older.timestamp -= 60;
+  EXPECT_TRUE(ProgressSyncDeferred::stage(older)) << "covered by the newer staged record";
+  EXPECT_TRUE(APP_STATE.deferredProgress.userChoseJump);
+}
+
+TEST(SyncReaderContract, TheManualSyncPendingLineFollowsWhatTheOpenWillDo) {
+  std::ifstream file(std::string(REPO_ROOT) + "/src/activities/settings/BookOrbitManualSyncActivity.cpp");
+  const std::string manual(std::istreambuf_iterator<char>(file), {});
+  const auto pending = manual.find("case Result::PULL_PENDING: {");
+  ASSERT_NE(pending, std::string::npos);
+  const std::string body = manual.substr(pending, manual.find("case Result::CHOICE_SAVE_FAILED:", pending) - pending);
+  for (const char* need : {"PositionDifferencePolicy::pendingAtOpen(", "tr(STR_POSITION_PENDING_SYNC_AGAIN)",
+                           "atOpen == PendingAtOpen::MayKeep", "chosen || atOpen == PendingAtOpen::Applied ? "
+                           "tr(STR_POSITION_PENDING_JUMP)", "tr(STR_POSITION_PENDING_DECIDE)"}) {
+    EXPECT_NE(body.find(need), std::string::npos) << need;
+  }
+}
+
 TEST(SyncReaderContract, OnlyTheManualSyncAsksOverAStaySetting) {
   const auto read = [](const char* path) {
     std::ifstream file(std::string(REPO_ROOT) + "/" + path);

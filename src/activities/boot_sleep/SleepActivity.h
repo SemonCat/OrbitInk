@@ -27,7 +27,7 @@ class SleepActivity final : public Activity {
   enum class X3Cover : uint8_t {
     Shown,     // the cover is on screen
     Fallback,  // not shown; the directory's covers are this book's (or gone): legacy cover from the OPF
-    NoCover,   // the book file or its cache could not be confirmed: no cached cover at all
+    NoCover,   // no cached cover at all: unconfirmed book or cache, or no usable / decodable image
   };
   X3Cover renderX3EpubCover(Epub& epub, bool cropped) const;
   bool renderSleepFrame(sleep_frame::Reader& reader, const sleep_frame::Spec& spec, const std::string& framePath,

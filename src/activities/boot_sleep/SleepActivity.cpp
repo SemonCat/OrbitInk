@@ -240,10 +240,11 @@ void SleepActivity::renderBitmapSleepScreen(const Bitmap& bitmap, const bool pre
                             SETTINGS.sleepScreenCoverFilter == CrossPointSettings::SLEEP_SCREEN_COVER_FILTER::NO_FILTER;
 
   renderer.drawBitmap(bitmap, x, y, pageWidth, pageHeight, cropX, cropY);
-  // The frame cache keeps the plane as drawn; the inverted filter is applied again when it is read.
-  if (capture) capture->addPlane(renderer.getFrameBuffer(), renderer.lastBitmapDrawComplete());
+  const bool bwComplete = renderer.lastBitmapDrawComplete();
 
-  if (SETTINGS.sleepScreenCoverFilter == CrossPointSettings::SLEEP_SCREEN_COVER_FILTER::INVERTED_BLACK_AND_WHITE) {
+  const bool inverted =
+      SETTINGS.sleepScreenCoverFilter == CrossPointSettings::SLEEP_SCREEN_COVER_FILTER::INVERTED_BLACK_AND_WHITE;
+  if (inverted) {
     renderer.invertScreen();
   }
 
@@ -256,23 +257,35 @@ void SleepActivity::renderBitmapSleepScreen(const Bitmap& bitmap, const bool pre
   } else {
     renderer.displayBuffer(HalDisplay::HALF_REFRESH);
   }
+  // The frame cache saves the plane as drawn, after its refresh is on screen (the card write no longer
+  // delays the first visible cover). The refresh leaves the framebuffer as it was; the inverted filter
+  // is undone for the write and redone after, so the frame keeps the drawn plane and the screen
+  // buffer is unchanged for anything drawn over it later (the low-battery prompt).
+  if (capture) {
+    if (inverted) renderer.invertScreen();
+    capture->addPlane(renderer.getFrameBuffer(), bwComplete);
+    if (inverted) renderer.invertScreen();
+  }
 
   if (hasGreyscale) {
     bitmap.rewindToData();
     renderer.clearScreen(0x00);
     renderer.setRenderMode(GfxRenderer::GRAYSCALE_LSB);
     renderer.drawBitmap(bitmap, x, y, pageWidth, pageHeight, cropX, cropY);
-    if (capture) capture->addPlane(renderer.getFrameBuffer(), renderer.lastBitmapDrawComplete());
+    const bool lsbComplete = renderer.lastBitmapDrawComplete();
     renderer.copyGrayscaleLsbBuffers();
+    if (capture) capture->addPlane(renderer.getFrameBuffer(), lsbComplete);
 
     bitmap.rewindToData();
     renderer.clearScreen(0x00);
     renderer.setRenderMode(GfxRenderer::GRAYSCALE_MSB);
     renderer.drawBitmap(bitmap, x, y, pageWidth, pageHeight, cropX, cropY);
-    if (capture) capture->addPlane(renderer.getFrameBuffer(), renderer.lastBitmapDrawComplete());
+    const bool msbComplete = renderer.lastBitmapDrawComplete();
     renderer.copyGrayscaleMsbBuffers();
 
     renderer.displayGrayBuffer();
+    // After the gray refresh: the framebuffer still holds the MSB plane it was drawn from.
+    if (capture) capture->addPlane(renderer.getFrameBuffer(), msbComplete);
     renderer.setRenderMode(GfxRenderer::BW);
   }
 }
@@ -420,8 +433,10 @@ bool SleepActivity::renderPanelCoverSleepScreen(const Epub& epub, const bool cro
 // before the new book is recorded; progress, sections and book.bin are left alone. A miss builds the
 // cover from the book's own OPF (never book.bin, which may describe the book that was replaced, and
 // never a full index build), draws it and saves the planes it drew.
-//   Shown: on screen. Fallback: the covers are this book's (or gone); the caller may build the
-//   legacy cover from the OPF. NoCover: the book or its cache cannot be confirmed; no cached cover.
+//   Shown: on screen. Fallback: the covers are this book's (or gone) and the build hit card trouble;
+//   the caller may build the legacy cover from the OPF. NoCover: the configured no-cover screen
+//   (Custom for Cover + Custom, else the default): the book or its cache cannot be confirmed, or the
+//   book has no usable image or it does not decode (recorded, see SleepCoverFrame.h CoverMiss).
 SleepActivity::X3Cover SleepActivity::renderX3EpubCover(Epub& epub, const bool cropped) const {
   using namespace sleep_frame;
   const unsigned long startMs = millis();
@@ -491,7 +506,11 @@ SleepActivity::X3Cover SleepActivity::renderX3EpubCover(Epub& epub, const bool c
                                  epub.getPanelCoverBmpPath(true, width, height, levels),
                                  epub.getPanelCoverBmpPath(false, width, height, levels),
                                  epub.getCoverBmpPath(true),
-                                 epub.getCoverBmpPath(false)};
+                                 epub.getCoverBmpPath(false),
+                                 missPath(epub.getContrastCoverBmpPath(true, width, height)),
+                                 missPath(epub.getContrastCoverBmpPath(false, width, height)),
+                                 missPath(epub.getPanelCoverBmpPath(true, width, height, levels)),
+                                 missPath(epub.getPanelCoverBmpPath(false, width, height, levels))};
     bool cleared = true;
     for (const std::string& file : stale) {
       if (Storage.exists(file.c_str()) && !Storage.remove(file.c_str())) cleared = false;
@@ -509,23 +528,46 @@ SleepActivity::X3Cover SleepActivity::renderX3EpubCover(Epub& epub, const bool c
   const bool build = coverState != cover_thumb::State::Valid;
   if (build) {
     if (coverState != cover_thumb::State::Absent) Storage.remove(coverPath.c_str());
+    // A cover this book file is known not to have (or, for now, not to decode): straight to the
+    // configured no-cover screen, without the OPF, a decode or the legacy cover (SleepCoverFrame.h).
+    CoverMiss miss;
+    const bool missPresent = loadMiss(coverPath, miss);
+    CoverMiss next;
+    if (missStep(missPresent, miss, book, next) == MissStep::Skip) {
+      if (next.skipped != miss.skipped) saveMiss(coverPath, next);
+      LOG_INF("SLP", "Sleep cover %s %s: no cover (%s, recorded), cover %lu ms", kindName, cropped ? "crop" : "fit",
+              miss.reason == MissReason::NoSource ? "no image" : "does not decode", millis() - startMs);
+      return X3Cover::NoCover;
+    }
     // The cover href from the book's own OPF: book.bin may belong to a book replaced at this path.
     if (!epub.loadMetadataOnly()) {
       LOG_ERR("SLP", "No metadata for the %s sleep cover", kindName);
       return X3Cover::Fallback;
     }
     epub.setupCacheDir();
+    Epub::CoverBuildFailure why = Epub::CoverBuildFailure::None;
     if (contrast) {
-      epub.generateContrastCoverBmp(cropped, width, height);
+      epub.generateContrastCoverBmp(cropped, width, height, &why);
     } else {
-      epub.generatePanelCoverBmp(cropped, width, height, levels);
+      epub.generatePanelCoverBmp(cropped, width, height, levels, &why);
     }
     coverState = cover_thumb::probe(coverPath, box);
     if (coverState != cover_thumb::State::Valid) {
       if (coverState != cover_thumb::State::Absent) Storage.remove(coverPath.c_str());
+      // The book has no usable image, or it did not decode: the legacy cover reads and decodes that
+      // same image, so it is not tried again. Remembered for the next sleeps. Card trouble is not
+      // remembered and keeps the legacy fallback.
+      if (why == Epub::CoverBuildFailure::NoSource || why == Epub::CoverBuildFailure::Decode) {
+        const MissReason reason = why == Epub::CoverBuildFailure::NoSource ? MissReason::NoSource : MissReason::Decode;
+        saveMiss(coverPath, afterFailure(missPresent, miss, book, reason));
+        LOG_ERR("SLP", "The %s sleep cover is unavailable (%s)", kindName,
+                reason == MissReason::NoSource ? "no image" : "does not decode");
+        return X3Cover::NoCover;
+      }
       LOG_ERR("SLP", "The %s sleep cover is unavailable, using the legacy cover", kindName);
       return X3Cover::Fallback;
     }
+    if (missPresent) Storage.remove(missPath(coverPath).c_str());
   }
 
   HalFile file;

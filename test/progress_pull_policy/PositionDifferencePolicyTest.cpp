@@ -113,6 +113,26 @@ TEST(PositionDifferencePolicy, AKeptRecordNamesOneRemoteEventAndOneLocalEvent) {
   EXPECT_FALSE(keptStillHolds(damaged, REMOTE_TS, xp, LOCAL_TS, false, Action::Stay, Action::Stay, false));
 }
 
+// Same chapter, page not laid out (direction unknown): a Stay on either side may keep it silently at
+// open, so the manual sync screen never promises a question then.
+TEST(PositionDifferencePolicy, AnUnlaidPendingEventIsDescribedByWhatEitherSideWouldDo) {
+  const Action actions[] = {Action::Jump, Action::Ask, Action::Stay};
+  for (const Action ahead : actions)
+    for (const Action behind : actions) {
+      const PendingAtOpen outcome = pendingAtOpen(ahead, behind);
+      const bool anyKeep = decide(Direction::Ahead, ahead, behind, false) == Step::Keep ||
+                           decide(Direction::Behind, ahead, behind, false) == Step::Keep;
+      const bool bothApply = decide(Direction::Ahead, ahead, behind, false) == Step::Apply &&
+                             decide(Direction::Behind, ahead, behind, false) == Step::Apply;
+      EXPECT_EQ(outcome == PendingAtOpen::MayKeep, anyKeep) << int(ahead) << int(behind);
+      EXPECT_EQ(outcome == PendingAtOpen::Applied, bothApply) << int(ahead) << int(behind);
+    }
+  EXPECT_EQ(pendingAtOpen(Action::Stay, Action::Jump), PendingAtOpen::MayKeep) << "the reported settings";
+  EXPECT_EQ(pendingAtOpen(DEFAULT_AHEAD, DEFAULT_BEHIND), PendingAtOpen::MayKeep) << "the defaults stay behind";
+  // A manual sync decides nothing more without a direction: still NeedLayout, no question.
+  EXPECT_EQ(decideOnManualSync(Direction::Unknown, Action::Stay, Action::Stay, false), Step::NeedLayout);
+}
+
 // Manual "Sync now": a Stay setting asks (Stay preselected on screen) instead of keeping silently;
 // every other outcome is decide()'s, for every direction, setting pair and earlier answer. The
 // reported case: BookOrbit further ahead set to Stay, further behind set to Jump.
