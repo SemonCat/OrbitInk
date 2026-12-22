@@ -14,6 +14,12 @@
 #include "util/WakeChordSettle.h"
 #include "util/X4cRecoveryPolicy.h"
 
+// 1 when freeink-sdk-x4c is initialized, 0 for an X3-only checkout (see CMakeLists.txt). Required, so
+// a build that forgets it cannot silently drop the SDK check.
+#ifndef X4C_SDK_INITIALIZED
+#error "X4C_SDK_INITIALIZED must be defined to 0 or 1 by test/x4c_recovery/CMakeLists.txt"
+#endif
+
 namespace {
 
 using namespace x4c_recovery;
@@ -958,6 +964,46 @@ TEST(WakeSettle, BackMustBeHeldFromThePowerPressNotPressedLate) {
   }
 }
 
+// BACK contact bounce and release around the two refreshes (the second one lands 10-13 ms in on
+// every run). The cache starts as the early recovery check left it.
+uint8_t backBouncesThenHeld(const uint32_t ms) { return ms < 8 && ms % 2 == 0 ? KEY_POWER : KEY_BACK | KEY_POWER; }
+uint8_t backReleasedBeforeTheSettle(uint32_t) { return KEY_POWER; }
+uint8_t backReleaseBouncesAcrossTheRefreshes(const uint32_t ms) {
+  return ms < 12 && ms % 2 == 1 ? KEY_BACK | KEY_POWER : KEY_POWER;
+}
+
+TEST(WakeSettle, BackBounceAndReleaseEndAsTheLegacySettleDoes) {
+  int i = 0;
+  for (const WakeRun& run : WAKE_RUNS) {
+    // A bouncing press that ends held: never decided early, Safe Home as before.
+    const auto pressLegacy = legacySettle(wakeBoot(run, backBouncesThenHeld, KEY_POWER));
+    const auto press = candidateSettle(wakeBoot(run, backBouncesThenHeld, KEY_POWER));
+    expectSameBoot(pressLegacy, press, i);
+    EXPECT_TRUE(press.safeHome) << "run " << i;
+    EXPECT_FALSE(press.settledEarly) << "run " << i;
+    EXPECT_GE(press.chordWaitMs, wake_chord::FULL_SETTLE_MS);
+
+    // BACK cached as held but already up (stale cache): the release commits by the second refresh,
+    // so no Safe Home and no full wait.
+    const auto staleLegacy = legacySettle(wakeBoot(run, backReleasedBeforeTheSettle, KEY_BACK | KEY_POWER));
+    const auto stale = candidateSettle(wakeBoot(run, backReleasedBeforeTheSettle, KEY_BACK | KEY_POWER));
+    expectSameBoot(staleLegacy, stale, i);
+    EXPECT_FALSE(stale.safeHome) << "run " << i;
+    EXPECT_FALSE(stale.mappedBack) << "run " << i;
+    EXPECT_TRUE(stale.settledEarly) << "run " << i;
+    EXPECT_LE(stale.chordWaitMs, wake_chord::REFRESH_GAP_MS + 2 * run.refreshCost) << "run " << i;
+
+    // A release still bouncing as the refreshes sample it: whichever path is taken, it ends released
+    // with nothing pending and no edge left for the first loop().
+    const auto bounceLegacy =
+        legacySettle(wakeBoot(run, backReleaseBouncesAcrossTheRefreshes, KEY_BACK | KEY_POWER));
+    const auto bounce = candidateSettle(wakeBoot(run, backReleaseBouncesAcrossTheRefreshes, KEY_BACK | KEY_POWER));
+    expectSameBoot(bounceLegacy, bounce, i);
+    EXPECT_FALSE(bounce.safeHome) << "run " << i;
+    ++i;
+  }
+}
+
 TEST(WakeSettle, TheTwoRefreshesAreAtLeastTheGapApartAndCommitASteadyKey) {
   static_assert(wake_chord::REFRESH_GAP_MS > SDK_DEBOUNCE_MS, "the second refresh must be able to commit");
   for (const WakeRun& run : WAKE_RUNS) {
@@ -1031,8 +1077,15 @@ TEST(WakeSettle, MainCppRunsExactlyThisSettleOnlyOnTheX4c) {
   }
   const auto wait = braced(main, main.find("void waitForPowerRelease() {"));
   EXPECT_EQ(wait.find("gpio.update();"), wait.find_first_not_of("{ \n"));
+  // The pending flag is the HAL's own (checked here with or without the X4C SDK checked out).
+  EXPECT_NE(source("/lib/hal/HalGPIO.cpp")
+                .find("bool HalGPIO::isDebouncePending() const { return inputMgr.isDebouncePending(); }"),
+            std::string::npos);
 }
 
+// Registered only with an initialized freeink-sdk-x4c (X4C_SDK_INITIALIZED, see CMakeLists.txt). An
+// initialized SDK missing or changing any of these files fails here rather than being skipped.
+#if X4C_SDK_INITIALIZED
 TEST(WakeSettle, DebounceModelMatchesThePinnedSdk) {
   const auto header = source("/freeink-sdk-x4c/libs/hardware/InputManager/include/InputManager.h");
   const auto impl = source("/freeink-sdk-x4c/libs/hardware/InputManager/src/InputManager.cpp");
@@ -1061,5 +1114,6 @@ TEST(WakeSettle, DebounceModelMatchesThePinnedSdk) {
                 .find("bool HalGPIO::isDebouncePending() const { return inputMgr.isDebouncePending(); }"),
             std::string::npos);
 }
+#endif  // X4C_SDK_INITIALIZED
 
 }  // namespace
