@@ -2330,6 +2330,113 @@ TEST(SyncReaderContract, NoStaleOrUnknownRemoteIsStagedOverAnUnusableLocalEvent)
             manual.find("return SyncNowResult::PULL_PENDING;", held));
 }
 
+// Review (d86250e): after a Stay kept a newer same-account remote over local chapter 2 page 3 of 0
+// (or of 3), the next automatic sync must recognise that keep instead of staging the same remote
+// again (Quick Resume invalidated each time). The kept record names the raw local event, so the raw
+// record the reader uses, this account's, with its time, matches it; nothing else does.
+TEST_F(PositionsDiffer, AStayKeptOverAnUnusableCountIsRecognisedOnTheNextAutomaticSync) {
+  using namespace PositionDifferencePolicy;
+  for (const int pages : {0, 3}) {
+    SetUp();  // defaults: ahead Jump, behind Stay
+    localAt(1, 3, pages, 1800000000 - 600);
+    const auto remote = chapterStart(0);
+    ASSERT_TRUE(ProgressSyncDeferred::stage(remote));
+    EXPECT_FALSE(ProgressSyncDeferred::applyForBook("/book.epub", renderer));
+    ASSERT_EQ(ProgressSyncDeferred::lastApplyResult(), ProgressSyncDeferred::ApplyResult::Kept) << pages;
+    Kept kept;
+    ASSERT_TRUE(BookOrbitSyncStateStore::loadKept("/cache", std::string(32, 'c'), std::string(32, 'a'), kept));
+
+    // The raw event, as synchronizeProgress() reads it before the network.
+    BookOrbitSyncState::LocalSnapshot raw;
+    raw.has = true;
+    raw.timestamp = EpubReaderUtils::timestamp;
+    raw.spine = 1;
+    raw.page = 3;
+    raw.pages = static_cast<uint16_t>(pages);
+    raw.owner = EpubReaderUtils::owner;
+    const std::string rawOwner = BookOrbitSyncStateStore::eventOwner("/cache", raw);
+    const bool otherAccount = !rawOwner.empty() && rawOwner != BookOrbitSyncStateStore::currentOwner();
+    EXPECT_FALSE(otherAccount) << "this account's event";
+    ASSERT_TRUE(keptLocalEvent(/*usableLocal=*/false, /*readerLocal=*/true, otherAccount, /*known=*/true));
+    EXPECT_TRUE(keptStillHolds(kept, remote.timestamp, remote.xpath, EpubReaderUtils::timestamp, false, DEFAULT_AHEAD,
+                               DEFAULT_BEHIND, /*bookOpen=*/false))
+        << pages << ": the same event is not staged again";
+    EXPECT_TRUE(keptStillHolds(kept, remote.timestamp, remote.xpath, EpubReaderUtils::timestamp, false, DEFAULT_AHEAD,
+                               DEFAULT_BEHIND, /*bookOpen=*/true))
+        << "a setting Stay also holds at a foreground open (only an answered Stay is asked again)";
+    // Anything else is decided afresh: another remote event, a newer local event, the setting changed.
+    EXPECT_FALSE(keptStillHolds(kept, remote.timestamp + 1, remote.xpath, EpubReaderUtils::timestamp, false,
+                                DEFAULT_AHEAD, DEFAULT_BEHIND, false));
+    EXPECT_FALSE(keptStillHolds(kept, remote.timestamp, "/body/DocFragment[1]/body/p[2]", EpubReaderUtils::timestamp,
+                                false, DEFAULT_AHEAD, DEFAULT_BEHIND, false));
+    EXPECT_FALSE(keptStillHolds(kept, remote.timestamp, remote.xpath, EpubReaderUtils::timestamp + 30, false,
+                                DEFAULT_AHEAD, DEFAULT_BEHIND, false));
+    EXPECT_FALSE(keptStillHolds(kept, remote.timestamp, remote.xpath, EpubReaderUtils::timestamp, false, DEFAULT_AHEAD,
+                                Action::Jump, false));
+    // Another account's raw event never matches, nor an unknown time.
+    raw.owner = BookOrbitSyncState::ownerFromHex(std::string(32, 'b'));
+    const std::string foreignOwner = BookOrbitSyncStateStore::eventOwner("/cache", raw);
+    EXPECT_FALSE(keptLocalEvent(false, true, !foreignOwner.empty() && foreignOwner != std::string(32, 'c'), true));
+    EXPECT_FALSE(keptLocalEvent(false, true, false, /*known=*/false));
+  }
+}
+
+TEST(SyncReaderContract, TheAutomaticKeptCheckReadsTheRawOwnLocalAndLeavesUploadsAlone) {
+  const auto read = [](const char* path) {
+    std::ifstream file(std::string(REPO_ROOT) + "/" + path);
+    return std::string(std::istreambuf_iterator<char>(file), {});
+  };
+  const std::string sync = read("src/util/BookOrbitAutoSync.cpp");
+  const auto wrapper = sync.find("bool keptStillHolds(const SyncStateNote& note,");
+  ASSERT_NE(wrapper, std::string::npos);
+  const std::string w = sync.substr(wrapper, sync.find("\n}\n", wrapper) - wrapper);
+  for (const char* need : {"if (remote.isWebReset() || note.cachePath.empty() || note.owner.empty()) return false;",
+                           "PositionDifferencePolicy::keptLocalEvent(hasLocal && note.local.has, readerLocal, "
+                           "rawOtherAccount,",
+                           "localLegacy || ProgressTimestamp::valid(localTimestamp))"}) {
+    EXPECT_NE(w.find(need), std::string::npos) << need;
+  }
+  const auto fn = sync.find("ProgressSyncRetry::Outcome synchronizeProgress(");
+  const std::string body = sync.substr(fn, sync.find("\n}\n", fn) - fn);
+  const auto pending = body.find("upload.pending = note.uploadOutstanding();");
+  const auto reader = body.find("const bool readerLocal =\n      !hasLocal && rawLocal && spineIndex >= 0 && "
+                                "spineIndex < epub->getSpineItemsCount() && pageNumber >= 0;");
+  const auto owner = body.find("BookOrbitSyncStateStore::eventOwner(epub->getCachePath(), raw);");
+  const auto reset = body.find("epub.reset();", reader);
+  const auto wifi = body.find("if (!connectToSavedWifi()) {");
+  const auto use = body.find("keptStillHolds(note, hasLocal, readerLocal, rawOtherAccount, localTimestamp, localLegacy,");
+  for (const auto at : {pending, reader, owner, reset, wifi, use}) ASSERT_NE(at, std::string::npos);
+  EXPECT_LT(pending, reader) << "upload eligibility is decided before, from the usable record only";
+  EXPECT_LT(owner, reset);
+  EXPECT_LT(reset, wifi) << "read before the network";
+  EXPECT_LT(wifi, use);
+  EXPECT_EQ(body.find("readerLocal", use + 1), body.find("readerLocal, rawOtherAccount", use))
+      << "used only by the kept check";
+  // Manual sync still never consults kept records.
+  EXPECT_EQ(sync.find("keptStillHolds(", sync.find("SyncNowResult syncNow(")), std::string::npos);
+}
+
+TEST(SyncReaderContract, UnknownChronologyShowsAShortLocalizedLine) {
+  const auto read = [](const char* path) {
+    std::ifstream file(std::string(REPO_ROOT) + "/" + path);
+    return std::string(std::istreambuf_iterator<char>(file), {});
+  };
+  const std::string manual = read("src/activities/settings/BookOrbitManualSyncActivity.cpp");
+  const auto at = manual.find("case Result::CHRONOLOGY_UNAVAILABLE:");
+  ASSERT_NE(at, std::string::npos);
+  const std::string body = manual.substr(at, manual.find("break;", at) - at);
+  EXPECT_NE(body.find("tr(STR_BOOKORBIT_CHRONOLOGY_KEPT)"), std::string::npos);
+  EXPECT_EQ(body.find("errorDetail"), std::string::npos) << "the long English detail is not drawn";
+  const std::string zh = read("lib/I18n/translations/chinese-traditional.yaml");
+  const std::string en = read("lib/I18n/translations/english.yaml");
+  EXPECT_NE(zh.find("STR_BOOKORBIT_CHRONOLOGY_KEPT: \"時間不明，已保留本機進度\"\n"), std::string::npos);
+  const std::string enLine = "STR_BOOKORBIT_CHRONOLOGY_KEPT: \"Time unknown, local progress kept\"\n";
+  EXPECT_NE(en.find(enLine), std::string::npos);
+  // No longer than lines this screen already shows (STR_BOOKORBIT_SYNC_CONFLICT_DETAIL: 46 / 18 chars).
+  EXPECT_LE(std::string("Time unknown, local progress kept").size(), 46u);
+  EXPECT_LE(std::string("時間不明，已保留本機進度").size() / 3, 18u);
+}
+
 TEST(SyncReaderContract, TheManualSyncPendingLineFollowsWhatTheOpenWillDo) {
   std::ifstream file(std::string(REPO_ROOT) + "/src/activities/settings/BookOrbitManualSyncActivity.cpp");
   const std::string manual(std::istreambuf_iterator<char>(file), {});

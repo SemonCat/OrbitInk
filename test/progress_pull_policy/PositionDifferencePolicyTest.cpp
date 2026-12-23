@@ -165,3 +165,22 @@ TEST(PositionDifferencePolicy, ManualSyncAsksOnlyWhereTheSettingWouldKeep) {
       << "the reader's Jump answer on that screen applies";
   static_assert(decideOnManualSync(Direction::Same, Action::Stay, Action::Stay, false) == Step::Apply);
 }
+
+// Which local event an automatic sync matches a kept record against: a usable place as before, or the
+// reader-valid raw record (page outside its count) that is this account's with a known time.
+TEST(PositionDifferencePolicy, AKeptRecordMatchesARawLocalEventOnlyWhenItIsThisAccountsWithAKnownTime) {
+  int eligible = 0;
+  for (const bool usable : {false, true})
+    for (const bool reader : {false, true})
+      for (const bool other : {false, true})
+        for (const bool known : {false, true}) {
+          const bool expected = usable || (reader && !other && known);
+          EXPECT_EQ(keptLocalEvent(usable, reader, other, known), expected) << usable << reader << other << known;
+          eligible += expected;
+        }
+  EXPECT_EQ(eligible, 9);  // all 8 usable rows, plus the one raw row
+  EXPECT_FALSE(keptLocalEvent(false, true, true, true)) << "never another account's event";
+  EXPECT_FALSE(keptLocalEvent(false, true, false, false)) << "never an unknown time";
+  EXPECT_FALSE(keptLocalEvent(false, false, false, true)) << "no record the reader uses";
+  static_assert(keptLocalEvent(false, true, false, true));
+}

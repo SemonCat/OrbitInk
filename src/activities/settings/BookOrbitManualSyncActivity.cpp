@@ -195,8 +195,9 @@ void BookOrbitManualSyncActivity::render(RenderLock&&) {
         renderer.drawCenteredText(UI_10_FONT_ID, top + height + 10, tr(STR_POSITION_SAVE_FAILED));
         break;
       case Result::CHRONOLOGY_UNAVAILABLE:
+        // A short localized line: the long English detail string (kept for logs) does not fit.
         renderer.drawCenteredText(UI_10_FONT_ID, top, tr(STR_SYNC_FAILED_MSG), true, EpdFontFamily::BOLD);
-        renderer.drawCenteredText(UI_10_FONT_ID, top + height + 10, errorDetail.c_str());
+        renderer.drawCenteredText(UI_10_FONT_ID, top + height + 10, tr(STR_BOOKORBIT_CHRONOLOGY_KEPT));
         break;
     }
   }

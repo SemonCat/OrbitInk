@@ -125,6 +125,16 @@ constexpr Action actionFor(const Direction direction, const Action ahead, const 
   return direction == Direction::Ahead ? ahead : behind;
 }
 
+// Which local event an automatic sync may match a kept record against (keptStillHolds() below then
+// requires the very same event). A usable local place, as before. Otherwise the raw record the
+// reader uses (its chapter and page; a saved page outside its count, which the apply keeps
+// against): only when it is not another account's (recorded owner, else the claim) and its time is
+// known or it is a legacy event. Never another account's event or an unknown time.
+constexpr bool keptLocalEvent(const bool usableLocal, const bool readerLocal, const bool otherAccount,
+                              const bool timeKnownOrLegacy) {
+  return usableLocal || (readerLocal && !otherAccount && timeKnownOrLegacy);
+}
+
 // Automatic syncs only (manual sync never consults it). `bookOpen`: the sync of a book being
 // opened in the foreground, where Ask is asked again.
 inline bool keptStillHolds(const Kept& kept, const uint64_t remoteTimestamp, const std::string& remoteXpath,

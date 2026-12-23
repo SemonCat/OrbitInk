@@ -331,9 +331,16 @@ void drainStats(BookOrbitSyncClient::Session& session, const std::string& epubPa
 
 // "When positions differ": BookOrbit still serves the very event this device kept its own place
 // over (PositionDifferencePolicy::keptStillHolds), and the local event is still the one compared.
-bool keptStillHolds(const SyncStateNote& note, const bool hasLocal, const uint64_t localTimestamp,
-                    const bool localLegacy, const BookOrbitProgress& remote, const bool bookOpen) {
-  if (!hasLocal || remote.isWebReset() || !note.usable()) return false;
+// `readerLocal` / `rawOtherAccount`: the raw record when no usable local place exists (a saved page
+// outside its count), see PositionDifferencePolicy::keptLocalEvent(). It is never uploadable here.
+bool keptStillHolds(const SyncStateNote& note, const bool hasLocal, const bool readerLocal,
+                    const bool rawOtherAccount, const uint64_t localTimestamp, const bool localLegacy,
+                    const BookOrbitProgress& remote, const bool bookOpen) {
+  if (remote.isWebReset() || note.cachePath.empty() || note.owner.empty()) return false;
+  if (!PositionDifferencePolicy::keptLocalEvent(hasLocal && note.local.has, readerLocal, rawOtherAccount,
+                                                localLegacy || ProgressTimestamp::valid(localTimestamp))) {
+    return false;
+  }
   PositionDifferencePolicy::Kept kept;
   if (!BookOrbitSyncStateStore::loadKept(note.cachePath, note.owner, note.document, kept)) return false;
   using namespace PositionDifferencePolicy;
@@ -439,6 +446,21 @@ ProgressSyncRetry::Outcome synchronizeProgress(const std::string& epubPath, GfxR
   const SyncStateNote note = std::move(draft);
   upload.event = localTimestamp;
   upload.pending = note.uploadOutstanding();
+  // The raw record the reader uses (chapter and page, count unchecked) when no usable place exists,
+  // and whether it is another account's (recorded owner, else the claim), as the apply decides it:
+  // a Stay the apply kept against it still holds on the next automatic sync (keptStillHolds()).
+  // Read before the network. Upload eligibility (note, upload) is unchanged.
+  const bool readerLocal =
+      !hasLocal && rawLocal && spineIndex >= 0 && spineIndex < epub->getSpineItemsCount() && pageNumber >= 0;
+  bool rawOtherAccount = false;
+  if (readerLocal) {
+    BookOrbitSyncState::LocalSnapshot raw = snapshotOf(localTimestamp, localLegacy, localOwner);
+    raw.spine = static_cast<uint16_t>(spineIndex);
+    raw.page = static_cast<uint16_t>(pageNumber);
+    raw.pages = static_cast<uint16_t>(pageCount);
+    const std::string rawOwner = BookOrbitSyncStateStore::eventOwner(epub->getCachePath(), raw);
+    rawOtherAccount = !rawOwner.empty() && rawOwner != note.owner;
+  }
   epub.reset();
   if (renderer) {
     if (auto* fcm = renderer->getFontCacheManager()) fcm->forceReleaseTransientCaches();
@@ -548,7 +570,8 @@ ProgressSyncRetry::Outcome synchronizeProgress(const std::string& epubPath, GfxR
   // The comparison was made: only a push still to be confirmed leaves an upload behind.
   upload.pending = action == SyncAction::PushLocal && !note.foreign;
 
-  if (action == SyncAction::PullRemote && keptStillHolds(note, hasLocal, localTimestamp, localLegacy, remote, bookOpen)) {
+  if (action == SyncAction::PullRemote &&
+      keptStillHolds(note, hasLocal, readerLocal, rawOtherAccount, localTimestamp, localLegacy, remote, bookOpen)) {
     // Neither staged again (no handoff, no sleep-frame or quick-resume churn) nor pushed over:
     // BookOrbit's record is newer, and only a newer local event (a page turn) is uploaded.
     LOG_INF("BOAuto", "Sync: BookOrbit's newer position was kept out on this device; not moving, not uploading");

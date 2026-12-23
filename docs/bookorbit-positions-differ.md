@@ -121,12 +121,17 @@ Manual "Sync now" reports what actually happened on this device:
     the reader does at open. The next page saved in the reader is a usable newer event and syncs
     normally.
   - A local event without a usable time (not legacy) stages nothing, and manual "Sync now" reports
-    the timestamp as unavailable, as it does for any unknown chronology. A record already staged
-    before stays as it was.
+    the timestamp as unavailable, as it does for any unknown chronology, with the short line "Time
+    unknown, local progress kept" (時間不明，已保留本機進度). A record already staged before stays as
+    it was.
   - A newer BookOrbit record, an equal time and a web reset are pulled as before.
 - A newer BookOrbit record in ANOTHER chapter that can be applied right away (a chapter start, or its
   chapter laid out here) follows the setting for that side from the local chapter, as the open does:
-  automatic syncs keep it under Stay, manual "Sync now" asks with Stay preselected. The question shows
+  automatic syncs keep it under Stay, manual "Sync now" asks with Stay preselected. Later automatic
+  syncs recognise that keep against the same saved event (its chapter, page and time, this
+  account's by its recorded owner or claim) and do not stage the same BookOrbit record again. The
+  event still never becomes uploadable, and another account's event, an unknown time, a different
+  BookOrbit or local event and a web reset are decided afresh. The question shows
   this device's place by chapter only (its percentage is unknown). The same chapter is not estimated
   and keeps the earlier behaviour, and another account's place is held and replaced as before.
 - Without an answer, BookOrbit's place in this device's own chapter has no known side yet, so
