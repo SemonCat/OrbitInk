@@ -47,19 +47,54 @@ bool applyForBook(const std::string& path, GfxRenderer& renderer);
 //         (BookOrbitSyncStateStore::saveKept), so it is neither staged again nor pushed over.
 //   AwaitingChoice: Ask -- nothing changes and the handoff stays staged. No trigger shows UI; the
 //         reader (or the manual sync screen) puts pendingChoice() on screen and calls answer().
-enum class ApplyResult : uint8_t { NotApplied, Applied, SamePosition, Kept, AwaitingChoice };
+//   LocalNewer: this device's own saved event is newer than the staged remote (readerSpine()'s
+//         guard, on the raw record: also a page that does not fit its count). The handoff is
+//         cleared and progress.bin is untouched.
+//   ChronologyHeld: this device's event has no usable time (not legacy): the handoff stays staged,
+//         progress.bin is untouched, nothing is decided.
+enum class ApplyResult : uint8_t { NotApplied, Applied, SamePosition, Kept, AwaitingChoice, LocalNewer, ChronologyHeld };
 ApplyResult lastApplyResult();
+
+// Whether the last applyForBook() call stopped because the staged position's chapter is not laid
+// out here, and if so what was already decided (reset on every call):
+//   WillApply: nothing left to decide; the reader lays the chapter out at open and applies it (a
+//     known direction whose setting is Jump, an answered Jump, or a record the setting does not
+//     govern: no local place, a web reset, another account's local place).
+//   Undecided: BookOrbit's place is in this device's chapter; its side is known only once that
+//     chapter is laid out, so the setting decides at open.
+enum class PendingLayout : uint8_t { None, WillApply, Undecided };
+PendingLayout lastPendingLayout();
+// With Undecided: the local record is a place readerSpine() uses but its page count does not fit
+// (page 3 of 0, page 3 of 3), so the policy could not run here. What the open does then depends on
+// more than the two settings (the chapter side, the account of that place); the screen promises
+// nothing specific. Reset on every applyForBook() call.
+bool lastPendingCountUnusable();
 
 // The question for the reader after AwaitingChoice. True only while that same staged event still
 // awaits an answer for this book.
 struct PositionChoice {
   PositionDifferencePolicy::Direction direction = PositionDifferencePolicy::Direction::Unknown;
   float remotePercentage = 0.0f;  // BookOrbit's own percentage
-  float localPercentage = 0.0f;   // this device's place, in its own layout
+  float localPercentage = 0.0f;   // this device's place, in its own layout; < 0: unknown (bad count)
   int remoteSpine = -1;           // chapter (spine index) of each place in this device's book
   int localSpine = -1;
+  // The setting for this direction is Stay: the question is only on screen because the reader
+  // asked for a manual sync (ManualSyncChoice). Back or Stay keeps the place as the setting would.
+  bool stayIsTheSetting = false;
 };
 bool pendingChoice(const std::string& path, PositionChoice& out);
+
+// While one is alive (BookOrbitAutoSync::syncNow() only, around its last apply), a Stay setting
+// asks instead of keeping (PositionDifferencePolicy::decideOnManualSync()): the sync screen shows
+// the question and only the reader's Jump answer moves to BookOrbit's position, through the same
+// staged handoff, validation and account checks as any apply. No other trigger ever creates one.
+class ManualSyncChoice {
+ public:
+  ManualSyncChoice();
+  ~ManualSyncChoice();
+  ManualSyncChoice(const ManualSyncChoice&) = delete;
+  ManualSyncChoice& operator=(const ManualSyncChoice&) = delete;
+};
 
 // The reader's answer to pendingChoice(). Jump: remembered with the staged event, which the next
 // apply then moves to (once its chapter is laid out). Stay: kept as above, answered.

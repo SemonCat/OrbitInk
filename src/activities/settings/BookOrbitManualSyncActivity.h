@@ -37,6 +37,15 @@ class BookOrbitManualSyncActivity final : public Activity {
   PositionDifferencePolicy::Direction direction = PositionDifferencePolicy::Direction::Unknown;
   bool choiceShown = false;
   bool choiceDismissed = false;
+  // The question was asked only because this is a manual sync and the setting says Stay
+  // (ProgressSyncDeferred::PositionChoice::stayIsTheSetting): Back keeps the place as Stay would.
+  bool choiceStayIsTheSetting = false;
+  // PULL_PENDING with the outcome already decided (ProgressSyncDeferred::PendingLayout::WillApply):
+  // the open applies it, whatever the settings would say about an undecided one.
+  bool pendingWillApply = false;
+  // PULL_PENDING over a local place whose page count does not fit (ProgressSyncDeferred::
+  // lastPendingCountUnusable()): "Decided when you open the book", no setting-based promise.
+  bool pendingCountUnusable = false;
   void performSync();
   void askPositionChoice();
   void refreshBookState();

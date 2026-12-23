@@ -86,4 +86,22 @@ inline SyncAction decide(const DecisionInput& input) {
   return winner == Winner::Deferred ? SyncAction::HoldDeferred : SyncAction::AlreadySynced;
 }
 
+// A local record exists but decide() was given no local place, because it is unusable for the
+// comparison (a page outside its saved count, e.g. page 3 of 0 from a footnote exit). Its own event
+// time still orders it, as ProgressSyncDeferred's apply and the reader's open do. Checked before a
+// PullRemote stages anything:
+//   LocalNewer: its time is newer than the remote's. The older remote is not staged (no handoff,
+//     no quick-resume or sleep-frame churn); nothing is uploaded either.
+//   Unknown: a non-legacy record without a valid time. Chronology unavailable, nothing staged.
+// A web reset (its own rules) and a legacy record (no time by design) are never stopped here, and
+// an equal time stays a pull (the server record is canonical), as in decide().
+enum class UnusableLocal : uint8_t { None, LocalNewer, Unknown };
+inline UnusableLocal unusableLocal(const bool rawLocal, const bool usableLocal, const bool legacy,
+                                   const uint64_t localTimestamp, const uint64_t remoteTimestamp,
+                                   const bool remoteReset) {
+  if (!rawLocal || usableLocal || legacy || remoteReset) return UnusableLocal::None;
+  if (!ProgressTimestamp::valid(localTimestamp)) return UnusableLocal::Unknown;
+  return localTimestamp > remoteTimestamp ? UnusableLocal::LocalNewer : UnusableLocal::None;
+}
+
 }  // namespace ProgressPullPolicy

@@ -19,17 +19,10 @@
 #include <utility>
 #include <vector>
 
+#include "JpegRecorder.h"
+
 // --- JPEG converter recorder ----------------------------------------------------------------------
-namespace {
-struct JpegCall {
-  int calls = 0;
-  int width = 0;
-  int height = 0;
-  bool crop = false;
-  uint8_t levels[4] = {};
-  bool result = true;
-} jpeg;
-}  // namespace
+JpegCall jpeg;  // JpegRecorder.h, shared with SleepCoverFrameTest.cpp
 
 bool JpegToBmpConverter::jpegFileToBmpStream(HalFile&, Print&, bool) { return false; }
 bool JpegToBmpConverter::jpegFileToBmpStreamWithSize(HalFile&, Print&, int, int) { return false; }
@@ -41,6 +34,16 @@ bool JpegToBmpConverter::jpegFileToPanelBmpStream(HalFile&, Print& out, const in
   jpeg.height = height;
   jpeg.crop = crop;
   std::memcpy(jpeg.levels, levels, 4);
+  const uint8_t partial[16] = {'B', 'M'};
+  out.write(partial, sizeof(partial));
+  return jpeg.result;
+}
+bool JpegToBmpConverter::jpegFileToContrastBmpStream(HalFile&, Print& out, const int width, const int height,
+                                                     const bool crop) {
+  ++jpeg.contrastCalls;
+  jpeg.width = width;
+  jpeg.height = height;
+  jpeg.crop = crop;
   const uint8_t partial[16] = {'B', 'M'};
   out.write(partial, sizeof(partial));
   return jpeg.result;

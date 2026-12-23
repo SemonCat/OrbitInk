@@ -29,6 +29,10 @@ std::string percentText(const float fraction, const int decimals) {
 }
 
 std::string placeLine(const char* who, const float fraction, const int decimals, const int spine) {
+  // A negative fraction is unknown (a saved page outside its count): the chapter alone, no percentage.
+  if (fraction < 0.0f && spine >= 0) {
+    return std::string(who) + ": " + tr(STR_CHAPTER) + " " + std::to_string(spine + 1);
+  }
   std::string line = std::string(who) + ": " + percentText(fraction, decimals);
   if (spine >= 0) line += std::string(" (") + tr(STR_CHAPTER) + " " + std::to_string(spine + 1) + ")";
   return line;
@@ -83,6 +87,11 @@ void PositionChoiceActivity::render(RenderLock&&) {
   renderer.drawCenteredText(UI_10_FONT_ID, y, remoteLine.c_str(), true, EpdFontFamily::BOLD);
   y += lineHeight + 12;
   renderer.drawCenteredText(UI_10_FONT_ID, y, localLine.c_str());
+  // Asked on a manual sync although the setting is Stay: say so, Stay stays preselected.
+  if (choice.stayIsTheSetting) {
+    y += lineHeight + 12;
+    renderer.drawCenteredText(UI_10_FONT_ID, y, tr(STR_POSITION_STAY_SETTING_NOTE));
+  }
   if (popup.processRender(renderer, mappedInput)) return;
   renderer.displayBuffer(HalDisplay::RefreshMode::FAST_REFRESH);
 }

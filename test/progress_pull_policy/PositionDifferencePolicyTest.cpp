@@ -112,3 +112,75 @@ TEST(PositionDifferencePolicy, AKeptRecordNamesOneRemoteEventAndOneLocalEvent) {
   damaged.direction = Direction::Same;
   EXPECT_FALSE(keptStillHolds(damaged, REMOTE_TS, xp, LOCAL_TS, false, Action::Stay, Action::Stay, false));
 }
+
+// Same chapter, page not laid out (direction unknown): a Stay on either side may keep it silently at
+// open, so the manual sync screen never promises a question then.
+TEST(PositionDifferencePolicy, AnUnlaidPendingEventIsDescribedByWhatEitherSideWouldDo) {
+  const Action actions[] = {Action::Jump, Action::Ask, Action::Stay};
+  for (const Action ahead : actions)
+    for (const Action behind : actions) {
+      const PendingAtOpen outcome = pendingAtOpen(ahead, behind);
+      const bool anyKeep = decide(Direction::Ahead, ahead, behind, false) == Step::Keep ||
+                           decide(Direction::Behind, ahead, behind, false) == Step::Keep;
+      const bool bothApply = decide(Direction::Ahead, ahead, behind, false) == Step::Apply &&
+                             decide(Direction::Behind, ahead, behind, false) == Step::Apply;
+      EXPECT_EQ(outcome == PendingAtOpen::MayKeep, anyKeep) << int(ahead) << int(behind);
+      EXPECT_EQ(outcome == PendingAtOpen::Applied, bothApply) << int(ahead) << int(behind);
+    }
+  EXPECT_EQ(pendingAtOpen(Action::Stay, Action::Jump), PendingAtOpen::MayKeep) << "the reported settings";
+  EXPECT_EQ(pendingAtOpen(DEFAULT_AHEAD, DEFAULT_BEHIND), PendingAtOpen::MayKeep) << "the defaults stay behind";
+  // A manual sync decides nothing more without a direction: still NeedLayout, no question.
+  EXPECT_EQ(decideOnManualSync(Direction::Unknown, Action::Stay, Action::Stay, false), Step::NeedLayout);
+}
+
+// Manual "Sync now": a Stay setting asks (Stay preselected on screen) instead of keeping silently;
+// every other outcome is decide()'s, for every direction, setting pair and earlier answer. The
+// reported case: BookOrbit further ahead set to Stay, further behind set to Jump.
+TEST(PositionDifferencePolicy, ManualSyncAsksOnlyWhereTheSettingWouldKeep) {
+  const Direction directions[] = {Direction::Unknown, Direction::Same, Direction::Ahead, Direction::Behind};
+  const Action actions[] = {Action::Jump, Action::Ask, Action::Stay};
+  int asked = 0;
+  for (const Direction direction : directions)
+    for (const Action ahead : actions)
+      for (const Action behind : actions)
+        for (const bool chose : {false, true}) {
+          const Step automatic = decide(direction, ahead, behind, chose);
+          const Step manual = decideOnManualSync(direction, ahead, behind, chose);
+          if (automatic == Step::Keep) {
+            EXPECT_EQ(manual, Step::AwaitChoice);
+            ++asked;
+          } else {
+            EXPECT_EQ(manual, automatic) << int(direction) << int(ahead) << int(behind) << chose;
+          }
+          EXPECT_NE(manual, Step::Keep) << "a manual sync never keeps without asking";
+        }
+  // Stay in the direction found, no Jump answer yet: 2 directions x 3 settings of the other one.
+  EXPECT_EQ(asked, 6);
+  // The reported settings: ahead Stay, behind Jump.
+  EXPECT_EQ(decide(Direction::Ahead, Action::Stay, Action::Jump, false), Step::Keep) << "automatic: kept";
+  EXPECT_EQ(decideOnManualSync(Direction::Ahead, Action::Stay, Action::Jump, false), Step::AwaitChoice);
+  EXPECT_EQ(decide(Direction::Behind, Action::Stay, Action::Jump, false), Step::Apply);
+  EXPECT_EQ(decideOnManualSync(Direction::Behind, Action::Stay, Action::Jump, false), Step::Apply);
+  EXPECT_EQ(decideOnManualSync(Direction::Ahead, Action::Stay, Action::Jump, true), Step::Apply)
+      << "the reader's Jump answer on that screen applies";
+  static_assert(decideOnManualSync(Direction::Same, Action::Stay, Action::Stay, false) == Step::Apply);
+}
+
+// Which local event an automatic sync matches a kept record against: a usable place as before, or the
+// reader-valid raw record (page outside its count) that is this account's with a known time.
+TEST(PositionDifferencePolicy, AKeptRecordMatchesARawLocalEventOnlyWhenItIsThisAccountsWithAKnownTime) {
+  int eligible = 0;
+  for (const bool usable : {false, true})
+    for (const bool reader : {false, true})
+      for (const bool other : {false, true})
+        for (const bool known : {false, true}) {
+          const bool expected = usable || (reader && !other && known);
+          EXPECT_EQ(keptLocalEvent(usable, reader, other, known), expected) << usable << reader << other << known;
+          eligible += expected;
+        }
+  EXPECT_EQ(eligible, 9);  // all 8 usable rows, plus the one raw row
+  EXPECT_FALSE(keptLocalEvent(false, true, true, true)) << "never another account's event";
+  EXPECT_FALSE(keptLocalEvent(false, true, false, false)) << "never an unknown time";
+  EXPECT_FALSE(keptLocalEvent(false, false, false, true)) << "no record the reader uses";
+  static_assert(keptLocalEvent(false, true, false, true));
+}

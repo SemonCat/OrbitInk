@@ -2,6 +2,7 @@
 
 #include <cstdint>
 #include <cstring>
+#include <new>
 
 struct BmpHeader;
 
@@ -35,6 +36,94 @@ inline uint8_t quantizeToPanelLevel(const int value, const uint8_t levels[4], in
   levelValue = levels[level];
   return level;
 }
+
+// --- X3 "Contrast" sleep cover tone ----------------------------------------------------------------
+// The X3 EPUB sleep cover under the Contrast filter (and its inverted variant) is a black-and-white
+// image, as before, but built from the cover's grays instead of collapsing every gray to black. A
+// gentle, fixed tone curve: input at or below CONTRAST_BLACK_POINT is solid black and at or above
+// CONTRAST_WHITE_POINT solid white (the endpoints the filter promises), the range between is
+// stretched linearly and blended halfway with a smoothstep S-curve, so midtones gain contrast while
+// a dark gray still maps to a dark (not black) level. Monotonic; 128 stays 128. A rendering choice,
+// not a measured panel calibration.
+constexpr int CONTRAST_BLACK_POINT = 24;
+constexpr int CONTRAST_WHITE_POINT = 232;
+
+constexpr uint8_t contrastToneLevel(const int gray) {
+  constexpr int ONE = 4096;
+  int t = (gray - CONTRAST_BLACK_POINT) * ONE / (CONTRAST_WHITE_POINT - CONTRAST_BLACK_POINT);
+  if (t < 0) t = 0;
+  if (t > ONE) t = ONE;
+  const long long smooth = static_cast<long long>(t) * t * (3LL * ONE - 2LL * t) / (static_cast<long long>(ONE) * ONE);
+  const long long blended = (t + smooth) / 2;
+  return static_cast<uint8_t>((blended * 255 + ONE / 2) / ONE);
+}
+
+struct ContrastToneTable {
+  uint8_t level[256] = {};
+  constexpr ContrastToneTable() {
+    for (int i = 0; i < 256; ++i) level[i] = contrastToneLevel(i);
+  }
+};
+inline constexpr ContrastToneTable CONTRAST_TONE{};
+
+// 1-bit Floyd-Steinberg error diffusion for that cover, serpentine (alternate rows run right to
+// left) and with the full error carried, so even a deep shadow keeps a proportional density of
+// white dots (Atkinson's 75% carry turns every flat value below roughly 70 solid black). The caller
+// buffers one row of grays (setPixel), then finishRow() applies CONTRAST_TONE, dithers the row and
+// packs it MSB first, 1 = white, the 1-bit BMP palette order. RAM: one byte and two int16 error
+// slots per column (about 3 KiB for a 528-pixel row); no other allocation.
+class ContrastDitherer {
+ public:
+  explicit ContrastDitherer(const int width)
+      : width(width > 0 ? width : 0),
+        grays(new (std::nothrow) uint8_t[this->width + 1]()),
+        errorRow(new (std::nothrow) int16_t[this->width + 2]()),
+        nextErrorRow(new (std::nothrow) int16_t[this->width + 2]()) {}
+  ~ContrastDitherer() {
+    delete[] grays;
+    delete[] errorRow;
+    delete[] nextErrorRow;
+  }
+  ContrastDitherer(const ContrastDitherer&) = delete;
+  ContrastDitherer& operator=(const ContrastDitherer&) = delete;
+
+  bool ok() const { return grays && errorRow && nextErrorRow; }
+  void setPixel(const int x, const uint8_t gray) {
+    if (x >= 0 && x < width) grays[x] = gray;
+  }
+
+  // `packed` holds at least (width + 7) / 8 bytes, zeroed by the caller (black).
+  void finishRow(uint8_t* packed) {
+    const bool reverse = (row & 1) != 0;
+    for (int i = 0; i < width; ++i) {
+      const int x = reverse ? width - 1 - i : i;
+      int value = CONTRAST_TONE.level[grays[x]] + errorRow[x + 1];
+      if (value < 0) value = 0;
+      if (value > 255) value = 255;
+      const bool white = value >= 128;
+      const int error = value - (white ? 255 : 0);
+      if (white) packed[x / 8] |= static_cast<uint8_t>(0x80u >> (x % 8));
+      const int ahead = reverse ? x : x + 2;   // the next pixel on this row
+      const int behind = reverse ? x + 2 : x;  // the pixel below and back
+      errorRow[ahead] = static_cast<int16_t>(errorRow[ahead] + error * 7 / 16);
+      nextErrorRow[behind] = static_cast<int16_t>(nextErrorRow[behind] + error * 3 / 16);
+      nextErrorRow[x + 1] = static_cast<int16_t>(nextErrorRow[x + 1] + error * 5 / 16);
+      nextErrorRow[ahead] = static_cast<int16_t>(nextErrorRow[ahead] + error / 16);
+    }
+    int16_t* swap = errorRow;
+    errorRow = nextErrorRow;
+    nextErrorRow = swap;
+    memset(nextErrorRow, 0, (width + 2) * sizeof(int16_t));
+    ++row;
+  }
+
+ private:
+  int width;
+  uint8_t* grays;
+  int16_t* errorRow;
+  int16_t* nextErrorRow;
+  uint32_t row = 0;
+};
 
 enum class BmpRowOrder { BottomUp, TopDown };
 

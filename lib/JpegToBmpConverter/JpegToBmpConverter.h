@@ -9,8 +9,10 @@ class ZipFile;
 
 class JpegToBmpConverter {
   // panelLevels: null for the legacy 2-bit tuning, else see jpegFileToPanelBmpStream().
+  // contrastTone (1-bit only): see jpegFileToContrastBmpStream().
   static bool jpegFileToBmpStreamInternal(HalFile& jpegFile, Print& bmpOut, int targetWidth, int targetHeight,
-                                          bool oneBit, bool crop = true, const uint8_t* panelLevels = nullptr);
+                                          bool oneBit, bool crop = true, const uint8_t* panelLevels = nullptr,
+                                          bool contrastTone = false);
 
  public:
   static bool jpegFileToBmpStream(HalFile& jpegFile, Print& bmpOut, bool crop = true);
@@ -20,6 +22,11 @@ class JpegToBmpConverter {
   // covers only.
   static bool jpegFileToPanelBmpStream(HalFile& jpegFile, Print& bmpOut, int targetWidth, int targetHeight,
                                        bool crop, const uint8_t panelLevels[4]);
+  // 1-bit BMP (palette black, white), scaled to the target box like jpegFileToBmpStream(), with the
+  // X3 Contrast tone (CONTRAST_TONE) and serpentine Floyd-Steinberg error diffusion
+  // (ContrastDitherer). The X3 EPUB sleep cover under the Contrast filters only.
+  static bool jpegFileToContrastBmpStream(HalFile& jpegFile, Print& bmpOut, int targetWidth, int targetHeight,
+                                          bool crop);
   // Convert with custom target size (for thumbnails)
   static bool jpegFileToBmpStreamWithSize(HalFile& jpegFile, Print& bmpOut, int targetMaxWidth, int targetMaxHeight);
   // Convert to 1-bit BMP (black and white only, no grays) for fast home screen rendering.

@@ -261,3 +261,29 @@ TEST(ReadingPositionPolicyTest, RecoveringClockDoesNotRestampPreviouslyUnknownPr
 }
 
 }  // namespace
+
+// A saved local event that decide() got no place for (unusable page count, e.g. page 3 of 0): it
+// still orders by its own time before a PullRemote is staged. Every combination.
+TEST(ProgressPullPolicy, AnUnusableLocalEventStillOrdersByItsOwnTime) {
+  using ProgressPullPolicy::UnusableLocal;
+  using ProgressPullPolicy::unusableLocal;
+  constexpr uint64_t REMOTE = 1797943674, NEWER = 1797943974, OLDER = 1797943374;
+  ASSERT_TRUE(ProgressTimestamp::valid(REMOTE));
+  // The reported case: newer local, older chapter-start remote.
+  EXPECT_EQ(unusableLocal(true, false, false, NEWER, REMOTE, false), UnusableLocal::LocalNewer);
+  // A newer remote, an equal time (the server record is canonical): still pulled, as before.
+  EXPECT_EQ(unusableLocal(true, false, false, OLDER, REMOTE, false), UnusableLocal::None);
+  EXPECT_EQ(unusableLocal(true, false, false, REMOTE, REMOTE, false), UnusableLocal::None);
+  // No usable time on a non-legacy record: chronology unknown, whatever the remote's time.
+  for (const uint64_t remote : {OLDER, REMOTE, NEWER}) {
+    EXPECT_EQ(unusableLocal(true, false, false, 0, remote, false), UnusableLocal::Unknown);
+  }
+  // Never stopped: no local record, a usable one (decide() already ordered it), a legacy record
+  // (no time by design), a web reset (its own rules).
+  for (const uint64_t local : {uint64_t{0}, OLDER, NEWER}) {
+    EXPECT_EQ(unusableLocal(false, false, false, local, REMOTE, false), UnusableLocal::None);
+    EXPECT_EQ(unusableLocal(true, true, false, local, REMOTE, false), UnusableLocal::None);
+    EXPECT_EQ(unusableLocal(true, false, true, local, REMOTE, false), UnusableLocal::None);
+    EXPECT_EQ(unusableLocal(true, false, false, local, REMOTE, true), UnusableLocal::None);
+  }
+}

@@ -3,6 +3,7 @@
 #include <GfxRenderer.h>
 #include <I18n.h>
 
+#include "CrossPointSettings.h"
 #include "CrossPointState.h"
 #include "MappedInputManager.h"
 #include "activities/util/PositionChoiceActivity.h"
@@ -28,12 +29,18 @@ void BookOrbitManualSyncActivity::refreshBookState() {
 void BookOrbitManualSyncActivity::performSync() {
   result = BookOrbitAutoSync::syncNow(APP_STATE.openEpubPath, renderer, errorDetail);
   if (result == BookOrbitAutoSync::SyncNowResult::KEPT_LOCAL) direction = ProgressSyncDeferred::lastKeptDirection();
+  // syncNow()'s last apply decided this PULL_PENDING (read now, before anything else applies).
+  pendingWillApply = result == BookOrbitAutoSync::SyncNowResult::PULL_PENDING &&
+                     ProgressSyncDeferred::lastPendingLayout() == ProgressSyncDeferred::PendingLayout::WillApply;
+  pendingCountUnusable = result == BookOrbitAutoSync::SyncNowResult::PULL_PENDING &&
+                         ProgressSyncDeferred::lastPendingCountUnusable();
   refreshBookState();
 }
 
-// Ask: the same question the reader asks, answered here with the physical buttons. Jump applies
-// now when the chapter is laid out (otherwise when the book opens, without asking again); Stay
-// keeps this device's place; Back changes nothing and the book asks again when opened.
+// Ask, and Stay on this screen only: the same question the reader asks, answered here with the
+// physical buttons. Jump applies now when the chapter is laid out (otherwise when the book opens,
+// without asking again); Stay keeps this device's place; Back changes nothing (under Ask the book
+// asks again when opened, under Stay the next automatic sync keeps the place as the setting says).
 void BookOrbitManualSyncActivity::askPositionChoice() {
   choiceShown = true;
   ProgressSyncDeferred::PositionChoice choice;
@@ -43,6 +50,7 @@ void BookOrbitManualSyncActivity::askPositionChoice() {
     return;
   }
   direction = choice.direction;
+  choiceStayIsTheSetting = choice.stayIsTheSetting;
   startActivityForResult(std::make_unique<PositionChoiceActivity>(renderer, mappedInput, choice),
                          [this](const ActivityResult& answer) {
                            using Result = BookOrbitAutoSync::SyncNowResult;
@@ -129,17 +137,26 @@ void BookOrbitManualSyncActivity::render(RenderLock&&) {
         renderer.drawCenteredText(UI_10_FONT_ID, top, tr(STR_BOOKORBIT_STATE_CONFLICT), true, EpdFontFamily::BOLD);
         renderer.drawCenteredText(UI_10_FONT_ID, top + height + 10, tr(STR_BOOKORBIT_SYNC_ACCOUNT_HELD));
         break;
-      case Result::KEPT_LOCAL:
+      case Result::KEPT_LOCAL: {
+        const bool ahead = direction == PositionDifferencePolicy::Direction::Ahead;
         renderer.drawCenteredText(UI_10_FONT_ID, top, tr(STR_POSITION_KEPT), true, EpdFontFamily::BOLD);
         renderer.drawCenteredText(UI_10_FONT_ID, top + height + 10,
-                                  direction == PositionDifferencePolicy::Direction::Ahead
-                                      ? tr(STR_BOOKORBIT_IS_AHEAD)
-                                      : tr(STR_BOOKORBIT_IS_BEHIND));
+                                  ahead ? tr(STR_BOOKORBIT_IS_AHEAD) : tr(STR_BOOKORBIT_IS_BEHIND));
+        // Kept because this direction is set to Stay: say how to follow BookOrbit from now on.
+        const auto setting = ahead ? PositionDifferencePolicy::fromStored(SETTINGS.bookOrbitWhenAhead, true,
+                                                                         PositionDifferencePolicy::DEFAULT_AHEAD)
+                                   : PositionDifferencePolicy::fromStored(SETTINGS.bookOrbitWhenBehind, true,
+                                                                         PositionDifferencePolicy::DEFAULT_BEHIND);
+        if (setting == PositionDifferencePolicy::Action::Stay) {
+          renderer.drawCenteredText(UI_10_FONT_ID, top + (height + 10) * 2, tr(STR_POSITION_KEPT_HINT));
+        }
         break;
+      }
       case Result::CHOICE_NEEDED:
         if (choiceDismissed) {
           renderer.drawCenteredText(UI_10_FONT_ID, top, tr(STR_POSITION_NOT_CHANGED), true, EpdFontFamily::BOLD);
-          renderer.drawCenteredText(UI_10_FONT_ID, top + height + 10, tr(STR_POSITION_ASK_AGAIN));
+          renderer.drawCenteredText(UI_10_FONT_ID, top + height + 10,
+                                    choiceStayIsTheSetting ? tr(STR_POSITION_STAY_KEEPS) : tr(STR_POSITION_ASK_AGAIN));
         } else {
           renderer.drawCenteredText(UI_10_FONT_ID, top,
                                     direction == PositionDifferencePolicy::Direction::Ahead
@@ -152,9 +169,25 @@ void BookOrbitManualSyncActivity::render(RenderLock&&) {
         DeferredProgress pending;
         const bool chosen = ProgressSyncDeferred::pendingForBook(APP_STATE.openEpubPath, pending) &&
                             pending.userChoseJump;
+        // Not laid out here. Answered Jump, or already decided (another chapter set to Jump, or a
+        // record no setting governs): applied at open. Otherwise the place is in this device's
+        // chapter and its side is not known yet: say what the open will do, a Stay on either side
+        // may keep it silently, then only a manual sync after opening offers the choice.
+        using PositionDifferencePolicy::PendingAtOpen;
+        const PendingAtOpen atOpen = PositionDifferencePolicy::pendingAtOpen(
+            PositionDifferencePolicy::fromStored(SETTINGS.bookOrbitWhenAhead, true,
+                                                 PositionDifferencePolicy::DEFAULT_AHEAD),
+            PositionDifferencePolicy::fromStored(SETTINGS.bookOrbitWhenBehind, true,
+                                                 PositionDifferencePolicy::DEFAULT_BEHIND));
+        // A local place with an unusable page count: the outcome depends on the side and account
+        // too, so the neutral line, never a promise.
+        const char* detail = chosen || pendingWillApply || atOpen == PendingAtOpen::Applied
+                                 ? tr(STR_POSITION_PENDING_JUMP)
+                             : pendingCountUnusable ? tr(STR_POSITION_PENDING_DECIDE)
+                             : atOpen == PendingAtOpen::MayKeep         ? tr(STR_POSITION_PENDING_SYNC_AGAIN)
+                                                                        : tr(STR_POSITION_PENDING_DECIDE);
         renderer.drawCenteredText(UI_10_FONT_ID, top, tr(STR_POSITION_PENDING), true, EpdFontFamily::BOLD);
-        renderer.drawCenteredText(UI_10_FONT_ID, top + height + 10,
-                                  chosen ? tr(STR_POSITION_PENDING_JUMP) : tr(STR_POSITION_PENDING_DECIDE));
+        renderer.drawCenteredText(UI_10_FONT_ID, top + height + 10, detail);
         break;
       }
       case Result::CHOICE_SAVE_FAILED:
@@ -162,8 +195,9 @@ void BookOrbitManualSyncActivity::render(RenderLock&&) {
         renderer.drawCenteredText(UI_10_FONT_ID, top + height + 10, tr(STR_POSITION_SAVE_FAILED));
         break;
       case Result::CHRONOLOGY_UNAVAILABLE:
+        // A short localized line: the long English detail string (kept for logs) does not fit.
         renderer.drawCenteredText(UI_10_FONT_ID, top, tr(STR_SYNC_FAILED_MSG), true, EpdFontFamily::BOLD);
-        renderer.drawCenteredText(UI_10_FONT_ID, top + height + 10, errorDetail.c_str());
+        renderer.drawCenteredText(UI_10_FONT_ID, top + height + 10, tr(STR_BOOKORBIT_CHRONOLOGY_KEPT));
         break;
     }
   }

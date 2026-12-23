@@ -369,6 +369,9 @@ static void drawLowBatteryPrompt() {
 
 // Enter deep sleep mode
 void enterDeepSleep(bool fromTimeout = false) {
+  // Stage timing for the "Sleep stages" line below (durations only, nothing about the book).
+  const unsigned long sleepRequestMs = millis();
+  PERF_MARK("sleep.request");
   LowBatteryGuard::recheck(true);
   if (LowBatteryGuard::critical()) {
     sleepOnCriticalBattery();
@@ -406,6 +409,8 @@ void enterDeepSleep(bool fromTimeout = false) {
   // a WiFi activity would otherwise silentRestart() here and reboot instead.
   deepSleepInProgress = true;
   activityManager.goToSleep(sleepPolicy);
+  const unsigned long sleepScreenMs = millis();
+  PERF_MARK("sleep.screen");
   if (sleepPolicy.preserveView && !sleepPolicy.resumeReader) Storage.remove(SLEEP_FRAME_FILE);
   // After the clean Quick Resume frame was saved, so resume restores the page without it.
   if (lowBattery) drawLowBatteryPrompt();
@@ -425,6 +430,9 @@ void enterDeepSleep(bool fromTimeout = false) {
     WiFi.disconnect(true);
     WiFi.mode(WIFI_OFF);
   }
+  // Request to sleep screen done (reader exit, popup, cover and its refreshes), then the sync.
+  LOG_INF("SLP", "Sleep stages: screen %lu ms, sync %lu ms", sleepScreenMs - sleepRequestMs,
+          millis() - sleepScreenMs);
 
   halTiltSensor.deepSleep();
   display.deepSleep();
@@ -719,16 +727,40 @@ static void synchronizeProgressHeadlessly() {
 }
 
 namespace {
-// wake_chord::settleEarly()'s view of the real buttons: the same reads setup() decides with.
+// wake_chord::settleEarly()/settleEarlyX3()'s view of the real buttons: the same reads setup()
+// decides with.
 struct WakeChordGpio {
+  // The raw readings around the last refresh's SDK sample (HalGPIO::updateBracketed()).
+  mutable HalGPIO::BootKeyRaw before;
+  mutable HalGPIO::BootKeyRaw after;
+  mutable bool rawRead = false;
   uint32_t now() const { return millis(); }
-  void refresh() const { gpio.update(); }
+  void refresh() const {
+    if (device_target::X4C) {
+      gpio.update();  // the X4C path, unchanged: it reads no raw ladders
+    } else {
+      rawRead = gpio.updateBracketed(before, after);
+    }
+  }
   void wait(const uint32_t ms) const { delay(ms); }
   wake_chord::Keys keys() const {
     wake_chord::Keys k;
     k.physicalBack = gpio.isPressed(HalGPIO::BTN_BACK);
     k.mappedBack = mappedInputManager.isPressed(MappedInputManager::Button::Back);
     k.debouncePending = gpio.isDebouncePending();
+    k.up = gpio.isPressed(HalGPIO::BTN_UP);
+    for (uint8_t button = HalGPIO::BTN_BACK; button <= HalGPIO::BTN_DOWN; ++button) {
+      k.anyFrontOrSideKey = k.anyFrontOrSideKey || gpio.isPressed(button);
+    }
+    // The X3 decision needs both ladders positively idle on both sides of the SDK's sample.
+    k.rawRead = rawRead;
+    k.ladder1Before = before.ladder1;
+    k.ladder2Before = before.ladder2;
+    k.ladder1After = after.ladder1;
+    k.ladder2After = after.ladder2;
+    k.powerBefore = before.power;
+    k.powerAfter = after.power;
+    k.powerCommitted = gpio.isPressed(HalGPIO::BTN_POWER);
     return k;
   }
 };
@@ -908,9 +940,18 @@ void setup() {
     // wake with no Back (physical or mapped) held and no debounce pending decides right away. Held
     // Back or a pending debounce keeps the full window below, still counted from the first sample.
     // Back therefore has to be held from the POWER press: one pressed after this point is not seen.
+    // X3: only a known deep-sleep button wake of a fingerprinted X3 decides early, after three
+    // refreshes >= 10 ms apart that are all clean, the first included: both ADC ladders read idle,
+    // no front or side key committed, and no debounce pending except the power pin's own
+    // (the keys share ADC ladders, see WakeChordSettle.h). A cold power-on, the combined
+    // build's X4 or an unidentified board, any held key (UP for recovery, Back for Safe Home or a
+    // mapped Back) or a pending debounce keeps the full window, counted from the first sample.
+    // The chord keys likewise have to be held from the POWER press.
     const unsigned long settleStart = millis();
     WakeChordGpio chordGpio;
-    const bool settledEarly = device_target::X4C && wake_chord::settleEarly(chordGpio);
+    const bool x3DeepSleepWake = !device_target::X4C && gpio.deviceIsX3() && gpio.isDeepSleepButtonWake();
+    const bool settledEarly = device_target::X4C ? wake_chord::settleEarly(chordGpio)
+                                                 : x3DeepSleepWake && wake_chord::settleEarlyX3(chordGpio);
     while (!settledEarly && millis() - settleStart < 500) {
       gpio.update();
       delay(10);

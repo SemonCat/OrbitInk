@@ -66,3 +66,25 @@ TEST(WakeupPolicy, X4cDiffersFromX3OnlyOnPowerOnWithoutUsb) {
         }
       }
 }
+
+// The X3 boot-key settle's "known deep-sleep button wake": exactly the deep-sleep half of the
+// PowerButton classification. The C3 cold power-on that classify() also calls PowerButton (the
+// latch path) is not one, nor is any other reset or cause, with or without USB.
+TEST(WakeupPolicy, KnownDeepSleepButtonWakeIsOnlyADeepSleepResetWithAButtonCause) {
+  int known = 0;
+  for (const Reset r : RESETS)
+    for (const Cause c : CAUSES) {
+      const bool expected = r == Reset::DeepSleep && (c == Cause::Gpio || c == Cause::Ext1);
+      EXPECT_EQ(deepSleepButtonWake(r, c), expected) << int(r) << "/" << int(c);
+      known += deepSleepButtonWake(r, c);
+      for (const bool usb : {false, true}) {
+        if (deepSleepButtonWake(r, c)) {
+          EXPECT_EQ(classify(r, c, true, [&] { return usb; }), Reason::PowerButton);
+        }
+      }
+    }
+  EXPECT_EQ(known, 2);
+  EXPECT_EQ(classify(Reset::PowerOn, Cause::Undefined, true, [] { return false; }), Reason::PowerButton);
+  EXPECT_FALSE(deepSleepButtonWake(Reset::PowerOn, Cause::Undefined)) << "a cold latch boot stays uncertain";
+  static_assert(deepSleepButtonWake(Reset::DeepSleep, Cause::Gpio), "usable at compile time");
+}

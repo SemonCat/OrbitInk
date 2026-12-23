@@ -79,6 +79,28 @@ constexpr Step decide(const Direction direction, const Action ahead, const Actio
   return Step::AwaitChoice;
 }
 
+// Manual "Sync now" only: the reader asked for a sync on the sync screen, so a Stay setting is put
+// to them as the same question (Stay preselected) instead of being kept without a word. Jump, Ask,
+// the same page and an unlaid chapter decide exactly as decide(). Every automatic trigger (open,
+// close, sleep, timer, boot resume) uses decide(), so nothing ever jumps past Stay by itself.
+constexpr Step decideOnManualSync(const Direction direction, const Action ahead, const Action behind,
+                                  const bool userChoseJump) {
+  const Step step = decide(direction, ahead, behind, userChoseJump);
+  return step == Step::Keep ? Step::AwaitChoice : step;
+}
+
+// A staged event in this device's own chapter whose page could not be laid out here (the direction
+// is not known yet, Step::NeedLayout): what opening the book will do with it, from the two settings.
+// The reader lays the chapter out and then follows the side the page turns out to be on, so a Stay
+// on either side may keep it without a word (a manual "Sync now" after opening can then offer the
+// choice), a Jump on both sides applies it, anything else asks or applies.
+enum class PendingAtOpen : uint8_t { Applied, AskedOrApplied, MayKeep };
+constexpr PendingAtOpen pendingAtOpen(const Action ahead, const Action behind) {
+  if (ahead == Action::Stay || behind == Action::Stay) return PendingAtOpen::MayKeep;
+  if (ahead == Action::Jump && behind == Action::Jump) return PendingAtOpen::Applied;
+  return PendingAtOpen::AskedOrApplied;
+}
+
 // A remote event this device did not apply for this book and account (per-account file next to
 // the book's sync state), with how it was kept. It only spares the background from redoing the
 // same decision: it never locks a position out.
@@ -101,6 +123,16 @@ struct Kept {
 
 constexpr Action actionFor(const Direction direction, const Action ahead, const Action behind) {
   return direction == Direction::Ahead ? ahead : behind;
+}
+
+// Which local event an automatic sync may match a kept record against (keptStillHolds() below then
+// requires the very same event). A usable local place, as before. Otherwise the raw record the
+// reader uses (its chapter and page; a saved page outside its count, which the apply keeps
+// against): only when it is not another account's (recorded owner, else the claim) and its time is
+// known or it is a legacy event. Never another account's event or an unknown time.
+constexpr bool keptLocalEvent(const bool usableLocal, const bool readerLocal, const bool otherAccount,
+                              const bool timeKnownOrLegacy) {
+  return usableLocal || (readerLocal && !otherAccount && timeKnownOrLegacy);
 }
 
 // Automatic syncs only (manual sync never consults it). `bookOpen`: the sync of a book being
