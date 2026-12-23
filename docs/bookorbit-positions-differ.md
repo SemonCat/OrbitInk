@@ -107,8 +107,17 @@ Manual "Sync now" reports what actually happened on this device:
   book" (開啟這本書時套用) whatever the other side's setting is (ProgressSyncDeferred::
   lastPendingLayout() WillApply, reset on every apply).
   A local place whose saved page count does not fit its page (page 3 of 0, which a footnote flush
-  can save, or page 3 of 3) is not counted as "no local place" here: the open still follows the
-  settings for it, so the screen shows the settings-based line below.
+  can save, or page 3 of 3) is not counted as "no local place" here. What the open does with it
+  depends on more than the two settings (an earlier chapter under Behind = Stay is kept, a later one
+  under Ahead = Jump is applied, the same chapter or another account's place is applied), so the
+  screen says only "Decided when you open the book" (開啟這本書時再決定), unless both sides are Jump
+  or Jump was answered.
+- Such a local event is still this device's reading event with its own time. An older BookOrbit
+  record never replaces it on any trigger: the apply checks the saved time first, as the reader does
+  at open, before any layout or chapter-start mapping. The older record is dropped, nothing is
+  uploaded for it, and manual "Sync now" shows "Server kept another position / Local progress was
+  kept; read on to sync again" (伺服器保留了另一個位置 / 本機進度已保留；繼續閱讀後會再次同步).
+  The next page saved in the reader is a usable newer event and syncs normally.
 - Without an answer, BookOrbit's place in this device's own chapter has no known side yet, so
   nothing is asked on this screen. The second line says what the open will do with the two settings:
   - Jump on both sides: "Applied when you open the book" (開啟這本書時套用).

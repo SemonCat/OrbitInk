@@ -32,6 +32,8 @@ void BookOrbitManualSyncActivity::performSync() {
   // syncNow()'s last apply decided this PULL_PENDING (read now, before anything else applies).
   pendingWillApply = result == BookOrbitAutoSync::SyncNowResult::PULL_PENDING &&
                      ProgressSyncDeferred::lastPendingLayout() == ProgressSyncDeferred::PendingLayout::WillApply;
+  pendingCountUnusable = result == BookOrbitAutoSync::SyncNowResult::PULL_PENDING &&
+                         ProgressSyncDeferred::lastPendingCountUnusable();
   refreshBookState();
 }
 
@@ -177,8 +179,11 @@ void BookOrbitManualSyncActivity::render(RenderLock&&) {
                                                  PositionDifferencePolicy::DEFAULT_AHEAD),
             PositionDifferencePolicy::fromStored(SETTINGS.bookOrbitWhenBehind, true,
                                                  PositionDifferencePolicy::DEFAULT_BEHIND));
+        // A local place with an unusable page count: the outcome depends on the side and account
+        // too, so the neutral line, never a promise.
         const char* detail = chosen || pendingWillApply || atOpen == PendingAtOpen::Applied
                                  ? tr(STR_POSITION_PENDING_JUMP)
+                             : pendingCountUnusable ? tr(STR_POSITION_PENDING_DECIDE)
                              : atOpen == PendingAtOpen::MayKeep         ? tr(STR_POSITION_PENDING_SYNC_AGAIN)
                                                                         : tr(STR_POSITION_PENDING_DECIDE);
         renderer.drawCenteredText(UI_10_FONT_ID, top, tr(STR_POSITION_PENDING), true, EpdFontFamily::BOLD);

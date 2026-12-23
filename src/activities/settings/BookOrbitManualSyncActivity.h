@@ -43,6 +43,9 @@ class BookOrbitManualSyncActivity final : public Activity {
   // PULL_PENDING with the outcome already decided (ProgressSyncDeferred::PendingLayout::WillApply):
   // the open applies it, whatever the settings would say about an undecided one.
   bool pendingWillApply = false;
+  // PULL_PENDING over a local place whose page count does not fit (ProgressSyncDeferred::
+  // lastPendingCountUnusable()): "Decided when you open the book", no setting-based promise.
+  bool pendingCountUnusable = false;
   void performSync();
   void askPositionChoice();
   void refreshBookState();

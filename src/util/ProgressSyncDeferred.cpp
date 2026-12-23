@@ -336,12 +336,15 @@ std::optional<int> readerSpine(const std::shared_ptr<Epub>& epub) {
 namespace {
 ApplyResult lastApply = ApplyResult::NotApplied;
 PendingLayout lastPending = PendingLayout::None;
+bool lastCountUnusable = false;
 bool applyForBookImpl(const std::string& path, GfxRenderer& renderer);
 }  // namespace
 
 ApplyResult lastApplyResult() { return lastApply; }
 
 PendingLayout lastPendingLayout() { return lastPending; }
+
+bool lastPendingCountUnusable() { return lastCountUnusable; }
 
 PositionDifferencePolicy::Direction lastKeptDirection() { return keptDirection; }
 
@@ -423,6 +426,7 @@ BookOrbitSyncStateStore::RestoreResult restoreHeldForCurrentAccount(const std::s
 bool applyForBook(const std::string& path, GfxRenderer& renderer) {
   lastApply = ApplyResult::NotApplied;
   lastPending = PendingLayout::None;
+  lastCountUnusable = false;
   const bool applied = applyForBookImpl(path, renderer);
   if (applied) lastApply = ApplyResult::Applied;
   return applied;
@@ -479,12 +483,17 @@ bool applyForBookImpl(const std::string& path, GfxRenderer& renderer) {
       hasLocal && localSpine >= 0 && localSpine < epub->getSpineItemsCount() && localPage >= 0;
   hasLocal = hasLocal && localSpine >= 0 && localSpine < epub->getSpineItemsCount() && localPage >= 0 &&
              ((localPages > 0 && localPage < localPages) || (localPages == 0 && localPage == 0));
-  if (hasLocal && localTimestamp == 0 && !localLegacy) {
+  // The same chronology guards as readerSpine(), on the raw record: a saved page that does not fit
+  // its count (a footnote exit can save page 3 of 0) is still this device's event and its time, so
+  // an older remote never replaces it before any layout or chapter-start mapping below.
+  if (hadLocalRecord && localTimestamp == 0 && !localLegacy) {
     LOG_INF("SyncDef", "Holding deferred progress because chronology is ambiguous");
     return false;
   }
-  if (hasLocal && localTimestamp > deferred.timestamp) {
+  if (hadLocalRecord && localTimestamp > deferred.timestamp) {
+    LOG_INF("SyncDef", "Local reading event is newer than the staged remote; kept");
     persistClear();
+    lastApply = ApplyResult::LocalNewer;
     return false;
   }
 
@@ -540,6 +549,7 @@ bool applyForBookImpl(const std::string& path, GfxRenderer& renderer) {
       const bool decided = positionPolicy ? chapterDirection != Direction::Unknown
                                           : hasLocal || !readerSeesLocal || deferred.bookOrbitReset;
       lastPending = decided ? PendingLayout::WillApply : PendingLayout::Undecided;
+      lastCountUnusable = !decided && !positionPolicy && readerSeesLocal && !hasLocal;
       return false;
     }
   }

@@ -872,6 +872,13 @@ SyncNowResult syncNow(const std::string& epubPath, GfxRenderer& renderer, std::s
       KOReaderAutoSync::recordProviderSuccess(true);
       return SyncNowResult::ALREADY_SYNCED;
     }
+    // This device's saved event is newer than the remote that was pulled (its page did not fit its
+    // count, so it was not compared above): kept, nothing uploaded for it. Reading on saves a
+    // usable newer event that syncs normally.
+    if (applied == ApplyResult::LocalNewer) {
+      note.state(State::Pending, Reason::LocalChanged);
+      return SyncNowResult::CONFLICT;
+    }
     // Still staged and unapplied (its chapter is not laid out here): never reported as applied.
     DeferredProgress pending;
     if (!ProgressSyncDeferred::pendingForBook(epubPath, pending)) return SyncNowResult::LOCAL_LOAD_FAILED;

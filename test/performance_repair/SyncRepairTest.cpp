@@ -2040,6 +2040,139 @@ TEST_F(PositionsDiffer, AnUnusablePageCountIsNotReportedAsAppliedAtOpen) {
   Epub::partialLayout = false;
 }
 
+// Reproduced loss (4901 and 3189d24): a same-account local event saved mid-footnote as page 3 of 0
+// (also page 3 of 3), newer than BookOrbit's chapter-start record at 0%. The apply rejected the count,
+// skipped the "local is newer" guard and saved spine 0 page 0 with the OLDER time. The guard now runs
+// on the raw record, as readerSpine()'s does, for every trigger (manual scope or not).
+TEST_F(PositionsDiffer, AnOlderRemoteNeverReplacesANewerLocalEventWithAnUnusableCount) {
+  struct Local {
+    int page, pages;
+  };
+  for (const bool manualScope : {true, false}) {
+    for (const Local local : {Local{3, 0}, Local{3, 3}, Local{1, 2}}) {  // the last one is usable
+      SetUp();
+      localAt(1, local.page, local.pages, 1800000000 + 300);
+      auto older = chapterStart(0);  // /body/DocFragment[1]/body, 0%, 1800000000
+      ASSERT_TRUE(ProgressSyncDeferred::stage(older));
+      bool applied;
+      if (manualScope) {
+        const ProgressSyncDeferred::ManualSyncChoice manual;
+        applied = ProgressSyncDeferred::applyForBook("/book.epub", renderer);
+      } else {
+        applied = ProgressSyncDeferred::applyForBook("/book.epub", renderer);
+      }
+      const std::string label = std::to_string(local.page) + "/" + std::to_string(local.pages) +
+                                (manualScope ? " manual" : " automatic");
+      EXPECT_FALSE(applied) << label;
+      EXPECT_EQ(ProgressSyncDeferred::lastApplyResult(), ProgressSyncDeferred::ApplyResult::LocalNewer) << label;
+      EXPECT_EQ(EpubReaderUtils::saves, 0) << label << ": progress.bin untouched";
+      EXPECT_EQ(EpubReaderUtils::spine, 1) << label;
+      EXPECT_EQ(EpubReaderUtils::page, local.page) << label;
+      EXPECT_EQ(EpubReaderUtils::timestamp, 1800000000 + 300u) << label << ": never the older time";
+      EXPECT_FALSE(APP_STATE.deferredProgress.valid()) << label << ": the older handoff is dropped";
+      EXPECT_FALSE(HalStorage::hasTestFile(kKeptFile)) << label << ": not a Stay decision";
+    }
+  }
+}
+
+TEST_F(PositionsDiffer, TheRawRecordGuardLeavesNewerRemotesResetsAccountsAndAmbiguityAsBefore) {
+  // A newer BookOrbit web reset over an unusable count is still applied (no policy for resets).
+  localAt(1, 3, 0, 1800000000 - 600);
+  auto reset = chapterStart(0);
+  reset.bookOrbitReset = true;
+  ASSERT_TRUE(ProgressSyncDeferred::stage(reset));
+  EXPECT_TRUE(ProgressSyncDeferred::applyForBook("/book.epub", renderer));
+  EXPECT_EQ(EpubReaderUtils::spine, 0);
+  EXPECT_EQ(EpubReaderUtils::timestamp, 1800000000u);
+
+  // A newer remote with a usable local place: the settings decide, as before (ahead Jump).
+  SetUp();
+  localAt(0, 1, 2, 1800000000 - 600);
+  ASSERT_TRUE(ProgressSyncDeferred::stage(chapterStart(1)));
+  EXPECT_TRUE(ProgressSyncDeferred::applyForBook("/book.epub", renderer));
+  EXPECT_EQ(EpubReaderUtils::spine, 1);
+
+  // Another account's older staged record: never this account's to drop; kept unapplied as before.
+  SetUp();
+  localAt(1, 3, 0, 1800000000 + 300);
+  auto other = chapterStart(0);
+  other.owner = std::string(32, 'b');
+  ASSERT_TRUE(ProgressSyncDeferred::stage(other));
+  EXPECT_FALSE(ProgressSyncDeferred::applyForBook("/book.epub", renderer));
+  EXPECT_EQ(ProgressSyncDeferred::lastApplyResult(), ProgressSyncDeferred::ApplyResult::NotApplied);
+  EXPECT_TRUE(APP_STATE.deferredProgress.valid());
+  EXPECT_EQ(EpubReaderUtils::saves, 0);
+
+  // A local event without a time (not legacy) over an unusable count: held, as readerSpine() holds.
+  SetUp();
+  localAt(1, 3, 0, 0);
+  ASSERT_TRUE(ProgressSyncDeferred::stage(chapterStart(0)));
+  EXPECT_FALSE(ProgressSyncDeferred::applyForBook("/book.epub", renderer));
+  EXPECT_TRUE(APP_STATE.deferredProgress.valid()) << "held, not applied or dropped";
+  EXPECT_EQ(EpubReaderUtils::saves, 0);
+}
+
+// Reviewer precision: over an unusable count the open's outcome depends on the side (Behind Stay
+// keeps, a later chapter under Ahead Jump applies) and on the account (another's place applies), so
+// the manual screen gets the neutral line. Valid same-chapter Undecided and WillApply are not flagged.
+TEST_F(PositionsDiffer, OnlyAnUnusableCountFlagsTheNeutralPendingLine) {
+  auto interior = [](const int spine) {
+    auto r = chapterStart(spine);
+    r.xpath = "/body/DocFragment[" + std::to_string(spine + 1) + "]/body/p[4]/text().0";
+    return r;
+  };
+  for (const int remoteSpine : {0, 1}) {  // an earlier chapter, the same chapter
+    SetUp();
+    localAt(1, 3, 0, 1800000000 - 600);
+    ASSERT_TRUE(ProgressSyncDeferred::stage(interior(remoteSpine)));
+    Epub::partialLayout = true;
+    EXPECT_FALSE(ProgressSyncDeferred::applyForBook("/book.epub", renderer));
+    Epub::partialLayout = false;
+    EXPECT_EQ(ProgressSyncDeferred::lastPendingLayout(), ProgressSyncDeferred::PendingLayout::Undecided);
+    EXPECT_TRUE(ProgressSyncDeferred::lastPendingCountUnusable()) << remoteSpine;
+  }
+  // A usable local place in the same chapter: Undecided, settings-based line (not flagged).
+  SetUp();
+  localAt(1, 0, 2, 1800000000 - 600);
+  ASSERT_TRUE(ProgressSyncDeferred::stage(interior(1)));
+  Epub::partialLayout = true;
+  {
+    const ProgressSyncDeferred::ManualSyncChoice manual;
+    EXPECT_FALSE(ProgressSyncDeferred::applyForBook("/book.epub", renderer));
+  }
+  EXPECT_EQ(ProgressSyncDeferred::lastPendingLayout(), ProgressSyncDeferred::PendingLayout::Undecided);
+  EXPECT_FALSE(ProgressSyncDeferred::lastPendingCountUnusable());
+  // A decided Jump into another chapter: WillApply, not flagged; and the flag is reset per call.
+  SetUp();
+  localAt(0, 1, 2, 1800000000 - 600);
+  ASSERT_TRUE(ProgressSyncDeferred::stage(interior(1)));
+  EXPECT_FALSE(ProgressSyncDeferred::applyForBook("/book.epub", renderer));
+  EXPECT_EQ(ProgressSyncDeferred::lastPendingLayout(), ProgressSyncDeferred::PendingLayout::WillApply);
+  EXPECT_FALSE(ProgressSyncDeferred::lastPendingCountUnusable());
+  Epub::partialLayout = false;
+}
+
+TEST(SyncReaderContract, ALocalNewerApplyIsReportedAsLocalKeptAndTheUnusableCountLineIsNeutral) {
+  const auto read = [](const char* path) {
+    std::ifstream file(std::string(REPO_ROOT) + "/" + path);
+    return std::string(std::istreambuf_iterator<char>(file), {});
+  };
+  const std::string sync = read("src/util/BookOrbitAutoSync.cpp");
+  const auto applyAt = sync.find("if (applyDeferred && !ProgressSyncDeferred::applyForBook(epubPath, renderer)) {");
+  ASSERT_NE(applyAt, std::string::npos);
+  const std::string unapplied = sync.substr(applyAt, sync.find("\n  }\n", applyAt) - applyAt);
+  const auto local = unapplied.find("if (applied == ApplyResult::LocalNewer) {\n"
+                                    "      note.state(State::Pending, Reason::LocalChanged);\n"
+                                    "      return SyncNowResult::CONFLICT;");
+  ASSERT_NE(local, std::string::npos) << "the existing 'local progress was kept' screen, never 'failed'";
+  EXPECT_LT(local, unapplied.find("pendingForBook(epubPath, pending)"));
+  const std::string manual = read("src/activities/settings/BookOrbitManualSyncActivity.cpp");
+  EXPECT_NE(manual.find(": pendingCountUnusable ? tr(STR_POSITION_PENDING_DECIDE)"), std::string::npos);
+  EXPECT_NE(manual.find("pendingCountUnusable = result == BookOrbitAutoSync::SyncNowResult::PULL_PENDING &&\n"
+                        "                         ProgressSyncDeferred::lastPendingCountUnusable();"),
+            std::string::npos);
+}
+
 TEST(SyncReaderContract, TheManualSyncPendingLineFollowsWhatTheOpenWillDo) {
   std::ifstream file(std::string(REPO_ROOT) + "/src/activities/settings/BookOrbitManualSyncActivity.cpp");
   const std::string manual(std::istreambuf_iterator<char>(file), {});

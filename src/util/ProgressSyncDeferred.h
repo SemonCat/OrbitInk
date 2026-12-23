@@ -47,7 +47,10 @@ bool applyForBook(const std::string& path, GfxRenderer& renderer);
 //         (BookOrbitSyncStateStore::saveKept), so it is neither staged again nor pushed over.
 //   AwaitingChoice: Ask -- nothing changes and the handoff stays staged. No trigger shows UI; the
 //         reader (or the manual sync screen) puts pendingChoice() on screen and calls answer().
-enum class ApplyResult : uint8_t { NotApplied, Applied, SamePosition, Kept, AwaitingChoice };
+//   LocalNewer: this device's own saved event is newer than the staged remote (readerSpine()'s
+//         guard, on the raw record: also a page that does not fit its count). The handoff is
+//         cleared and progress.bin is untouched.
+enum class ApplyResult : uint8_t { NotApplied, Applied, SamePosition, Kept, AwaitingChoice, LocalNewer };
 ApplyResult lastApplyResult();
 
 // Whether the last applyForBook() call stopped because the staged position's chapter is not laid
@@ -59,6 +62,11 @@ ApplyResult lastApplyResult();
 //     chapter is laid out, so the setting decides at open.
 enum class PendingLayout : uint8_t { None, WillApply, Undecided };
 PendingLayout lastPendingLayout();
+// With Undecided: the local record is a place readerSpine() uses but its page count does not fit
+// (page 3 of 0, page 3 of 3), so the policy could not run here. What the open does then depends on
+// more than the two settings (the chapter side, the account of that place); the screen promises
+// nothing specific. Reset on every applyForBook() call.
+bool lastPendingCountUnusable();
 
 // The question for the reader after AwaitingChoice. True only while that same staged event still
 // awaits an answer for this book.
