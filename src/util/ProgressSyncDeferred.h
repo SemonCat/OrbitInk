@@ -50,7 +50,9 @@ bool applyForBook(const std::string& path, GfxRenderer& renderer);
 //   LocalNewer: this device's own saved event is newer than the staged remote (readerSpine()'s
 //         guard, on the raw record: also a page that does not fit its count). The handoff is
 //         cleared and progress.bin is untouched.
-enum class ApplyResult : uint8_t { NotApplied, Applied, SamePosition, Kept, AwaitingChoice, LocalNewer };
+//   ChronologyHeld: this device's event has no usable time (not legacy): the handoff stays staged,
+//         progress.bin is untouched, nothing is decided.
+enum class ApplyResult : uint8_t { NotApplied, Applied, SamePosition, Kept, AwaitingChoice, LocalNewer, ChronologyHeld };
 ApplyResult lastApplyResult();
 
 // Whether the last applyForBook() call stopped because the staged position's chapter is not laid
@@ -73,7 +75,7 @@ bool lastPendingCountUnusable();
 struct PositionChoice {
   PositionDifferencePolicy::Direction direction = PositionDifferencePolicy::Direction::Unknown;
   float remotePercentage = 0.0f;  // BookOrbit's own percentage
-  float localPercentage = 0.0f;   // this device's place, in its own layout
+  float localPercentage = 0.0f;   // this device's place, in its own layout; < 0: unknown (bad count)
   int remoteSpine = -1;           // chapter (spine index) of each place in this device's book
   int localSpine = -1;
   // The setting for this direction is Stay: the question is only on screen because the reader

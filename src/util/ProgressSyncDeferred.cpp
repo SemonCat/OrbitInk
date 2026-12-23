@@ -171,9 +171,11 @@ bool localOfAnotherAccount(const std::string& cachePath, const DeferredProgress&
   return !eventOwner.empty() && eventOwner != deferred.owner;
 }
 
+// -1 when the saved page does not fit its count: unknown, never a made-up percentage (the question
+// then shows the chapter only).
 float localPercentage(const std::shared_ptr<Epub>& epub, const int spine, const int page, const int pages) {
   const auto fraction = ProgressSyncPosition::chapterProgress({spine, page, pages}, epub->getSpineItemsCount());
-  return fraction ? epub->calculateProgress(spine, *fraction) : 0.0f;
+  return fraction ? epub->calculateProgress(spine, *fraction) : -1.0f;
 }
 
 void awaitChoice(const DeferredProgress& deferred, const std::shared_ptr<Epub>& epub, const Direction direction,
@@ -488,6 +490,7 @@ bool applyForBookImpl(const std::string& path, GfxRenderer& renderer) {
   // an older remote never replaces it before any layout or chapter-start mapping below.
   if (hadLocalRecord && localTimestamp == 0 && !localLegacy) {
     LOG_INF("SyncDef", "Holding deferred progress because chronology is ambiguous");
+    lastApply = ApplyResult::ChronologyHeld;
     return false;
   }
   if (hadLocalRecord && localTimestamp > deferred.timestamp) {
@@ -553,6 +556,19 @@ bool applyForBookImpl(const std::string& path, GfxRenderer& renderer) {
       return false;
     }
   }
+  // A local place readerSpine() uses although its page count does not fit (page 3 of 0): its chapter
+  // is known, so a remote in ANOTHER chapter that can be applied right now (a chapter start, or its
+  // chapter laid out) follows the setting for that side, as the open would (Stay keeps; a manual
+  // sync asks with Stay preselected). An unlaid one stopped above (Undecided). The same chapter is
+  // not estimated: as before.
+  const bool countUnusablePolicy =
+      !positionPolicy && readerSeesLocal && !hasLocal && deferred.provider == 2 &&
+      chapterDirection != Direction::Unknown &&
+      PositionDifferencePolicy::applies(true, deferred.bookOrbitReset, localLegacy, localTimestamp,
+                                        deferred.timestamp) &&
+      !localOfAnotherAccount(epub->getCachePath(), deferred, localSpine, localPage, localPages, localTimestamp,
+                             localLegacy, localOwner);
+  if (countUnusablePolicy && settle(chapterDirection, target)) return false;
   if (chapterStart) {
     mapped = ProgressMapper::toCrossPoint(epub, saved, renderer, -1, 0, 0,
                                           renderSpec ? &*renderSpec : nullptr);

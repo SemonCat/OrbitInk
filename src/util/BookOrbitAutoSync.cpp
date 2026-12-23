@@ -402,6 +402,7 @@ ProgressSyncRetry::Outcome synchronizeProgress(const std::string& epubPath, GfxR
   ProgressRecord::Owner localOwner;
   bool hasLocal = EpubReaderUtils::loadProgress(epub->getCachePath(), spineIndex, pageNumber, pageCount, localTimestamp,
                                                 localLegacy, localOwner);
+  const bool rawLocal = hasLocal;  // the record as saved, before the page-count check below
   const auto chapterProgress = hasLocal ? ProgressSyncPosition::chapterProgress(
                                              {spineIndex, pageNumber, pageCount}, epub->getSpineItemsCount())
                                        : std::nullopt;
@@ -557,6 +558,28 @@ ProgressSyncRetry::Outcome synchronizeProgress(const std::string& epubPath, GfxR
     return finish(Outcome::Confirmed);
   }
 
+  // A saved local event that decide() could not use (unusable page count) still orders by its own
+  // time: an older remote is not staged over it, and an unknown time stages nothing.
+  const auto unusable = action == SyncAction::PullRemote
+                            ? ProgressPullPolicy::unusableLocal(rawLocal, hasLocal, localLegacy, localTimestamp,
+                                                               static_cast<uint64_t>(remote.timestamp),
+                                                               remoteCandidate.bookOrbitReset)
+                            : ProgressPullPolicy::UnusableLocal::None;
+  if (unusable == ProgressPullPolicy::UnusableLocal::Unknown) {
+    LOG_INF("BOAuto", "Sync: local event has no usable time; nothing staged");
+    note.state(State::Conflict, Reason::ChronologyUnknown, &remote);
+    drainStats(session, epubPath, after);
+    disconnectWifi();
+    return finish(Outcome::NoRetry);
+  }
+  if (unusable == ProgressPullPolicy::UnusableLocal::LocalNewer) {
+    LOG_INF("BOAuto", "Sync: local event is newer than BookOrbit's; not staged, nothing uploaded");
+    note.state(State::Pending, Reason::LocalChanged);
+    drainStats(session, epubPath, after);
+    disconnectWifi();
+    return finish(Outcome::NoRetry);
+  }
+
   if (action == SyncAction::PullRemote) {
     // A headless retry of a closed book never evicts the open book's staged remote: not staged now,
     // and nothing is owed (upload.pending is false), so the chain ends; the book's next sync pulls it.
@@ -672,6 +695,7 @@ SyncNowResult syncNow(const std::string& epubPath, GfxRenderer& renderer, std::s
   ProgressRecord::Owner localOwner;
   bool hasLocal = EpubReaderUtils::loadProgress(epub->getCachePath(), spineIndex, pageNumber, pageCount, localTimestamp,
                                                 localLegacy, localOwner);
+  const bool rawLocal = hasLocal;  // the record as saved, before the page-count check below
   const auto chapterProgress = hasLocal ? ProgressSyncPosition::chapterProgress(
                                              {spineIndex, pageNumber, pageCount}, epub->getSpineItemsCount())
                                        : std::nullopt;
@@ -805,6 +829,26 @@ SyncNowResult syncNow(const std::string& epubPath, GfxRenderer& renderer, std::s
                    hasLocal && hasDeferred && !deferred.xpath.empty() && saved.xpath == deferred.xpath,
                    validRemote && hasDeferred && deferred.samePositionAs(remoteCandidate)});
 
+    // As in synchronizeProgress(): a saved local event with an unusable page count still orders by
+    // its own time before anything is staged.
+    const auto unusable = action == ProgressPullPolicy::SyncAction::PullRemote
+                              ? ProgressPullPolicy::unusableLocal(rawLocal, hasLocal, localLegacy, localTimestamp,
+                                                                 static_cast<uint64_t>(remote.timestamp),
+                                                                 remoteCandidate.bookOrbitReset)
+                              : ProgressPullPolicy::UnusableLocal::None;
+    if (unusable == ProgressPullPolicy::UnusableLocal::Unknown) {
+      note.state(State::Conflict, Reason::ChronologyUnknown, &remote);
+      drainStats(session, epubPath, AfterProgress::Full);
+      disconnectWifi();
+      errorDetail = "Progress timestamp unavailable; local position was preserved";
+      return SyncNowResult::CHRONOLOGY_UNAVAILABLE;
+    }
+    if (unusable == ProgressPullPolicy::UnusableLocal::LocalNewer) {
+      note.state(State::Pending, Reason::LocalChanged);
+      drainStats(session, epubPath, AfterProgress::Full);
+      disconnectWifi();
+      return SyncNowResult::CONFLICT;
+    }
     if (action == ProgressPullPolicy::SyncAction::PullRemote) {
       if (!validRemote || !ProgressSyncDeferred::stage(remoteCandidate)) {
         disconnectWifi();
@@ -878,6 +922,11 @@ SyncNowResult syncNow(const std::string& epubPath, GfxRenderer& renderer, std::s
     if (applied == ApplyResult::LocalNewer) {
       note.state(State::Pending, Reason::LocalChanged);
       return SyncNowResult::CONFLICT;
+    }
+    // This device's event has no usable time: held (the handoff stays staged), never guessed.
+    if (applied == ApplyResult::ChronologyHeld) {
+      errorDetail = "Progress timestamp unavailable; local position was preserved";
+      return SyncNowResult::CHRONOLOGY_UNAVAILABLE;
     }
     // Still staged and unapplied (its chapter is not laid out here): never reported as applied.
     DeferredProgress pending;

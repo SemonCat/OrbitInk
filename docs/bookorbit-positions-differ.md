@@ -112,12 +112,23 @@ Manual "Sync now" reports what actually happened on this device:
   under Ahead = Jump is applied, the same chapter or another account's place is applied), so the
   screen says only "Decided when you open the book" (開啟這本書時再決定), unless both sides are Jump
   or Jump was answered.
-- Such a local event is still this device's reading event with its own time. An older BookOrbit
-  record never replaces it on any trigger: the apply checks the saved time first, as the reader does
-  at open, before any layout or chapter-start mapping. The older record is dropped, nothing is
-  uploaded for it, and manual "Sync now" shows "Server kept another position / Local progress was
-  kept; read on to sync again" (伺服器保留了另一個位置 / 本機進度已保留；繼續閱讀後會再次同步).
-  The next page saved in the reader is a usable newer event and syncs normally.
+- Such a local event is still this device's reading event with its own time
+  (ProgressPullPolicy::unusableLocal()). Every sync, automatic or manual, checks it before staging:
+  - An older BookOrbit record is not staged at all (no handoff, so no Quick Resume or sleep-frame
+    reset and no settings write), and nothing is uploaded for it. Manual "Sync now" shows "Server
+    kept another position / Local progress was kept; read on to sync again" (伺服器保留了另一個位置
+    / 本機進度已保留；繼續閱讀後會再次同步). The apply keeps the same check as a second guard, as
+    the reader does at open. The next page saved in the reader is a usable newer event and syncs
+    normally.
+  - A local event without a usable time (not legacy) stages nothing, and manual "Sync now" reports
+    the timestamp as unavailable, as it does for any unknown chronology. A record already staged
+    before stays as it was.
+  - A newer BookOrbit record, an equal time and a web reset are pulled as before.
+- A newer BookOrbit record in ANOTHER chapter that can be applied right away (a chapter start, or its
+  chapter laid out here) follows the setting for that side from the local chapter, as the open does:
+  automatic syncs keep it under Stay, manual "Sync now" asks with Stay preselected. The question shows
+  this device's place by chapter only (its percentage is unknown). The same chapter is not estimated
+  and keeps the earlier behaviour, and another account's place is held and replaced as before.
 - Without an answer, BookOrbit's place in this device's own chapter has no known side yet, so
   nothing is asked on this screen. The second line says what the open will do with the two settings:
   - Jump on both sides: "Applied when you open the book" (開啟這本書時套用).
